@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.so
+*.o
+*.cubin
+*.ptx
+.DS_Store
+.venv/
+.cache/
+*.log
+results_local/

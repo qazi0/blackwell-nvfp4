@@ -1,0 +1,963 @@
+{
+  "label": "sm120_gpu1_300w",
+  "timestamp": "2026-12-19T13:40:56Z",
+  "gpu_start": {
+    "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "power_draw_w": 31.01,
+    "power_limit_w": 300.0,
+    "enforced_power_limit_w": 300.0,
+    "sm_clock_mhz": 180.0,
+    "mem_clock_mhz": 405.0,
+    "temp_c": 28.94
+  },
+  "gpu_end": {
+    "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "power_draw_w": 92.61,
+    "power_limit_w": 300.0,
+    "enforced_power_limit_w": 300.0,
+    "sm_clock_mhz": 2295.0,
+    "mem_clock_mhz": 12481.0,
+    "temp_c": 36.84
+  },
+  "bandwidth": {
+    "d2d_copy_1gib_ms": 1.4663,
+    "d2d_copy_gbps": 1464.59,
+    "readonly_sum_1gib_ms": 0.7136,
+    "readonly_sum_gbps": 1504.78
+  },
+  "compute_peaks": {
+    "bf16_4096": {
+      "ms": 0.5304,
+      "tflops": 259.1,
+      "gpu": {
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "power_draw_w": 300.05,
+        "power_limit_w": 300.0,
+        "enforced_power_limit_w": 300.0,
+        "sm_clock_mhz": 1545.0,
+        "mem_clock_mhz": 12481.0,
+        "temp_c": 39.93
+      }
+    },
+    "bf16_8192": {
+      "ms": 4.4728,
+      "tflops": 245.82,
+      "gpu": {
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "power_draw_w": 299.99,
+        "power_limit_w": 300.0,
+        "enforced_power_limit_w": 300.0,
+        "sm_clock_mhz": 1320.0,
+        "mem_clock_mhz": 12481.0,
+        "temp_c": 41.63
+      }
+    },
+    "fp8_e4m3_4096": {
+      "ms": 0.266,
+      "tflops": 516.59,
+      "gpu": {
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "power_draw_w": 300.2,
+        "power_limit_w": 300.0,
+        "enforced_power_limit_w": 300.0,
+        "sm_clock_mhz": 1530.0,
+        "mem_clock_mhz": 12481.0,
+        "temp_c": 44.28
+      }
+    },
+    "fp8_e4m3_8192": {
+      "ms": 2.0449,
+      "tflops": 537.68,
+      "gpu": {
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "power_draw_w": 300.2,
+        "power_limit_w": 300.0,
+        "enforced_power_limit_w": 300.0,
+        "sm_clock_mhz": 1492.0,
+        "mem_clock_mhz": 12481.0,
+        "temp_c": 44.96
+      }
+    },
+    "nvfp4_cutlass_4096": {
+      "ms": 0.1758,
+      "tflops": 781.61,
+      "gpu": {
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "power_draw_w": 299.85,
+        "power_limit_w": 300.0,
+        "enforced_power_limit_w": 300.0,
+        "sm_clock_mhz": 1665.0,
+        "mem_clock_mhz": 12481.0,
+        "temp_c": 44.58
+      }
+    },
+    "nvfp4_b12x_4096": {
+      "ms": 0.181,
+      "tflops": 759.5,
+      "gpu": {
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "power_draw_w": 264.33,
+        "power_limit_w": 300.0,
+        "enforced_power_limit_w": 300.0,
+        "sm_clock_mhz": 1537.0,
+        "mem_clock_mhz": 12481.0,
+        "temp_c": 44.88
+      }
+    },
+    "nvfp4_cute-dsl_4096": {
+      "ms": 0.2102,
+      "tflops": 653.82,
+      "gpu": {
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "power_draw_w": 175.99,
+        "power_limit_w": 300.0,
+        "enforced_power_limit_w": 300.0,
+        "sm_clock_mhz": 1867.0,
+        "mem_clock_mhz": 12481.0,
+        "temp_c": 45.26
+      }
+    },
+    "nvfp4_cutlass_8192": {
+      "ms": 1.2212,
+      "tflops": 900.32,
+      "gpu": {
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "power_draw_w": 300.02,
+        "power_limit_w": 300.0,
+        "enforced_power_limit_w": 300.0,
+        "sm_clock_mhz": 1462.0,
+        "mem_clock_mhz": 12481.0,
+        "temp_c": 45.41
+      }
+    },
+    "nvfp4_b12x_8192": {
+      "ms": 1.1702,
+      "tflops": 939.61,
+      "gpu": {
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "power_draw_w": 299.92,
+        "power_limit_w": 300.0,
+        "enforced_power_limit_w": 300.0,
+        "sm_clock_mhz": 1357.0,
+        "mem_clock_mhz": 12481.0,
+        "temp_c": 46.39
+      }
+    },
+    "nvfp4_cute-dsl_8192": {
+      "ms": 1.2034,
+      "tflops": 913.64,
+      "gpu": {
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "power_draw_w": 300.17,
+        "power_limit_w": 300.0,
+        "enforced_power_limit_w": 300.0,
+        "sm_clock_mhz": 1447.0,
+        "mem_clock_mhz": 12481.0,
+        "temp_c": 46.57
+      }
+    }
+  },
+  "muse_shapes": {
+    "mlp_gate_up": {
+      "N": 39936,
+      "K": 6656,
+      "role": "w4a4",
+      "weight_mb": 149.52,
+      "by_m": {
+        "16": {
+          "marlin_w4a16": {
+            "us": 151.6,
+            "gbps": 986.6,
+            "tflops": 56.1
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 153.6,
+            "gbps": 973.4,
+            "tflops": 55.4
+          },
+          "fp4_quantize_us": 22.9,
+          "fi_w4a4_cutlass": {
+            "us": 155.6,
+            "gbps": 960.6,
+            "tflops": 54.6
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 146.4,
+            "gbps": 1021.1,
+            "tflops": 58.1
+          },
+          "fi_w4a4_b12x": {
+            "us": 150.5,
+            "gbps": 993.3,
+            "tflops": 56.5
+          }
+        },
+        "64": {
+          "marlin_w4a16": {
+            "us": 157.7,
+            "gbps": 948.2,
+            "tflops": 215.8
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 193.6,
+            "gbps": 772.5,
+            "tflops": 175.8
+          },
+          "fp4_quantize_us": 22.8,
+          "fi_w4a4_cutlass": {
+            "us": 151.6,
+            "gbps": 986.6,
+            "tflops": 224.5
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 150.5,
+            "gbps": 993.3,
+            "tflops": 226.0
+          },
+          "fi_w4a4_b12x": {
+            "us": 150.5,
+            "gbps": 993.3,
+            "tflops": 226.0
+          }
+        },
+        "128": {
+          "marlin_w4a16": {
+            "us": 254.0,
+            "gbps": 588.8,
+            "tflops": 268.0
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 362.0,
+            "gbps": 413.1,
+            "tflops": 188.0
+          },
+          "fp4_quantize_us": 22.8,
+          "fi_w4a4_cutlass": {
+            "us": 153.6,
+            "gbps": 973.4,
+            "tflops": 443.0
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 155.6,
+            "gbps": 960.6,
+            "tflops": 437.2
+          },
+          "fi_w4a4_b12x": {
+            "us": 155.6,
+            "gbps": 960.6,
+            "tflops": 437.2
+          }
+        },
+        "256": {
+          "marlin_w4a16": {
+            "us": 473.1,
+            "gbps": 316.1,
+            "tflops": 287.7
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 649.2,
+            "gbps": 230.3,
+            "tflops": 209.6
+          },
+          "fp4_quantize_us": 22.6,
+          "fi_w4a4_cutlass": {
+            "us": 190.5,
+            "gbps": 785.0,
+            "tflops": 714.6
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 187.4,
+            "gbps": 797.9,
+            "tflops": 726.3
+          },
+          "fi_w4a4_b12x": {
+            "us": 192.5,
+            "gbps": 776.7,
+            "tflops": 707.0
+          }
+        }
+      }
+    },
+    "mlp_down": {
+      "N": 6656,
+      "K": 19968,
+      "role": "w4a4",
+      "weight_mb": 74.76,
+      "by_m": {
+        "16": {
+          "marlin_w4a16": {
+            "us": 82.9,
+            "gbps": 901.3,
+            "tflops": 51.3
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 86.0,
+            "gbps": 869.1,
+            "tflops": 49.4
+          },
+          "fp4_quantize_us": 23.1,
+          "fi_w4a4_cutlass": {
+            "us": 106.5,
+            "gbps": 702.0,
+            "tflops": 39.9
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 79.9,
+            "gbps": 936.0,
+            "tflops": 53.2
+          },
+          "fi_w4a4_b12x": {
+            "us": 88.1,
+            "gbps": 848.9,
+            "tflops": 48.3
+          }
+        },
+        "64": {
+          "marlin_w4a16": {
+            "us": 103.4,
+            "gbps": 722.9,
+            "tflops": 164.5
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 237.6,
+            "gbps": 314.7,
+            "tflops": 71.6
+          },
+          "fp4_quantize_us": 20.8,
+          "fi_w4a4_cutlass": {
+            "us": 106.5,
+            "gbps": 702.0,
+            "tflops": 159.7
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 82.9,
+            "gbps": 901.3,
+            "tflops": 205.1
+          },
+          "fi_w4a4_b12x": {
+            "us": 94.2,
+            "gbps": 793.8,
+            "tflops": 180.6
+          }
+        },
+        "128": {
+          "marlin_w4a16": {
+            "us": 138.2,
+            "gbps": 540.8,
+            "tflops": 246.1
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 249.9,
+            "gbps": 299.2,
+            "tflops": 136.2
+          },
+          "fp4_quantize_us": 20.6,
+          "fi_w4a4_cutlass": {
+            "us": 106.5,
+            "gbps": 702.0,
+            "tflops": 319.5
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 104.4,
+            "gbps": 715.8,
+            "tflops": 325.8
+          },
+          "fi_w4a4_b12x": {
+            "us": 94.2,
+            "gbps": 793.6,
+            "tflops": 361.2
+          }
+        },
+        "256": {
+          "marlin_w4a16": {
+            "us": 235.5,
+            "gbps": 317.4,
+            "tflops": 288.9
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 430.1,
+            "gbps": 173.8,
+            "tflops": 158.2
+          },
+          "fp4_quantize_us": 20.9,
+          "fi_w4a4_cutlass": {
+            "us": 110.6,
+            "gbps": 676.0,
+            "tflops": 615.3
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 110.6,
+            "gbps": 676.2,
+            "tflops": 615.5
+          },
+          "fi_w4a4_b12x": {
+            "us": 110.6,
+            "gbps": 676.0,
+            "tflops": 615.3
+          }
+        }
+      }
+    },
+    "attn_qkv_gate_fused": {
+      "N": 8704,
+      "K": 6656,
+      "role": "w4a16",
+      "weight_mb": 32.59,
+      "by_m": {
+        "16": {
+          "marlin_w4a16": {
+            "us": 43.0,
+            "gbps": 758.3,
+            "tflops": 43.1
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 57.3,
+            "gbps": 568.3,
+            "tflops": 32.3
+          },
+          "fp4_quantize_us": 20.8,
+          "fi_w4a4_cutlass": {
+            "us": 53.2,
+            "gbps": 612.0,
+            "tflops": 34.8
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 38.9,
+            "gbps": 837.5,
+            "tflops": 47.6
+          },
+          "fi_w4a4_b12x": {
+            "us": 49.2,
+            "gbps": 663.0,
+            "tflops": 37.7
+          }
+        },
+        "64": {
+          "marlin_w4a16": {
+            "us": 57.3,
+            "gbps": 568.3,
+            "tflops": 129.3
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 94.2,
+            "gbps": 345.9,
+            "tflops": 78.7
+          },
+          "fp4_quantize_us": 20.9,
+          "fi_w4a4_cutlass": {
+            "us": 53.2,
+            "gbps": 612.0,
+            "tflops": 139.3
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 43.0,
+            "gbps": 757.7,
+            "tflops": 172.4
+          },
+          "fi_w4a4_b12x": {
+            "us": 53.2,
+            "gbps": 612.4,
+            "tflops": 139.3
+          }
+        },
+        "128": {
+          "marlin_w4a16": {
+            "us": 63.5,
+            "gbps": 513.3,
+            "tflops": 233.6
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 102.4,
+            "gbps": 318.2,
+            "tflops": 144.8
+          },
+          "fp4_quantize_us": 20.7,
+          "fi_w4a4_cutlass": {
+            "us": 53.2,
+            "gbps": 612.4,
+            "tflops": 278.7
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 53.2,
+            "gbps": 612.0,
+            "tflops": 278.5
+          },
+          "fi_w4a4_b12x": {
+            "us": 53.2,
+            "gbps": 612.4,
+            "tflops": 278.7
+          }
+        },
+        "256": {
+          "marlin_w4a16": {
+            "us": 106.5,
+            "gbps": 306.0,
+            "tflops": 278.5
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 157.7,
+            "gbps": 206.6,
+            "tflops": 188.1
+          },
+          "fp4_quantize_us": 20.9,
+          "fi_w4a4_cutlass": {
+            "us": 57.3,
+            "gbps": 568.3,
+            "tflops": 517.3
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 57.3,
+            "gbps": 568.3,
+            "tflops": 517.3
+          },
+          "fi_w4a4_b12x": {
+            "us": 57.3,
+            "gbps": 568.3,
+            "tflops": 517.3
+          }
+        }
+      }
+    },
+    "attn_q_proj": {
+      "N": 4096,
+      "K": 6656,
+      "role": "w4a16",
+      "weight_mb": 15.34,
+      "by_m": {
+        "16": {
+          "marlin_w4a16": {
+            "us": 30.7,
+            "gbps": 499.7,
+            "tflops": 28.4
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 28.6,
+            "gbps": 535.5,
+            "tflops": 30.5
+          }
+        },
+        "64": {
+          "marlin_w4a16": {
+            "us": 59.4,
+            "gbps": 258.2,
+            "tflops": 58.8
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 86.0,
+            "gbps": 178.3,
+            "tflops": 40.6
+          }
+        },
+        "128": {
+          "marlin_w4a16": {
+            "us": 53.2,
+            "gbps": 288.0,
+            "tflops": 131.1
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 90.1,
+            "gbps": 170.2,
+            "tflops": 77.5
+          }
+        },
+        "256": {
+          "marlin_w4a16": {
+            "us": 67.6,
+            "gbps": 226.9,
+            "tflops": 206.5
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 94.7,
+            "gbps": 161.9,
+            "tflops": 147.4
+          }
+        }
+      }
+    },
+    "attn_k_proj": {
+      "N": 256,
+      "K": 6656,
+      "role": "w4a16",
+      "weight_mb": 0.96,
+      "by_m": {
+        "16": {
+          "marlin_w4a16": {
+            "us": 14.3,
+            "gbps": 66.9,
+            "tflops": 3.8
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 14.3,
+            "gbps": 66.9,
+            "tflops": 3.8
+          }
+        },
+        "64": {
+          "marlin_w4a16": {
+            "us": 22.5,
+            "gbps": 42.5,
+            "tflops": 9.7
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 84.0,
+            "gbps": 11.4,
+            "tflops": 2.6
+          }
+        },
+        "128": {
+          "marlin_w4a16": {
+            "us": 21.5,
+            "gbps": 44.6,
+            "tflops": 20.3
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 84.0,
+            "gbps": 11.4,
+            "tflops": 5.2
+          }
+        },
+        "256": {
+          "marlin_w4a16": {
+            "us": 30.7,
+            "gbps": 31.2,
+            "tflops": 28.4
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 84.0,
+            "gbps": 11.4,
+            "tflops": 10.4
+          }
+        }
+      }
+    },
+    "attn_o_proj": {
+      "N": 6656,
+      "K": 4096,
+      "role": "w4a16",
+      "weight_mb": 15.34,
+      "by_m": {
+        "16": {
+          "marlin_w4a16": {
+            "us": 28.7,
+            "gbps": 534.9,
+            "tflops": 30.4
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 28.6,
+            "gbps": 535.5,
+            "tflops": 30.5
+          }
+        },
+        "64": {
+          "marlin_w4a16": {
+            "us": 45.1,
+            "gbps": 340.4,
+            "tflops": 77.5
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 65.5,
+            "gbps": 234.0,
+            "tflops": 53.2
+          }
+        },
+        "128": {
+          "marlin_w4a16": {
+            "us": 47.1,
+            "gbps": 325.6,
+            "tflops": 148.2
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 69.6,
+            "gbps": 220.2,
+            "tflops": 100.2
+          }
+        },
+        "256": {
+          "marlin_w4a16": {
+            "us": 65.5,
+            "gbps": 234.0,
+            "tflops": 213.0
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 104.4,
+            "gbps": 146.8,
+            "tflops": 133.6
+          }
+        }
+      }
+    },
+    "lm_head_full": {
+      "N": 202048,
+      "K": 6656,
+      "role": "w4a16",
+      "weight_mb": 756.47,
+      "by_m": {
+        "16": {
+          "marlin_w4a16": {
+            "us": 593.9,
+            "gbps": 1273.7,
+            "tflops": 72.5
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 602.1,
+            "gbps": 1256.4,
+            "tflops": 71.5
+          }
+        },
+        "64": {
+          "marlin_w4a16": {
+            "us": 852.0,
+            "gbps": 887.9,
+            "tflops": 202.0
+          }
+        },
+        "128": {
+          "marlin_w4a16": {
+            "us": 1634.3,
+            "gbps": 462.9,
+            "tflops": 210.7
+          }
+        },
+        "256": {
+          "marlin_w4a16": {
+            "us": 3129.3,
+            "gbps": 241.7,
+            "tflops": 220.0
+          }
+        }
+      }
+    },
+    "lm_head_pruned32k": {
+      "N": 32768,
+      "K": 6656,
+      "role": "w4a16",
+      "weight_mb": 122.68,
+      "by_m": {
+        "16": {
+          "marlin_w4a16": {
+            "us": 122.9,
+            "gbps": 998.4,
+            "tflops": 56.8
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 127.0,
+            "gbps": 966.2,
+            "tflops": 55.0
+          },
+          "fp4_quantize_us": 20.2,
+          "fi_w4a4_cutlass": {
+            "us": 135.2,
+            "gbps": 907.6,
+            "tflops": 51.6
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 118.8,
+            "gbps": 1033.1,
+            "tflops": 58.8
+          },
+          "fi_w4a4_b12x": {
+            "us": 124.9,
+            "gbps": 982.0,
+            "tflops": 55.9
+          }
+        },
+        "64": {
+          "marlin_w4a16": {
+            "us": 131.1,
+            "gbps": 936.0,
+            "tflops": 213.0
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 180.2,
+            "gbps": 680.7,
+            "tflops": 154.9
+          },
+          "fp4_quantize_us": 20.4,
+          "fi_w4a4_cutlass": {
+            "us": 131.1,
+            "gbps": 936.0,
+            "tflops": 213.0
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 122.9,
+            "gbps": 998.4,
+            "tflops": 227.2
+          },
+          "fi_w4a4_b12x": {
+            "us": 127.0,
+            "gbps": 966.2,
+            "tflops": 219.9
+          }
+        },
+        "128": {
+          "marlin_w4a16": {
+            "us": 208.9,
+            "gbps": 587.2,
+            "tflops": 267.2
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 290.8,
+            "gbps": 421.9,
+            "tflops": 192.0
+          },
+          "fp4_quantize_us": 20.6,
+          "fi_w4a4_cutlass": {
+            "us": 133.1,
+            "gbps": 921.6,
+            "tflops": 419.4
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 133.1,
+            "gbps": 921.6,
+            "tflops": 419.4
+          },
+          "fi_w4a4_b12x": {
+            "us": 139.3,
+            "gbps": 880.9,
+            "tflops": 400.9
+          }
+        },
+        "256": {
+          "marlin_w4a16": {
+            "us": 385.0,
+            "gbps": 318.6,
+            "tflops": 290.0
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 533.5,
+            "gbps": 229.9,
+            "tflops": 209.3
+          },
+          "fp4_quantize_us": 20.3,
+          "fi_w4a4_cutlass": {
+            "us": 153.6,
+            "gbps": 798.9,
+            "tflops": 727.2
+          },
+          "fi_w4a4_cute-dsl": {
+            "us": 145.4,
+            "gbps": 843.7,
+            "tflops": 768.0
+          },
+          "fi_w4a4_b12x": {
+            "us": 153.6,
+            "gbps": 798.9,
+            "tflops": 727.2
+          }
+        }
+      }
+    },
+    "draft_fc": {
+      "N": 6656,
+      "K": 33280,
+      "role": "w4a16",
+      "weight_mb": 124.6,
+      "by_m": {
+        "16": {
+          "marlin_w4a16": {
+            "us": 129.0,
+            "gbps": 965.7,
+            "tflops": 54.9
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 133.1,
+            "gbps": 936.0,
+            "tflops": 53.2
+          }
+        },
+        "64": {
+          "marlin_w4a16": {
+            "us": 149.5,
+            "gbps": 833.2,
+            "tflops": 189.6
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 385.0,
+            "gbps": 323.6,
+            "tflops": 73.6
+          }
+        },
+        "128": {
+          "marlin_w4a16": {
+            "us": 208.9,
+            "gbps": 596.4,
+            "tflops": 271.4
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 411.6,
+            "gbps": 302.7,
+            "tflops": 137.8
+          }
+        },
+        "256": {
+          "marlin_w4a16": {
+            "us": 387.1,
+            "gbps": 321.9,
+            "tflops": 293.0
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 716.8,
+            "gbps": 173.8,
+            "tflops": 158.2
+          }
+        }
+      }
+    },
+    "draft_kv_stacked5": {
+      "N": 10240,
+      "K": 6656,
+      "role": "w4a16",
+      "weight_mb": 38.34,
+      "by_m": {
+        "16": {
+          "marlin_w4a16": {
+            "us": 47.1,
+            "gbps": 813.9,
+            "tflops": 46.3
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 59.4,
+            "gbps": 645.5,
+            "tflops": 36.7
+          }
+        },
+        "64": {
+          "marlin_w4a16": {
+            "us": 59.4,
+            "gbps": 645.5,
+            "tflops": 146.9
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 98.3,
+            "gbps": 390.0,
+            "tflops": 88.7
+          }
+        },
+        "128": {
+          "marlin_w4a16": {
+            "us": 81.9,
+            "gbps": 468.0,
+            "tflops": 213.0
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 104.4,
+            "gbps": 367.1,
+            "tflops": 167.1
+          }
+        },
+        "256": {
+          "marlin_w4a16": {
+            "us": 133.1,
+            "gbps": 288.0,
+            "tflops": 262.1
+          },
+          "fi_w4a16_cutedsl_native": {
+            "us": 170.0,
+            "gbps": 225.5,
+            "tflops": 205.3
+          }
+        }
+      }
+    }
+  }
+}

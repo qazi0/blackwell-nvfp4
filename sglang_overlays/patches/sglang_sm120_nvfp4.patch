@@ -1,0 +1,976 @@
+--- a/python/sglang/srt/models/muse_glimmer.py
++++ b/python/sglang/srt/models/muse_glimmer.py
+@@ -14,6 +14,7 @@
+ 
+ import logging
+ import math
++import os
+ from array import array
+ from typing import Iterable, List, Optional, Tuple
+ 
+@@ -196,7 +197,26 @@
+ 
+         # Split q/k/v; one module holds one quant format.
+         self.unfused_qkv = quant_config is not None
+-        if self.unfused_qkv:
++        self.fuse_qkv_gate = (
++            os.environ.get("MUSE_TURBO_FUSED_QKV_GATE", "0") == "1"
++            and self.unfused_qkv
++            and self.use_output_gate
++            and tp_size == 1
++        )
++        if self.fuse_qkv_gate:
++            self.qkv_gate_proj = MergedColumnParallelLinear(
++                config.hidden_size,
++                [
++                    self.total_num_heads * self.head_dim,
++                    self.total_num_kv_heads * self.head_dim,
++                    self.total_num_kv_heads * self.head_dim,
++                    self.total_num_heads * self.head_dim,
++                ],
++                bias=False,
++                quant_config=quant_config,
++                prefix=add_prefix("qkv_gate_proj", prefix),
++            )
++        elif self.unfused_qkv:
+             if self.total_num_kv_heads < tp_size:
+                 raise ValueError(
+                     "Muse Glimmer unfused q/k/v needs num_key_value_heads >= tp_size "
+@@ -242,7 +262,7 @@
+             quant_config=quant_config,
+             prefix=add_prefix("o_proj", prefix),
+         )
+-        if self.use_output_gate:
++        if self.use_output_gate and not self.fuse_qkv_gate:
+             self.output_gate_proj = ColumnParallelLinear(
+                 config.hidden_size,
+                 self.total_num_heads * self.head_dim,
+@@ -292,8 +312,14 @@
+         positions: torch.Tensor,
+         hidden_states: torch.Tensor,
+         forward_batch: ForwardBatch,
++        return_pre_o_proj: bool = False,
+     ) -> torch.Tensor:
+-        if self.unfused_qkv:
++        if self.fuse_qkv_gate:
++            qkvg, _ = self.qkv_gate_proj(hidden_states)
++            q, k, v, gate = qkvg.split(
++                [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
++            )
++        elif self.unfused_qkv:
+             q, _ = self.q_proj(hidden_states)
+             k, _ = self.k_proj(hidden_states)
+             v, _ = self.v_proj(hidden_states)
+@@ -316,11 +342,15 @@
+         attn_out = self.attn(q, k, v, forward_batch)
+ 
+         if self.use_output_gate:
+-            gate, _ = self.output_gate_proj(hidden_states)
++            if not self.fuse_qkv_gate:
++                gate, _ = self.output_gate_proj(hidden_states)
+             if _is_cuda or _is_cpu:
+                 attn_out = fused_sigmoid_mul(attn_out, gate, inplace=True)
+             else:
+                 attn_out = torch.sigmoid(gate) * attn_out
++
++        if return_pre_o_proj:
++            return attn_out
+ 
+         out, _ = self.o_proj(attn_out)
+         return out
+@@ -350,6 +380,8 @@
+             config, quant_config=quant_config, prefix=add_prefix("mlp", prefix)
+         )
+         self.post_ffn_norm = RMSNorm(config.hidden_size, eps=config.post_norm_eps)
++        self._use_t4a_ffn = os.environ.get("MUSE_TURBO_SM120_MLP_T4A", "0") == "1"
++        self._use_t4c_o_proj = os.environ.get("MUSE_TURBO_SM120_W4A16_T4C", "0") == "1"
+ 
+     def forward(
+         self,
+@@ -359,8 +391,29 @@
+     ) -> torch.Tensor:
+         residual = hidden_states
+         hidden_states = self.input_layernorm(hidden_states)
+-        hidden_states = self.self_attn(positions, hidden_states, forward_batch)
+-        hidden_states = residual + self.post_attn_norm(hidden_states)
++        if self._use_t4c_o_proj:
++            from sglang.srt.models.muse_sm120_t4c import (
++                can_run_t4c_o_proj_fused,
++                run_t4c_o_proj_postnorm_res,
++            )
++
++            if can_run_t4c_o_proj_fused(self, hidden_states):
++                attn_out = self.self_attn(
++                    positions, hidden_states, forward_batch, return_pre_o_proj=True
++                )
++                hidden_states = run_t4c_o_proj_postnorm_res(self, attn_out, residual)
++            else:
++                hidden_states = self.self_attn(positions, hidden_states, forward_batch)
++                hidden_states = residual + self.post_attn_norm(hidden_states)
++        else:
++            hidden_states = self.self_attn(positions, hidden_states, forward_batch)
++            hidden_states = residual + self.post_attn_norm(hidden_states)
++
++        if self._use_t4a_ffn:
++            from sglang.srt.models.muse_sm120_t4a import can_run_t4a_ffn, run_t4a_ffn
++
++            if can_run_t4a_ffn(self, hidden_states):
++                return run_t4a_ffn(self, hidden_states)
+ 
+         residual = hidden_states
+         hidden_states = self.post_attention_layernorm(hidden_states)
+@@ -894,6 +947,7 @@
+ class MuseGlimmerForCausalLM(nn.Module):
+     packed_modules_mapping = {
+         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
++        "qkv_gate_proj": ["q_proj", "k_proj", "v_proj", "output_gate_proj"],
+         "gate_up_proj": ["gate_proj", "up_proj"],
+     }
+ 
+@@ -973,14 +1027,28 @@
+         self.model.layers_to_capture = list(layer_ids)
+ 
+     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+-        stacked_params_mapping = [
+-            # (param_name, shard_name, shard_id)
+-            ("qkv_proj", "q_proj", "q"),
+-            ("qkv_proj", "k_proj", "k"),
+-            ("qkv_proj", "v_proj", "v"),
+-            ("gate_up_proj", "gate_proj", 0),
+-            ("gate_up_proj", "up_proj", 1),
+-        ]
++        if os.environ.get("MUSE_TURBO_FUSED_QKV_GATE", "0") == "1":
++            stacked_params_mapping = [
++                # (param_name, shard_name, shard_id)
++                ("qkv_gate_proj", "output_gate_proj", 3),
++                ("qkv_gate_proj", "q_proj", 0),
++                ("qkv_gate_proj", "k_proj", 1),
++                ("qkv_gate_proj", "v_proj", 2),
++                ("qkv_proj", "q_proj", "q"),
++                ("qkv_proj", "k_proj", "k"),
++                ("qkv_proj", "v_proj", "v"),
++                ("gate_up_proj", "gate_proj", 0),
++                ("gate_up_proj", "up_proj", 1),
++            ]
++        else:
++            stacked_params_mapping = [
++                # (param_name, shard_name, shard_id)
++                ("qkv_proj", "q_proj", "q"),
++                ("qkv_proj", "k_proj", "k"),
++                ("qkv_proj", "v_proj", "v"),
++                ("gate_up_proj", "gate_proj", 0),
++                ("gate_up_proj", "up_proj", 1),
++            ]
+         params_dict = dict(self.named_parameters())
+         loaded = 0
+ 
+@@ -1012,7 +1080,7 @@
+             for param_name, weight_name, shard_id in stacked_params_mapping:
+                 if weight_name not in name:
+                     continue
+-                if "output_gate_proj" in name:
++                if weight_name != "output_gate_proj" and "output_gate_proj" in name:
+                     continue
+                 mapped = name.replace(weight_name, param_name)
+                 if mapped not in params_dict:
+@@ -1033,6 +1101,11 @@
+                 loaded += 1
+ 
+         logger.info("Muse Glimmer: loaded %d weight tensors", loaded)
++        if os.environ.get("MUSE_TURBO_SM120_MLP_T4A", "0") == "1":
++            from sglang.srt.models.muse_sm120_t4a import warmup_t4a
++
++            warmup_t4a(next(self.parameters()).device)
++            logger.info("Muse Glimmer: Tier 4A SM120a custom FFN kernels compiled and warmed.")
+ 
+ 
+ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
+--- a/python/sglang/srt/models/qwen2.py
++++ b/python/sglang/srt/models/qwen2.py
+@@ -122,6 +122,14 @@
+         if get_exec().deterministic.rl_on_policy_target is not None:
+             x = x.bfloat16()
+ 
++        from sglang.srt.models.muse_sm120_t4a import (
++            can_run_sm120_mlp,
++            run_sm120_mlp,
++        )
++
++        if can_run_sm120_mlp(self, x):
++            return run_sm120_mlp(self, x)
++
+         if self.dual_gemm.can_run(x, self.gate_up_proj):
+             x = self.dual_gemm(x, self.gate_up_proj)
+         else:
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -6,6 +6,7 @@
+ 
+ import copy
+ import logging
++import os
+ from functools import partial
+ from typing import TYPE_CHECKING, Iterable, Optional, Tuple
+ 
+@@ -558,7 +559,9 @@
+         """
+         # Fast path for unquantized weights: slice the fused QKV weight and run one GEMM.
+         can_slice_qkv_weight, _ = can_dflash_slice_qkv_weight(self.qkv_proj)
+-        if can_slice_qkv_weight:
++        if can_slice_qkv_weight and isinstance(
++            getattr(self.qkv_proj, "quant_method", None), UnquantizedLinearMethod
++        ):
+             kv_slice = slice(self.q_size, self.q_size + 2 * self.kv_size)
+             weight = self.qkv_proj.weight[kv_slice]
+             bias = (
+@@ -2239,6 +2242,7 @@
+         # draft proposes only hot tokens; the target still verifies over the full vocab.
+         self.hot_token_ids: Optional[torch.Tensor] = None
+         self.hot_head_weight: Optional[torch.Tensor] = None
++        self.hot_nvfp4_head: Optional[nn.Module] = None
+         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES): under TP the ranks' candidates
+         # travel in one all-gather and one kernel merges them and applies the transform.
+         # The head's shard count is checked per call: the head is attached later.
+@@ -2305,10 +2309,94 @@
+         *,
+         memory_saver_adapter: Optional[TorchMemorySaverAdapter] = None,
+     ) -> None:
+-        """Restrict draft candidates to token_ids (a dense, unsharded head only)."""
++        """Restrict draft candidates to token_ids (dense or NVFP4A16 unsharded head)."""
+         head = self.lm_head
+         assert head is not None, "draft_model.lm_head unset before set_hot_vocab"
+         vocab_size = unsharded_head_vocab_size(head)
++        if (
++            vocab_size is not None
++            and os.environ.get("MUSE_TURBO_HOT_VOCAB_NVFP4", "0") == "1"
++            and hasattr(head, "_muse_raw_nvfp4")
++        ):
++            _check_hot_token_ids(
++                token_ids,
++                vocab_size=vocab_size,
++                top_k=self.candidate_selector.top_k,
++            )
++            raw_w, raw_ws, raw_wgs = head._muse_raw_nvfp4
++            del head._muse_raw_nvfp4
++            ids = token_ids.to(device=raw_w.device, dtype=torch.long)
++            self.hot_token_ids = ids
++            use_fp4_high_m = os.environ.get("MUSE_TURBO_DRAFT_HOT_HEAD_FP4", "0") == "1"
++            fp4_m_thresh = int(os.environ.get("MUSE_TURBO_DRAFT_HOT_HEAD_FP4_M", "48"))
++
++            from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
++            from sglang.srt.layers.quantization.marlin_utils_fp4 import (
++                apply_fp4_marlin_linear,
++                prepare_nvfp4_layer_for_marlin,
++            )
++            from sglang.srt.layers.quantization.utils import swizzle_blockscale
++            from flashinfer import mm_fp4 as _fi_mm_fp4
++
++            with derived_weights_region(memory_saver_adapter):
++                hot_w = raw_w[ids].contiguous()
++                hot_ws = raw_ws[ids].contiguous()
++                hot_n = int(hot_w.shape[0])
++                hot_k = int(hot_w.shape[1]) * 2
++
++                class _HotNvfp4Head(nn.Module):
++                    def __init__(self):
++                        super().__init__()
++                        self.output_size_per_partition = hot_n
++                        self.input_size_per_partition = hot_k
++                        self.params_dtype = torch.bfloat16
++                        self.quant_config = getattr(head, "quant_config", None)
++                        self.weight = nn.Parameter(hot_w.clone(), requires_grad=False)
++                        self.weight_scale = nn.Parameter(hot_ws.clone(), requires_grad=False)
++                        self.weight_global_scale = nn.Parameter(
++                            raw_wgs.reshape(()).to(torch.float32).clone(),
++                            requires_grad=False,
++                        )
++                        prepare_nvfp4_layer_for_marlin(self)
++                        self.use_fp4_high_m = use_fp4_high_m
++                        self.fp4_m_thresh = fp4_m_thresh
++                        if use_fp4_high_m:
++                            self.register_buffer("fp4_w_t", hot_w.t())
++                            sw = swizzle_blockscale(hot_ws)
++                            self.register_buffer("fp4_ws_t", sw.t())
++                            self.register_buffer(
++                                "fp4_wgs", raw_wgs.reshape(1).to(torch.float32)
++                            )
++
++                    def forward(self, x: torch.Tensor) -> torch.Tensor:
++                        if self.use_fp4_high_m and x.shape[0] >= self.fp4_m_thresh:
++                            amax = x.abs().amax().clamp(min=1e-6).to(torch.float32)
++                            in_scale = amax / (6.0 * 448.0)
++                            in_scale_inv = (1.0 / in_scale).reshape(1)
++                            x_fp4, x_sf = fp4_quantize(x, in_scale_inv)
++                            alpha = (in_scale.reshape(1) * self.fp4_wgs).to(torch.float32)
++                            return _fi_mm_fp4(
++                                x_fp4,
++                                self.fp4_w_t,
++                                x_sf,
++                                self.fp4_ws_t,
++                                alpha,
++                                torch.bfloat16,
++                                backend="cutlass",
++                            )
++                        return apply_fp4_marlin_linear(
++                            input=x,
++                            weight=self.weight,
++                            weight_scale=self.weight_scale,
++                            weight_global_scale=self.weight_global_scale,
++                            workspace=self.workspace,
++                            size_n=self.output_size_per_partition,
++                            size_k=self.input_size_per_partition,
++                            bias=None,
++                        )
++
++                self.hot_nvfp4_head = _HotNvfp4Head()
++            return
+         if vocab_size is None or not is_dense_head_weight(head.weight):
+             raise ValueError(
+                 "--speculative-token-map with DFLASH needs a dense, unsharded lm_head."
+@@ -2342,6 +2430,10 @@
+         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
+         candidate_ids / unary_logits [N, K]."""
+         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
++        if self.hot_nvfp4_head is not None:
++            logits = self.hot_nvfp4_head(hidden)
++            vals, ids = radix_topk(logits, self.candidate_selector.top_k)
++            return self.hot_token_ids[ids.long()], self._transform_unary_logits(vals)
+         if self.hot_head_weight is not None:
+             w = self.hot_head_weight
+             h = hidden.to(w.dtype)
+--- a/python/sglang/srt/layers/quantization/modelopt_quant.py
++++ b/python/sglang/srt/layers/quantization/modelopt_quant.py
+@@ -5,6 +5,7 @@
+ 
+ import copy
+ import logging
++import os
+ from collections.abc import Callable
+ from functools import lru_cache
+ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+@@ -2284,6 +2285,19 @@
+                 device=layer.weight_scale_interleaved.device,
+             )
+ 
++        if (
++            self.quant_mode == "w4a4"
++            and (
++                os.environ.get("SM120_NVFP4_MLP", "0") == "1"
++                or os.environ.get("SM120_NVFP4_GEMM", "0") == "1"
++                or os.environ.get("MUSE_TURBO_SM120_MLP_T4A", "0") == "1"
++            )
++            and layer.weight.is_cuda
++        ):
++            from sglang.srt.models.muse_sm120_t4a import warmup_t4a
++
++            warmup_t4a(layer.weight.device)
++
+     def apply(
+         self,
+         layer: torch.nn.Module,
+@@ -2303,6 +2317,15 @@
+             )
+ 
+         if self.quant_mode == "w4a4":
++            if not self.quant_config.is_awq and isinstance(x, torch.Tensor):
++                from sglang.srt.models.muse_sm120_t4a import (
++                    can_run_sm120_w4a4_linear,
++                    run_sm120_w4a4_linear,
++                )
++
++                if can_run_sm120_w4a4_linear(layer, x, bias):
++                    return run_sm120_w4a4_linear(layer, x)
++
+             # `_accepts_prequantized_fp4` is the explicit opt-in so an accidental
+             # tuple from unrelated code can't silently bypass quantization.
+             if getattr(layer, "_accepts_prequantized_fp4", False) and isinstance(
+@@ -2498,6 +2521,72 @@
+             raise ValueError(
+                 f"NVFP4A16 Marlin requires group_size=16, got {self.quant_config.group_size}."
+             )
++        # Preserve raw NVFP4 slices temporarily when Tier 2.2 / 2.3 overlays request them
++        # (consumers immediately delete these attributes after building hot_head / fused KV).
++        if (
++            os.environ.get("MUSE_TURBO_HOT_VOCAB_NVFP4", "0") == "1"
++            and layer.output_size_per_partition >= 100000
++        ):
++            layer._muse_raw_nvfp4 = (
++                layer.weight.data.clone(),
++                layer.weight_scale.data.clone(),
++                layer.weight_global_scale.data.clone(),
++            )
++        if (
++            os.environ.get("MUSE_TURBO_FUSED_DRAFT_KV", "0") == "1"
++            and layer.output_size_per_partition == 6144
++            and layer.input_size_per_partition == 6656
++        ):
++            layer._muse_raw_nvfp4_kv = (
++                layer.weight.data[4096:6144].clone(),
++                layer.weight_scale.data[4096:6144].clone(),
++                layer.weight_global_scale.data.clone(),
++            )
++        use_t4b = os.environ.get("MUSE_TURBO_SM120_W4A8_T4B", "0") == "1"
++        use_t4c = os.environ.get("MUSE_TURBO_SM120_W4A16_T4C", "0") == "1"
++        if use_t4b or use_t4c:
++            n_part = layer.output_size_per_partition
++            k_part = layer.input_size_per_partition
++            inc_lm = os.environ.get("MUSE_TURBO_W4A8_INCLUDE_LM_HEAD", "0") == "1"
++            t4b_elig = use_t4b and n_part % 64 == 0 and k_part % 128 == 0 and (inc_lm or n_part < 100000)
++            t4c_elig = use_t4c and (
++                (n_part == 6656 and k_part == 4096)
++                or (n_part == 8704 and k_part == 6656)
++                or (n_part >= 100000 and k_part == 6656 and inc_lm)
++            )
++            if t4b_elig or t4c_elig:
++                layer._t4b_w = layer.weight.data.clone().contiguous()
++                layer._t4b_ws = layer.weight_scale.data.clone().contiguous()
++                layer._t4b_wgs = (
++                    layer.weight_global_scale.data.reshape(1)
++                    .to(torch.float32)
++                    .clone()
++                    .contiguous()
++                )
++            if t4b_elig:
++                from sglang.srt.models.muse_sm120_t4b import warmup_t4b
++
++                env_min_m = os.environ.get("MUSE_TURBO_W4A8_MIN_M", "")
++                if env_min_m:
++                    layer._t4b_min_m = int(env_min_m)
++                elif n_part == 6656 and k_part == 4096:
++                    layer._t4b_min_m = 48   # attn_o_proj: 1.33-1.39x @ M=48..64, 1.22x @ M=128
++                elif n_part >= 100000 or n_part >= 16384:
++                    layer._t4b_min_m = 64   # lm_head (1.17-1.69x) & wide draft MLP
++                else:
++                    layer._t4b_min_m = 128  # attn_qkv_gate (1.01-1.19x) & draft_fc (1.11-1.22x)
++                warmup_t4b(layer.weight.device)
++            if t4c_elig:
++                from sglang.srt.models.muse_sm120_t4c import warmup_t4c
++
++                # Strict per-shape M windows where clean-RO L2 microbench proved T4C beats Marlin:
++                if n_part == 6656 and k_part == 4096:
++                    layer._t4c_range = (1, 32)   # o_proj: 1.11-1.50x (1.90-2.46x fused!)
++                elif n_part == 8704 and k_part == 6656:
++                    layer._t4c_range = (17, 32)  # qkv_gate: 1.12x @ M=32 (Marlin ties/wins M<=16)
++                elif n_part >= 100000 and k_part == 6656:
++                    layer._t4c_range = (1, 8)    # lm_head: 1.01x @ M=1..8 (1,484 GB/s)
++                warmup_t4c(layer.weight.device)
+         layer.quant_config = self.quant_config
+         prepare_nvfp4_layer_for_marlin(layer)
+ 
+@@ -2507,6 +2596,25 @@
+         x: torch.Tensor,
+         bias: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
++        if hasattr(layer, "_t4b_w") and x.dtype == torch.bfloat16:
++            x_2d = x.reshape(-1, x.shape[-1])
++            m = x_2d.shape[0]
++            if hasattr(layer, "_t4c_range"):
++                lo, hi = layer._t4c_range
++                if lo <= m <= hi:
++                    from sglang.srt.models.muse_sm120_t4c import run_t4c_w4a16
++
++                    out = run_t4c_w4a16(x_2d, layer._t4b_w, layer._t4b_ws, layer._t4b_wgs)
++                    if bias is not None:
++                        out = out + bias
++                    return out.reshape(x.shape[:-1] + (layer.output_size_per_partition,))
++            if hasattr(layer, "_t4b_min_m") and m >= layer._t4b_min_m:
++                from sglang.srt.models.muse_sm120_t4b import run_t4b_w4a8
++
++                out = run_t4b_w4a8(x_2d, layer._t4b_w, layer._t4b_ws, layer._t4b_wgs)
++                if bias is not None:
++                    out = out + bias
++                return out.reshape(x.shape[:-1] + (layer.output_size_per_partition,))
+         return apply_fp4_marlin_linear(
+             input=x,
+             weight=layer.weight,
+--- a/python/sglang/srt/speculative/dflash_utils.py
++++ b/python/sglang/srt/speculative/dflash_utils.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from collections.abc import Sequence
+ from dataclasses import dataclass
+ from functools import lru_cache
+@@ -1018,6 +1019,11 @@
+ 
+ def can_dflash_slice_qkv_weight(qkv_proj: Any) -> Tuple[bool, str]:
+     """Validate whether DFlash can slice KV weights from a fused QKV linear layer."""
++    if (
++        os.environ.get("MUSE_TURBO_FUSED_DRAFT_KV", "0") == "1"
++        and hasattr(qkv_proj, "_muse_raw_nvfp4_kv")
++    ):
++        return True, ""
+     quant_method = getattr(qkv_proj, "quant_method", None)
+     if not isinstance(quant_method, UnquantizedLinearMethod):
+         return (
+--- a/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
++++ b/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
+@@ -36,6 +36,7 @@
+     kv_ptr,  # [total_ctx, n_layers, kv_size * 2]
+     k_norm_weight_ptr,  # [n_layers, head_dim]
+     eps_ptr,  # [n_layers]
++    layer_scale_ptr,  # [n_layers] fp32 per-layer output scale ratio (1.0 for dense)
+     cos_sin_cache_ptr,  # [max_pos, rotary_dim]
+     positions_ptr,  # [total_ctx]
+     k_out_ptr,  # [n_layers, total_ctx, num_kv_heads, head_dim]
+@@ -68,6 +69,7 @@
+ 
+     position = tl.load(positions_ptr + ctx_id)
+     eps = tl.load(eps_ptr + layer_id).to(tl.float32)
++    lscale = tl.load(layer_scale_ptr + layer_id).to(tl.float32)
+     kv_base = kv_ptr + ctx_id * kv_stride_ctx + layer_id * kv_stride_layer
+     k_base = kv_base + head_id * head_dim
+     v_base = kv_base + kv_size + head_id * head_dim
+@@ -88,8 +90,9 @@
+     mask_hd = offs < head_dim
+     mask_half = offs < half_rotary_dim
+ 
+-    k_raw = tl.load(k_base + offs, mask=mask_hd, other=0.0).to(tl.float32)
+-    v_raw = tl.load(v_base + offs, mask=mask_hd, other=0.0)
++    k_raw = tl.load(k_base + offs, mask=mask_hd, other=0.0).to(tl.float32) * lscale
++    v_loaded = tl.load(v_base + offs, mask=mask_hd, other=0.0)
++    v_raw = (v_loaded.to(tl.float32) * lscale).to(v_loaded.dtype)
+ 
+     inv_rms = tl.rsqrt(tl.sum(k_raw * k_raw) / head_dim + eps)
+     norm_w = tl.load(
+@@ -108,7 +111,7 @@
+     k_first = tl.where(mask_half, k_normed, 0.0)
+     k_second_raw = tl.load(
+         k_base + half_rotary_dim + offs, mask=mask_half, other=0.0
+-    ).to(tl.float32)
++    ).to(tl.float32) * lscale
+     norm_w_second = tl.load(
+         k_norm_weight_ptr
+         + layer_id * k_norm_weight_stride_layer
+@@ -142,6 +145,7 @@
+     rotary_dim: int,
+     k_out: Optional[torch.Tensor] = None,
+     v_out: Optional[torch.Tensor] = None,
++    layer_scales: Optional[torch.Tensor] = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Fused RMSNorm + RoPE materialization for all layers."""
+     if kv.ndim != 3:
+@@ -217,10 +221,14 @@
+                 f"expected device={kv.device}, dtype={kv.dtype}."
+             )
+ 
++    if layer_scales is None:
++        layer_scales = torch.ones((n_layers,), dtype=torch.float32, device=kv.device)
++
+     _fused_norm_rope_kernel_stacked[(total_ctx, num_kv_heads, n_layers)](
+         kv,
+         k_norm_weight,
+         eps,
++        layer_scales,
+         cos_sin_cache,
+         positions,
+         k_out,
+@@ -298,8 +306,17 @@
+         self._v_workspace: Optional[torch.Tensor] = None
+ 
+         kv_weights = []
++        kv_scales_nvfp4 = []
++        kv_global_scales_nvfp4 = []
+         k_norm_weights = []
+         eps_values = []
++        self._is_nvfp4_marlin = all(
++            hasattr(layer.self_attn.qkv_proj, "_muse_raw_nvfp4_kv") for layer in layers
++        )
++        self._nvfp4_kv_module = None
++        self.layer_scales = torch.ones(
++            (self.n_layers,), dtype=torch.float32, device=self.device
++        )
+ 
+         for layer_id, layer in enumerate(layers):
+             attn = layer.self_attn
+@@ -327,17 +344,64 @@
+                     f"got (rotary_dim={layer_rotary_dim}, neox={layer_is_neox}) at layer {layer_id}."
+                 )
+ 
+-            qkv_w = attn.qkv_proj.weight
+-            kv_weight = qkv_w[attn.q_size : attn.q_size + 2 * attn.kv_size]
+-            kv_weights.append(kv_weight)
++            if self._is_nvfp4_marlin:
++                raw_w, raw_ws, raw_wgs = attn.qkv_proj._muse_raw_nvfp4_kv
++                del attn.qkv_proj._muse_raw_nvfp4_kv
++                kv_weights.append(raw_w)
++                kv_scales_nvfp4.append(raw_ws)
++                kv_global_scales_nvfp4.append(float(raw_wgs.item()))
++            else:
++                qkv_w = attn.qkv_proj.weight
++                kv_weight = qkv_w[attn.q_size : attn.q_size + 2 * attn.kv_size]
++                kv_weights.append(kv_weight)
+             k_norm_weights.append(attn.k_norm.weight)
+             eps_values.append(float(attn.k_norm.variance_epsilon))
+ 
+-        # Row-major [n_layers * 2 * kv_size, hidden]: hipBLASLt on a transposed copy picks a
+-        # far slower kernel (gfx1250, Muse Spark TP8 [1280, 8192] at 8 rows).
+-        self.flat_kv_weight = torch.stack(kv_weights).reshape(
+-            self.n_layers * self.layer_out_dim, -1
+-        )
++        if self._is_nvfp4_marlin:
++            from sglang.srt.layers.quantization.marlin_utils_fp4 import (
++                prepare_nvfp4_layer_for_marlin,
++            )
++
++            max_gscale = max(kv_global_scales_nvfp4)
++            self.layer_scales = torch.tensor(
++                [s / max_gscale for s in kv_global_scales_nvfp4],
++                dtype=torch.float32,
++                device=self.device,
++            )
++            stacked_w = torch.cat(kv_weights, dim=0).contiguous()
++            stacked_ws = torch.cat(kv_scales_nvfp4, dim=0).contiguous()
++            total_n = int(stacked_w.shape[0])
++            total_k = int(stacked_w.shape[1]) * 2
++
++            class _StackedNvfp4KV(torch.nn.Module):
++                def __init__(self):
++                    super().__init__()
++                    self.output_size_per_partition = total_n
++                    self.input_size_per_partition = total_k
++                    self.params_dtype = torch.bfloat16
++                    self.quant_config = getattr(
++                        layers[0].self_attn.qkv_proj, "quant_config", None
++                    )
++                    self.weight = torch.nn.Parameter(stacked_w, requires_grad=False)
++                    self.weight_scale = torch.nn.Parameter(
++                        stacked_ws, requires_grad=False
++                    )
++                    self.weight_global_scale = torch.nn.Parameter(
++                        torch.tensor(max_gscale, dtype=torch.float32, device=device),
++                        requires_grad=False,
++                    )
++                    prepare_nvfp4_layer_for_marlin(self)
++
++            self._nvfp4_kv_module = _StackedNvfp4KV()
++            self.flat_kv_weight = None
++            self._input_dtype = torch.bfloat16
++        else:
++            # Row-major [n_layers * 2 * kv_size, hidden]: hipBLASLt on a transposed copy picks a
++            # far slower kernel (gfx1250, Muse Spark TP8 [1280, 8192] at 8 rows).
++            self.flat_kv_weight = torch.stack(kv_weights).reshape(
++                self.n_layers * self.layer_out_dim, -1
++            )
++            self._input_dtype = self.flat_kv_weight.dtype
+         self.k_norm_weights = torch.stack(k_norm_weights).contiguous()
+         self.eps_values = torch.tensor(
+             eps_values, dtype=torch.float32, device=self.device
+@@ -416,8 +480,8 @@
+ 
+         if ctx_hidden.device != self.device:
+             ctx_hidden = ctx_hidden.to(self.device, non_blocking=True)
+-        if ctx_hidden.dtype != self.flat_kv_weight.dtype:
+-            ctx_hidden = ctx_hidden.to(self.flat_kv_weight.dtype)
++        if ctx_hidden.dtype != self._input_dtype:
++            ctx_hidden = ctx_hidden.to(self._input_dtype)
+         if positions.device != self.device:
+             positions = positions.to(
+                 device=self.device, dtype=torch.int64, non_blocking=True
+@@ -448,7 +512,23 @@
+             tmp_k = self._k_workspace[:, :total_ctx]
+             tmp_v = self._v_workspace[:, :total_ctx]
+ 
+-        if _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
++        if self._is_nvfp4_marlin:
++            from sglang.srt.layers.quantization.marlin_utils_fp4 import (
++                apply_fp4_marlin_linear,
++            )
++
++            m = self._nvfp4_kv_module
++            proj_out_2d = apply_fp4_marlin_linear(
++                input=ctx_hidden,
++                weight=m.weight,
++                weight_scale=m.weight_scale,
++                weight_global_scale=m.weight_global_scale,
++                workspace=m.workspace,
++                size_n=m.output_size_per_partition,
++                size_k=m.input_size_per_partition,
++                bias=None,
++            )
++        elif _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
+             proj_out_2d = rowmajor_gemm(ctx_hidden, self.flat_kv_weight)
+         elif self._mm_out_supported and proj_out_2d is not None:
+             try:
+@@ -471,6 +551,7 @@
+             self.rotary_dim,
+             k_out=tmp_k,
+             v_out=tmp_v,
++            layer_scales=self.layer_scales,
+         )
+         for layer_idx in range(self.n_layers):
+             write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])
+--- a/python/sglang/srt/mem_cache/swa_memory_pool.py
++++ b/python/sglang/srt/mem_cache/swa_memory_pool.py
+@@ -1,4 +1,5 @@
+ import logging
++import os
+ from typing import Dict, List, Optional, Tuple
+ 
+ import torch
+@@ -128,6 +129,20 @@
+                 **kwargs,
+             }
+ 
++        self.hybrid_nvfp4_full_bf16_swa = (
++            os.environ.get("MUSE_TURBO_HYBRID_NVFP4_KV", "0") == "1"
++            and full_kv_pool_kwargs.get("quant_method") is not None
++        )
++        swa_dtype = dtype
++        if self.hybrid_nvfp4_full_bf16_swa:
++            swa_kv_pool_kwargs = dict(swa_kv_pool_kwargs)
++            swa_kv_pool_kwargs.pop("quant_method", None)
++            swa_dtype = torch.bfloat16
++            logger.info(
++                "SWAKVPool: MUSE_TURBO_HYBRID_NVFP4_KV=1 -> full layers=%s (quantized), SWA layers=bfloat16",
++                dtype,
++            )
++
+         self.full_kv_pool = full_kv_pool_class(
+             size=size,
+             dtype=dtype,
+@@ -136,7 +151,7 @@
+         )
+         self.swa_kv_pool = swa_kv_pool_class(
+             size=size_swa,
+-            dtype=dtype,
++            dtype=swa_dtype,
+             layer_num=self.swa_layer_nums,
+             **swa_kv_pool_kwargs,
+         )
+@@ -297,6 +312,22 @@
+         else:
+             return self.full_kv_pool.get_kv_scale_buffer(layer_id_pool)
+ 
++    def get_raw_kv_buffer(self, layer_id: int):
++        self._wait_for_layer(layer_id)
++        layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
++        pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
++        return pool.get_raw_kv_buffer(layer_id_pool)
++
++    def get_dequant_workspace(self):
++        return self.full_kv_pool.get_dequant_workspace()
++
++    def get_flashinfer_dequant_workspace_kv_buffer(self, layer, *args, **kwargs):
++        layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]
++        pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
++        return pool.get_flashinfer_dequant_workspace_kv_buffer(
++            layer, *args, layer_id_override=layer_id_pool, **kwargs
++        )
++
+     def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor) -> torch.Tensor:
+         assert self.full_to_swa_index_mapping is not None
+         # -1 in kv_indices maps to -1 via the sentinel appended to the mapping.
+--- a/python/sglang/srt/layers/attention/flashinfer_backend.py
++++ b/python/sglang/srt/layers/attention/flashinfer_backend.py
+@@ -1635,7 +1635,11 @@
+ 
+         # We perform dequant for chunk prefill/cache reuse.
+         pool = self.token_to_kv_pool
+-        if self.prefill_uses_dequant_workspace:
++        hybrid_bf16_swa = (
++            getattr(pool, "hybrid_nvfp4_full_bf16_swa", False)
++            and layer.sliding_window_size >= 0
++        )
++        if self.prefill_uses_dequant_workspace and not hybrid_bf16_swa:
+             kv_cache = pool.get_flashinfer_dequant_workspace_kv_buffer(
+                 layer,
+                 self.req_to_token_pool.req_to_token,
+@@ -2286,7 +2290,10 @@
+         *,
+         plan: IterationIds,
+     ):
+-        if custom_kv_indices is not None:
++        hybrid_nvfp4 = getattr(
++            self.attn_backend.token_to_kv_pool, "hybrid_nvfp4_full_bf16_swa", False
++        )
++        if custom_kv_indices is not None and not hybrid_nvfp4:
+             raise RuntimeError(
+                 "NVFP4 custom KV indices are only supported by the single-wrapper FlashInfer path."
+             )
+@@ -2377,7 +2384,9 @@
+                 fixed_split_size=fixed_split_size,
+                 multi_item_params=multi_item_params,
+                 cross_attention_custom_mask=swa_paged_custom_mask,
++                custom_kv_indices=(custom_kv_indices if (wrapper_id == 1 and hybrid_nvfp4) else None),
+                 window=window if wrapper_id == 0 else None,
++                kv_data_type_override=(torch.bfloat16 if (wrapper_id == 0 and hybrid_nvfp4) else None),
+                 plan=plan,
+             )
+ 
+@@ -2499,6 +2508,7 @@
+         seq_lens_cpu: Optional[torch.Tensor] = None,
+         custom_kv_indices: Optional[torch.Tensor] = None,
+         window: Optional[WindowRead] = None,
++        kv_data_type_override: Optional[torch.dtype] = None,
+         *,
+         plan: IterationIds,
+     ):
+@@ -2688,7 +2698,7 @@
+             self.head_dim,
+             1,
+             q_data_type=self.q_data_type,
+-            kv_data_type=self.data_type,
++            kv_data_type=(kv_data_type_override or self.data_type),
+             custom_mask=use_custom_mask,
+             non_blocking=True,
+             fixed_split_size=fixed_split_size,
+--- a/python/sglang/srt/layers/attention/trtllm_mha_backend.py
++++ b/python/sglang/srt/layers/attention/trtllm_mha_backend.py
+@@ -785,7 +785,7 @@
+         is false even though this particular verify call must use the native
+         GenMHA decode layout.
+         """
+-        return self.uses_trtllm_gen_native_fp4 and (
++        return self.is_nvfp4_kvcache and (
+             self.prefill_uses_native_fp4
+             or (
+                 self.decode_uses_native_fp4
+@@ -1940,6 +1940,39 @@
+                 batch_size=group_query.shape[0] // q_len_per_req,  # as FlashInfer
+                 kv_cache=kv_cache,
+             ):
++                if self.is_xqa_impl and kv_cache_sf is not None:
++                    # Workaround FlashInfer 0.7.7 flashinfer/jit/xqa.py bug:
++                    # gen_xqa_module checks kv_cache_dtype == torch.uint8 for CACHE_ELEM_ENUM=3
++                    # and silently mis-compiles torch.float4_e2m1fn_x2 as BF16 (CACHE_ELEM_ENUM=0).
++                    kv_u8 = (
++                        kv_cache[0].view(torch.uint8),
++                        kv_cache[1].view(torch.uint8),
++                    )
++                    sf_u8 = (
++                        kv_cache_sf[0].view(torch.uint8),
++                        kv_cache_sf[1].view(torch.uint8),
++                    )
++                    return flashinfer.decode.xqa_batch_decode_with_kv_cache(
++                        query=group_query,
++                        kv_cache=kv_u8,
++                        workspace_buffer=self.workspace_buffer,
++                        block_tables=group_block_tables,
++                        seq_lens=group_seq_lens,
++                        max_seq_len=self.max_kv_len,
++                        bmm1_scale=bmm1_scale,
++                        bmm2_scale=bmm2_scale,
++                        window_left=window_left,
++                        out=group_out,
++                        sinks=sinks,
++                        kv_layout="HND",
++                        q_len_per_req=q_len_per_req,
++                        mask=(
++                            mask[: group_seq_lens.shape[0]]
++                            if mask is not None
++                            else None
++                        ),
++                        kv_cache_sf=sf_u8,
++                    )
+                 return flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                     query=group_query,
+                     kv_cache=kv_cache,
+@@ -2096,7 +2129,11 @@
+         else:
+             q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+ 
+-        if self.is_nvfp4_kvcache:
++        layer_is_nvfp4 = self.is_nvfp4_kvcache and not (
++            getattr(self.token_to_kv_pool, "hybrid_nvfp4_full_bf16_swa", False)
++            and layer.sliding_window_size >= 0
++        )
++        if layer_is_nvfp4:
+             kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)
+         else:
+             k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
+@@ -2105,7 +2142,7 @@
+             )
+             kv_cache_block_scales = None
+ 
+-        if self.is_nvfp4_kvcache:
++        if layer_is_nvfp4:
+             k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
+             bmm1_scale = q_scale * k_scale * layer.scaling
+             bmm2_scale = v_scale
+@@ -2235,7 +2272,8 @@
+         )
+ 
+         q_scale = 1.0
+-        if uses_native_fp4:
++        uses_trtllm_gen_fp4_extend = uses_native_fp4 and not self.is_xqa_impl
++        if uses_trtllm_gen_fp4_extend:
+             q = q.to(torch.float8_e4m3fn)
+         elif (
+             self.data_type == torch.float8_e4m3fn
+@@ -2243,13 +2281,17 @@
+             and not use_fused_qkv
+         ):
+             q = q.to(torch.float8_e4m3fn)
+-        if self.use_fmha_v2:
++        if self.use_fmha_v2 or self.is_xqa_impl:
+             q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+         else:
+             q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+ 
+         kv_pool_is_hnd = False
+-        if uses_native_fp4:
++        layer_uses_native_fp4 = uses_native_fp4 and not (
++            getattr(self.token_to_kv_pool, "hybrid_nvfp4_full_bf16_swa", False)
++            and layer.sliding_window_size >= 0
++        )
++        if layer_uses_native_fp4:
+             kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)
+             k_cache, v_cache = kv_cache
+         else:
+@@ -2282,7 +2324,7 @@
+             kv_cache_block_scales = None
+         # sink: additional value per head in the denominator of the softmax.
+         attention_sink = kwargs.get("sinks", None)
+-        if uses_native_fp4:
++        if layer_uses_native_fp4:
+             k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
+             bmm1_scale = q_scale * k_scale * layer.scaling
+             bmm2_scale = v_scale
+@@ -2290,7 +2332,7 @@
+             bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, q_scale)
+ 
+         page_table = self._get_layer_page_table(layer, forward_batch)
+-        native_out = self._nvfp4_output_view(q) if uses_native_fp4 else None
++        native_out = self._nvfp4_output_view(q) if uses_trtllm_gen_fp4_extend else None
+ 
+         o = None
+         if (
+@@ -2360,7 +2402,7 @@
+                     sinks=encoder_sinks,
+                     skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+                     out=native_out,
+-                    out_dtype=(None if uses_native_fp4 else self.q_data_type),
++                    out_dtype=(None if uses_trtllm_gen_fp4_extend else self.q_data_type),
+                     kv_cache_sf=kv_cache_block_scales,
+                     q_len_per_req=1,
+                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+@@ -2385,7 +2427,7 @@
+                     sinks=attention_sink,
+                     skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+                     out=native_out,
+-                    out_dtype=(None if uses_native_fp4 else self.q_data_type),
++                    out_dtype=(None if uses_trtllm_gen_fp4_extend else self.q_data_type),
+                     kv_cache_sf=kv_cache_block_scales,
+                     q_len_per_req=None,
+                     max_q_len=self.forward_metadata.max_seq_len_q,
+@@ -2408,7 +2450,7 @@
+                     window_left=layer.sliding_window_size,
+                     sinks=attention_sink,
+                     out=native_out,
+-                    out_dtype=(None if uses_native_fp4 else self.q_data_type),
++                    out_dtype=(None if uses_trtllm_gen_fp4_extend else self.q_data_type),
+                     kv_cache_sf=kv_cache_block_scales,
+                     q_len_per_req=self.forward_metadata.max_seq_len_q,
+                     mask=mask,
+@@ -2563,7 +2605,7 @@
+                         out=out,
+                     )
+ 
+-        if uses_native_fp4:
++        if uses_trtllm_gen_fp4_extend:
+             o = self._finalize_nvfp4_output(o, forward_batch)
+         return o.reshape(-1, layer.tp_q_head_num * layer.head_dim)
+ 

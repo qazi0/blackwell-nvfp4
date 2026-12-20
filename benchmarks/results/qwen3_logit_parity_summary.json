@@ -1,0 +1,28 @@
+{
+  "c1": {
+    "bucket": "c1_t4a_t4c",
+    "prompts": 12,
+    "exact_full_64tok_match": 0,
+    "first_token_match": "12/12",
+    "prefix_aligned_positions": 418,
+    "prefix_top1_agreement": 0.97129,
+    "mean_first_diverge_pos": 33.83,
+    "mean_kl_on_identical_prefix": 0.023855,
+    "median_kl_on_identical_prefix": 2.6e-05,
+    "p99_kl_on_identical_prefix": 0.249344,
+    "mean_top1_logprob_abs_diff": 0.026875
+  },
+  "c8": {
+    "bucket": "c8_t4b_w4a8_lmhead",
+    "prompts": 8,
+    "exact_full_64tok_match": 1,
+    "first_token_match": "8/8",
+    "prefix_aligned_positions": 216,
+    "prefix_top1_agreement": 0.96759,
+    "mean_first_diverge_pos": 26.12,
+    "mean_kl_on_identical_prefix": 0.023311,
+    "median_kl_on_identical_prefix": 6e-06,
+    "p99_kl_on_identical_prefix": 0.276597,
+    "mean_top1_logprob_abs_diff": 0.03417
+  }
+}

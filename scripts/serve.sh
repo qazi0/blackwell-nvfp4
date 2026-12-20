@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# Push-button OpenAI-compatible server launcher for sm120-nvfp4 on Blackwell SM120a GPUs
+# (RTX PRO 6000 Blackwell 96 GB, RTX 5090 32 GB).
+# Supports both:
+#   - Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (--preset muse-speed | muse-throughput | muse-capacity)
+#   - Generic dense NVFP4 models like nvidia/Qwen3-32B-NVFP4 (--preset dense)
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+IMAGE="${SM120_IMAGE:-lmsysorg/sglang:dev-cu13-muse-glimmer-15}"
+CONTAINER_NAME="${SM120_CONTAINER:-sm120-nvfp4-server}"
+GPU_ID="${SM120_GPU:-0}"
+PORT="${SM120_PORT:-8000}"
+PRESET="${SM120_PRESET:-muse-speed}"
+MODEL_PATH="${SM120_MODEL:-}"
+DRAFT_MODEL_PATH="${SM120_DRAFT_MODEL:-}"
+SERVED_MODEL="${SM120_SERVED_MODEL:-}"
+MEM_FRACTION="${SM120_MEM_FRACTION:-0.78}"
+CONTEXT_LENGTH="${SM120_CONTEXT_LENGTH:-}"
+CACHE_DIR="${SM120_CACHE_DIR:-${HOME}/.cache/sm120-nvfp4}"
+ACTION="start"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/serve.sh [start|stop] [options]
+
+Presets:
+  muse-speed       Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=16 (peak c=1..2 speed)
+  muse-ring        Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=16 + draft KV ring
+  muse-throughput  Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=8 (peak c=4..16 throughput)
+  muse-capacity    Muse-Glimmer-1.5-30B-NVFP4 + Hybrid NVFP4 Global KV (3.56x capacity)
+  dense            Any dense ModelOpt NVFP4 model (e.g. nvidia/Qwen3-32B-NVFP4)
+
+Options:
+  --preset NAME                Preset name (default: muse-speed)
+  --model PATH_OR_HF_ID        Target NVFP4 model (local dir or HF repo ID)
+  --draft-model PATH_OR_HF_ID  Optional DFlash-2 draft model (Muse-Glimmer presets)
+  --served-model NAME          Served OpenAI model ID
+  --gpu ID                     CUDA GPU index (default: 0)
+  --port PORT                  Host HTTP port (default: 8000)
+  --mem-fraction FLOAT         Static KV cache fraction (default: 0.78)
+  --context-length INT         Max sequence length
+  --cache-dir PATH             Persistent SGLang/FlashInfer/HF cache dir
+  --container NAME             Docker container name (default: sm120-nvfp4-server)
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    start|stop) ACTION="$1"; shift ;;
+    --preset) PRESET="$2"; shift 2 ;;
+    --model) MODEL_PATH="$2"; shift 2 ;;
+    --draft-model) DRAFT_MODEL_PATH="$2"; shift 2 ;;
+    --served-model) SERVED_MODEL="$2"; shift 2 ;;
+    --gpu) GPU_ID="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --mem-fraction) MEM_FRACTION="$2"; shift 2 ;;
+    --context-length) CONTEXT_LENGTH="$2"; shift 2 ;;
+    --cache-dir) CACHE_DIR="$2"; shift 2 ;;
+    --container) CONTAINER_NAME="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+if [ "${ACTION}" = "stop" ]; then
+  docker stop -t 30 "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  echo "[sm120-nvfp4] Stopped ${CONTAINER_NAME}."
+  exit 0
+fi
+
+if [ "${PRESET}" = "dense" ]; then
+  MODEL_PATH="${MODEL_PATH:-nvidia/Qwen3-32B-NVFP4}"
+  SERVED_MODEL="${SERVED_MODEL:-qwen3-32b-nvfp4}"
+  CONTEXT_LENGTH="${CONTEXT_LENGTH:-32768}"
+else
+  MODEL_PATH="${MODEL_PATH:-meta-models/Muse-Glimmer-1.5-30B-NVFP4}"
+  DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-meta-models/Muse-Glimmer-1.5-30B-NVFP4-Assistant}"
+  SERVED_MODEL="${SERVED_MODEL:-muse-glimmer-1.5}"
+  CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
+fi
+
+docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+mkdir -p "${CACHE_DIR}/sglang" "${CACHE_DIR}/flashinfer" "${CACHE_DIR}/hf"
+
+SGL_PY="/sgl-workspace/sglang/python/sglang"
+DOCKER_ARGS=(
+  -d
+  --name "${CONTAINER_NAME}"
+  --gpus "device=${GPU_ID}"
+  --ipc=host
+  --ulimit memlock=-1:-1
+  --shm-size=16g
+  -p "127.0.0.1:${PORT}:8000"
+  -v "${CACHE_DIR}/sglang:/root/.cache/sglang:rw"
+  -v "${CACHE_DIR}/flashinfer:/root/.cache/flashinfer:rw"
+  -v "${CACHE_DIR}/hf:/root/.cache/huggingface:rw"
+  -v "${REPO_ROOT}/csrc/sm120_nvfp4_swapab.cuh:${SGL_PY}/kernels/jit/csrc/gemm/sm120_nvfp4_swapab.cuh:ro"
+  -v "${REPO_ROOT}/csrc/sm120_w4a8_gemm.cuh:${SGL_PY}/kernels/jit/csrc/gemm/sm120_w4a8_gemm.cuh:ro"
+  -v "${REPO_ROOT}/csrc/sm120_w4a16_swapab.cuh:${SGL_PY}/kernels/jit/csrc/gemm/sm120_w4a16_swapab.cuh:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/muse_sm120_t4a.py:${SGL_PY}/srt/models/muse_sm120_t4a.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/muse_sm120_t4b.py:${SGL_PY}/srt/models/muse_sm120_t4b.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/muse_sm120_t4c.py:${SGL_PY}/srt/models/muse_sm120_t4c.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/muse_glimmer.py:${SGL_PY}/srt/models/muse_glimmer.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/qwen2.py:${SGL_PY}/srt/models/qwen2.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/dflash.py:${SGL_PY}/srt/models/dflash.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/modelopt_quant.py:${SGL_PY}/srt/layers/quantization/modelopt_quant.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/dflash_utils.py:${SGL_PY}/srt/speculative/dflash_utils.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/fused_kv_materialize.py:${SGL_PY}/kernels/ops/speculative/fused_kv_materialize.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/swa_memory_pool.py:${SGL_PY}/srt/mem_cache/swa_memory_pool.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/flashinfer_backend.py:${SGL_PY}/srt/layers/attention/flashinfer_backend.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/trtllm_mha_backend.py:${SGL_PY}/srt/layers/attention/trtllm_mha_backend.py:ro"
+  -e SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+  -e SM120_NVFP4_MLP=1
+  -e SM120_NVFP4_MAX_M=64
+)
+
+if [ -d "${MODEL_PATH}" ]; then
+  ABS_MODEL="$(cd "${MODEL_PATH}" && pwd)"
+  DOCKER_ARGS+=(-v "${ABS_MODEL}:/models/target:ro")
+  MODEL_ARG="/models/target"
+else
+  MODEL_ARG="${MODEL_PATH}"
+fi
+
+DRAFT_ARG=""
+if [ -n "${DRAFT_MODEL_PATH}" ]; then
+  if [ -d "${DRAFT_MODEL_PATH}" ]; then
+    ABS_DRAFT="$(cd "${DRAFT_MODEL_PATH}" && pwd)"
+    DOCKER_ARGS+=(-v "${ABS_DRAFT}:/models/draft:ro")
+    DRAFT_ARG="/models/draft"
+  else
+    DRAFT_ARG="${DRAFT_MODEL_PATH}"
+  fi
+fi
+
+if [ -n "${HF_TOKEN:-}" ]; then
+  DOCKER_ARGS+=(-e "HF_TOKEN=${HF_TOKEN}")
+fi
+
+SGLANG_ARGS=(
+  python3 -m sglang.launch_server
+  --model-path "${MODEL_ARG}"
+  --served-model-name "${SERVED_MODEL}"
+  --host 0.0.0.0
+  --port 8000
+  --enable-metrics
+  --mem-fraction-static "${MEM_FRACTION}"
+  --context-length "${CONTEXT_LENGTH}"
+  --fp4-gemm-backend flashinfer_cutedsl
+)
+
+case "${PRESET}" in
+  dense)
+    DOCKER_ARGS+=(-e SM120_NVFP4_GEMM=1)
+    SGLANG_ARGS+=(--cuda-graph-max-bs-decode 64)
+    ;;
+  muse-speed|muse-ring|muse-throughput|muse-capacity)
+    DOCKER_ARGS+=(
+      -e MUSE_TURBO_FUSED_QKV_GATE=1
+      -e MUSE_TURBO_FUSED_DRAFT_KV=1
+      -e MUSE_TURBO_SM120_MLP_T4A=1
+      -e MUSE_TURBO_T4A_MAX_M=64
+      -e MUSE_TURBO_SM120_W4A8_T4B=1
+      -e MUSE_TURBO_W4A8_INCLUDE_LM_HEAD=1
+      -e MUSE_TURBO_SM120_W4A16_T4C=1
+      -e MUSE_TURBO_T4C_MAX_M=32
+    )
+    SGLANG_ARGS+=(
+      --trust-remote-code
+      --language-model-only
+      --tool-call-parser muse
+      --reasoning-parser muse
+      --cuda-graph-max-bs-decode 32
+      --decode-attention-backend trtllm_mha
+      --prefill-attention-backend flashinfer
+      --speculative-algorithm DFLASH
+      --speculative-draft-model-path "${DRAFT_ARG}"
+    )
+    if [ "${PRESET}" = "muse-speed" ]; then
+      SGLANG_ARGS+=(--speculative-num-draft-tokens 16)
+    elif [ "${PRESET}" = "muse-ring" ]; then
+      DOCKER_ARGS+=(-e SGLANG_OPT_DFLASH_DRAFT_KV_RING=1)
+      SGLANG_ARGS+=(--speculative-num-draft-tokens 16 --speculative-draft-attention-backend trtllm_mha)
+    elif [ "${PRESET}" = "muse-throughput" ]; then
+      SGLANG_ARGS+=(--speculative-num-draft-tokens 8)
+    elif [ "${PRESET}" = "muse-capacity" ]; then
+      DOCKER_ARGS+=(-e MUSE_TURBO_HYBRID_NVFP4_KV=1)
+      SGLANG_ARGS+=(
+        --kv-cache-dtype nvfp4
+        --speculative-draft-kv-cache-dtype bf16
+        --speculative-attention-mode decode
+        --max-total-tokens 1048576
+        --swa-full-tokens-ratio 0.85
+        --speculative-num-draft-tokens 16
+      )
+    fi
+    ;;
+  *)
+    echo "ERROR: Unknown --preset '${PRESET}'" >&2
+    exit 1
+    ;;
+esac
+
+echo "[sm120-nvfp4] Starting ${CONTAINER_NAME} on GPU ${GPU_ID} (port ${PORT}, preset=${PRESET})..."
+docker run "${DOCKER_ARGS[@]}" "${IMAGE}" "${SGLANG_ARGS[@]}" >/dev/null
+
+t0=$(date +%s)
+for _ in $(seq 1 240); do
+  if ! docker ps --format '{{.Names}}' | grep -qx "${CONTAINER_NAME}"; then
+    echo "[sm120-nvfp4] ERROR: container exited early:" >&2
+    docker logs --tail 60 "${CONTAINER_NAME}" >&2 || true
+    exit 1
+  fi
+  if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    dt=$(( $(date +%s) - t0 ))
+    echo "[sm120-nvfp4] READY in ${dt}s at http://127.0.0.1:${PORT}/v1 (model=${SERVED_MODEL})"
+    exit 0
+  fi
+  sleep 2
+done
+
+echo "[sm120-nvfp4] ERROR: timed out waiting for /health" >&2
+docker logs --tail 60 "${CONTAINER_NAME}" >&2 || true
+exit 1
