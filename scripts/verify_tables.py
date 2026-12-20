@@ -2,9 +2,10 @@
 """Recompute every published benchmark number in blackwell-nvfp4 directly from
 benchmarks/results/*.json:
   1. Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (6 engines, 300 W & 600 W)
-  2. nvidia/Qwen3-32B-NVFP4 (4 arms, 300 W & 600 W)
-  3. Dual-model Layer-0 W4A4 Swap-AB microbenchmark (t4a_v4_dual_model_microbench.json)
-  4. End-to-end greedy logit parity (52L Muse-Glimmer + 64L Qwen3-32B)
+  2. nvidia/Qwen3.8-27B-NVFP4 + MTP (4 arms, 300 W & 600 W)
+  3. nvidia/Qwen3-32B-NVFP4 (4 arms, 300 W & 600 W)
+  4. Layer-0 W4A4 Swap-AB FFN microbenchmarks (all 3 dense models)
+  5. End-to-end greedy logit parity (all 3 models)
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ def drop_slowest(vals: list[float]) -> float:
     return round(statistics.median(sorted(vals)[1:]), 2)
 
 
-def print_section(title: str, engines: dict[str, dict], cells: list[tuple[int, str]]) -> None:
+def print_section(title: str, engines: dict[str, dict], cells: list[tuple[int, str]], show_step: bool = False) -> None:
     print(f"\n================ {title} ================")
     for key in cells:
         c, pb = key
@@ -60,6 +61,11 @@ def print_section(title: str, engines: dict[str, dict], cells: list[tuple[int, s
                 val = r["stream_med_tps"]
                 ttft = r["ttft_med_s"]
                 extra = f"ttft={ttft:.2f}s"
+                if show_step:
+                    st_ms = statistics.median(
+                        [s["gen_s"] * 1000.0 / max(s["chunks"], 1) for run in r["runs"] for s in run["streams"]]
+                    )
+                    extra = f"step={st_ms:.2f}ms,{extra}"
                 if pb == "4k" and len(r.get("stream_all_tps") or []) >= 6:
                     extra += f",ds={drop_slowest(r['stream_all_tps']):.1f}"
                 parts.append(f"{name}={val:.1f}({extra})")
@@ -99,6 +105,22 @@ def main() -> None:
     print_section("MUSE-GLIMMER-1.5 + DFLASH-2 @ 300 W MAX-Q", mg_300, mg_cells)
     print_section("MUSE-GLIMMER-1.5 + DFLASH-2 @ 600 W STOCK", mg_600, mg_cells)
 
+    q38_cells = [(1, "4k"), (1, "30k"), (4, "4k"), (8, "4k"), (16, "4k")]
+    q38_300 = {
+        "Ours": cell_map("qwen38_mtp_blackwell_nvfp4_300w.json"),
+        "SGLang(cutedsl)": cell_map("qwen38_mtp_sglang_cutedsl_300w.json"),
+        "SGLang(cutlass)": cell_map("qwen38_mtp_sglang_cutlass_300w.json"),
+        "vLLM": cell_map("qwen38_mtp_vllm_300w.json"),
+    }
+    q38_600 = {
+        "Ours": cell_map("qwen38_mtp_blackwell_nvfp4_600w.json"),
+        "SGLang(cutedsl)": cell_map("qwen38_mtp_sglang_cutedsl_600w.json"),
+        "SGLang(cutlass)": cell_map("qwen38_mtp_sglang_cutlass_600w.json"),
+        "vLLM": cell_map("qwen38_mtp_vllm_600w.json"),
+    }
+    print_section("QWEN3.8-27B-NVFP4 + MTP @ 300 W MAX-Q", q38_300, q38_cells, show_step=True)
+    print_section("QWEN3.8-27B-NVFP4 + MTP @ 600 W STOCK", q38_600, q38_cells, show_step=True)
+
     q3_cells = [(1, "4k"), (1, "30k"), (4, "4k"), (8, "4k"), (16, "4k"), (32, "4k"), (64, "4k")]
     q3_300 = {
         "Ours": cell_map("qwen3_sm120_nvfp4_300w.json"),
@@ -115,10 +137,10 @@ def main() -> None:
     print_section("QWEN3-32B-NVFP4 @ 300 W MAX-Q", q3_300, q3_cells)
     print_section("QWEN3-32B-NVFP4 @ 600 W STOCK", q3_600, q3_cells)
 
+    print("\n================ LAYER-0 W4A4 SWAP-AB FFN MICROBENCH (300 W, peak 1504.8 GB/s) ================")
     mb_path = os.path.join(RES_DIR, "t4a_v4_dual_model_microbench.json")
     if os.path.exists(mb_path):
         mb = load("t4a_v4_dual_model_microbench.json")
-        print(f"\n================ LAYER-0 W4A4 SWAP-AB FFN MICROBENCH ({mb['enforced_power_limit_w']:.0f} W, peak {mb['measured_peak_ro_bw_gbps']:.1f} GB/s) ================")
         for mname, mdata in mb["models"].items():
             print(f"  [{mname}] H={mdata['H']} I={mdata['I']} bytes={mdata['total_weight_scale_bytes']/1e6:.2f} MB")
             for row in mdata["rows"]:
@@ -128,9 +150,24 @@ def main() -> None:
                     f"| cutedsl={row['cutedsl_ffn_us']:5.1f}us ({row['speedup_vs_cutedsl']:.2f}x) "
                     f"| dn_cos={row['dn_cos']:.6f} max={row['dn_max_err']:.5f}"
                 )
+    q38_mb = os.path.join(RES_DIR, "qwen38_27b_layer0_microbench.json")
+    if os.path.exists(q38_mb):
+        q = load("qwen38_27b_layer0_microbench.json")
+        print(f"  [qwen3.8_27b_layer0] H={q['H']} I={q['I']} bytes={q['total_weight_scale_bytes']/1e6:.2f} MB")
+        for row in q["rows"]:
+            print(
+                f"    M={row['M']:2d} | ours={row['ours_mlp_us']:5.1f}us ({row['ours_mlp_gbps']:6.1f} GB/s, gu={row['ours_gu_gbps']:6.1f}) "
+                f"| cutlass={row['cutlass_mlp_us']:5.1f}us ({row['speedup_vs_cutlass']:.2f}x) "
+                f"| cutedsl={row['cutedsl_mlp_us']:5.1f}us ({row['speedup_vs_cutedsl']:.2f}x) "
+                f"| dn_cos={row['dn_cos']:.6f} max={row['dn_max_err']:.5f}"
+            )
 
     print("\n================ END-TO-END LOGIT PARITY ================")
-    for label, fn in [("Muse-Glimmer-1.5 (52L)", "logit_parity_summary.json"), ("Qwen3-32B (64L)", "qwen3_logit_parity_summary.json")]:
+    for label, fn in [
+        ("Muse-Glimmer-1.5 (52L)", "logit_parity_summary.json"),
+        ("Qwen3.8-27B (64L MTP)", "qwen38_mtp_logit_parity_summary.json"),
+        ("Qwen3-32B (64L)", "qwen3_logit_parity_summary.json"),
+    ]:
         p = os.path.join(RES_DIR, fn)
         if not os.path.exists(p):
             continue

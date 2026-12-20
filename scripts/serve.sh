@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Push-button OpenAI-compatible server launcher for blackwell-nvfp4 on Blackwell SM120a GPUs
-# (RTX PRO 6000 Blackwell 96 GB, RTX 5090 32 GB).
-# Supports both:
+# Push-button OpenAI-compatible SGLang launcher for blackwell-nvfp4 on Blackwell SM120a GPUs
+# (tested on 1x RTX PRO 6000 Blackwell 96 GB; SPLIT_K auto-queries SM count for other sm_120a GPUs).
+# Supports:
 #   - Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (--preset muse-speed | muse-throughput | muse-capacity)
-#   - Generic dense NVFP4 models like nvidia/Qwen3-32B-NVFP4 (--preset dense)
+#   - Generic dense ModelOpt NVFP4 models like nvidia/Qwen3.8-27B-NVFP4 or nvidia/Qwen3-32B-NVFP4 (--preset dense)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -104,6 +104,7 @@ DOCKER_ARGS=(
   -v "${REPO_ROOT}/sglang_overlays/python/muse_sm120_t4c.py:${SGL_PY}/srt/models/muse_sm120_t4c.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/muse_glimmer.py:${SGL_PY}/srt/models/muse_glimmer.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/qwen2.py:${SGL_PY}/srt/models/qwen2.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/qwen2_moe.py:${SGL_PY}/srt/models/qwen2_moe.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/dflash.py:${SGL_PY}/srt/models/dflash.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/modelopt_quant.py:${SGL_PY}/srt/layers/quantization/modelopt_quant.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/dflash_utils.py:${SGL_PY}/srt/speculative/dflash_utils.py:ro"

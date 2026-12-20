@@ -949,13 +949,25 @@ static inline void check_scalar_f32(tvm::ffi::TensorView t, const char* name) {
   CHECK_HOST(t.dtype().bits == 32 && t.dtype().code == kDLFloat) << name << " must be float32";
 }
 
-static inline uint32_t select_split_k(uint32_t grid_x, uint32_t total_stages, int64_t partials_numel, uint32_t M, uint32_t N) {
+static inline uint32_t get_sm_count(int device_id) {
+  static uint32_t cached[16] = {0};
+  if (device_id >= 0 && device_id < 16 && cached[device_id] != 0u) return cached[device_id];
+  int sms = 188;
+  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_id);
+  uint32_t res = (sms > 0) ? static_cast<uint32_t>(sms) : 188u;
+  if (device_id >= 0 && device_id < 16) cached[device_id] = res;
+  return res;
+}
+
+static inline uint32_t select_split_k(
+    uint32_t grid_x, uint32_t total_stages, int64_t partials_numel, uint32_t M, uint32_t N, int device_id) {
   auto fits = [&](uint32_t sk) {
     return partials_numel >= static_cast<int64_t>(sk) * M * N;
   };
-  if (grid_x <= 94u && total_stages >= 8u && fits(4u)) return 4u;
-  if (grid_x <= 125u && total_stages >= 6u && fits(3u)) return 3u;
-  if (grid_x <= 188u && total_stages >= 4u && fits(2u)) return 2u;
+  const uint32_t target_slots = 2u * get_sm_count(device_id);
+  if (grid_x * 4u <= target_slots && total_stages >= 8u && fits(4u)) return 4u;
+  if (grid_x * 3u <= target_slots && total_stages >= 6u && fits(3u)) return 3u;
+  if (grid_x * 2u <= target_slots && total_stages >= 4u && fits(2u)) return 2u;
   return 1u;
 }
 
@@ -1154,7 +1166,7 @@ struct MuseSm120Nvfp4Ops {
     const uint32_t grid_x = N / 64u;
     const bool use_bk512 = (M <= 16u) && (K % 512u == 0u);
     const uint32_t bk_val = use_bk512 ? 512u : 256u;
-    const uint32_t sk = select_split_k(grid_x, K / bk_val, partials.numel(), M, N);
+    const uint32_t sk = select_split_k(grid_x, K / bk_val, partials.numel(), M, N, dev.unwrap().device_id);
     const uint32_t total_vec4 = (M * N) >> 2;
 
     auto launch = [&]<uint32_t NT, uint32_t BK, uint32_t SK>() {
@@ -1241,7 +1253,7 @@ struct MuseSm120Nvfp4Ops {
     const uint32_t grid_x = N / 64u;
     const bool use_bk512 = (M <= 16u) && (K % 512u == 0u);
     const uint32_t bk_val = use_bk512 ? 512u : 256u;
-    const uint32_t sk = select_split_k(grid_x, K / bk_val, partials.numel(), M, N);
+    const uint32_t sk = select_split_k(grid_x, K / bk_val, partials.numel(), M, N, dev.unwrap().device_id);
     const uint32_t total_vec4 = (M * N) >> 2;
     CHECK_HOST(partials.numel() >= static_cast<int64_t>(sk) * M * N) << "partials too small";
 
@@ -1320,7 +1332,7 @@ struct MuseSm120Nvfp4Ops {
     const uint32_t grid_x = H / 64u;
     const bool use_bk512 = (M <= 16u) && (K % 512u == 0u);
     const uint32_t bk_val = use_bk512 ? 512u : 256u;
-    const uint32_t sk = select_split_k(grid_x, K / bk_val, partials.numel(), M, H);
+    const uint32_t sk = select_split_k(grid_x, K / bk_val, partials.numel(), M, H, dev.unwrap().device_id);
     CHECK_HOST(partials.numel() >= static_cast<int64_t>(sk) * M * H) << "partials too small";
 
     auto launch = [&]<uint32_t NT, uint32_t BK, uint32_t SK>() {
