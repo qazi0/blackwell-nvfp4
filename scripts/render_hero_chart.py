@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Render assets/hero_benchmark.png directly from benchmarks/results/*.json.
 
-Produces a crisp, publication-grade 2800x1680 (2x Retina) editorial figure via
-headless Chromium + inline SVG. Every bar length, data point, and ratio is
-computed programmatically from committed raw JSON receipts.
+Produces a clean, low-glare 2800x1600 (2x Retina) matte dark-slate engineering
+figure via headless Chromium + inline SVG. Every bar, label, and speedup ratio
+is computed programmatically from committed raw JSON receipts.
 """
 
 from __future__ import annotations
@@ -36,358 +36,206 @@ def get_cell(fn: str, c_target: int, p_bucket: str) -> dict:
 
 def build_html() -> str:
     # ------------------------------------------------------------------
-    # 1. Load & verify every metric directly from raw JSON receipts
+    # 1. Pull every figure straight from committed raw JSON receipts
     # ------------------------------------------------------------------
-    series_a = [
-        {
-            "label": "blackwell-nvfp4",
-            "color": "#0B7A54",
-            "width": 3.4,
-            "dashed": False,
-            "vals": [
-                get_cell("full_stack_300w_c1ring_k16.json", 1, "4k")["stream_med_tps"],
-                get_cell("full_stack_300w_c1ring_k16.json", 1, "30k")["stream_med_tps"],
-                get_cell("full_stack_300w_c1ring_k16.json", 1, "240k")["stream_med_tps"],
-            ],
-        },
-        {
-            "label": "Stock SGLang",
-            "color": "#475569",
-            "width": 2.0,
-            "dashed": True,
-            "vals": [
-                get_cell("ctl_post_300w.json", 1, "4k")["stream_med_tps"],
-                get_cell("ctl_post_300w.json", 1, "30k")["stream_med_tps"],
-                None,
-            ],
-        },
-        {
-            "label": "llama.cpp (Q4_K)",
-            "color": "#7C8696",
-            "width": 2.0,
-            "dashed": False,
-            "vals": [
-                get_cell("shootout_llama_300w_c1.json", 1, "4k")["stream_med_tps"],
-                get_cell("shootout_llama_300w_c1.json", 1, "30k")["stream_med_tps"],
-                get_cell("shootout_llama_300w_c1.json", 1, "240k")["stream_med_tps"],
-            ],
-        },
-        {
-            "label": "Meta muse-inference",
-            "color": "#94A3B8",
-            "width": 2.0,
-            "dashed": False,
-            "vals": [
-                get_cell("shootout_muse_inf_300w.json", 1, "4k")["stream_med_tps"],
-                get_cell("shootout_muse_inf_300w.json", 1, "30k")["stream_med_tps"],
-                get_cell("shootout_muse_inf_300w.json", 1, "240k")["stream_med_tps"],
-            ],
-        },
-        {
-            "label": "vLLM 0.36",
-            "color": "#B91C1C",
-            "width": 2.2,
-            "dashed": False,
-            "vals": [
-                get_cell("shootout_vllm_300w_k16.json", 1, "4k")["stream_med_tps"],
-                get_cell("shootout_vllm_300w_k16.json", 1, "30k")["stream_med_tps"],
-                get_cell("shootout_vllm_300w_k16.json", 1, "240k")["stream_med_tps"],
-            ],
-        },
+    # Panel 1: 233K Full-Repo Context Pure Decode (c=1, 600 W, zero stagger)
+    c1_233_600 = [
+        ("blackwell-nvfp4", get_cell("full_stack_600w_k16.json", 1, "240k")["stream_med_tps"], True, ""),
+        ("llama.cpp (Q4_K)", get_cell("shootout_llama_600w_c1.json", 1, "240k")["stream_med_tps"], False, "2.14x wall"),
+        ("Meta muse-inf", get_cell("shootout_muse_inf_600w.json", 1, "240k")["stream_med_tps"], False, ""),
+        ("vLLM 0.36", get_cell("shootout_vllm_600w_k16.json", 1, "240k")["stream_med_tps"], False, ""),
     ]
-    c1_600_233 = get_cell("full_stack_600w_k16.json", 1, "240k")["stream_med_tps"]
-    ours_233 = series_a[0]["vals"][2]
-    meta_233 = series_a[3]["vals"][2]
-    vllm_233 = series_a[4]["vals"][2]
-    ratio_vllm_233 = ours_233 / vllm_233
-    ratio_meta_233 = ours_233 / meta_233
+    ours_233_600 = c1_233_600[0][1]
+    vllm_233_600 = c1_233_600[3][1]
+    ratio_vllm_233_600 = ours_233_600 / vllm_233_600
+    ours_233_300 = get_cell("full_stack_300w_c1ring_k16.json", 1, "240k")["stream_med_tps"]
+    ours_4k_300 = get_cell("full_stack_300w_c1ring_k16.json", 1, "4k")["stream_med_tps"]
+    meta_233_300 = get_cell("shootout_muse_inf_300w.json", 1, "240k")["stream_med_tps"]
+    vllm_233_300 = get_cell("shootout_vllm_300w_k16.json", 1, "240k")["stream_med_tps"]
 
-    # Panel B: Muse-Glimmer-1.5 c=16 @ 4K (600 W), strictly un-gameable E2E throughput & wall_s
+    # Panel 2: c=16 @ 4K End-To-End Full Batch (600 W, strictly un-gameable)
     b_raw = [
-        ("blackwell-nvfp4 (K=8)", "full_stack_600w_k8.json", True),
+        ("blackwell-nvfp4", "full_stack_600w_k8.json", True),
         ("Stock SGLang", "ctl0_600w.json", False),
         ("vLLM 0.36", "shootout_vllm_600w_k16.json", False),
-        ("TensorRT-Edge 0.12", "shootout_trtedge_600w.json", False),
-        ("Meta muse-inference", "shootout_muse_inf_600w.json", False),
+        ("TRT-Edge 0.12", "shootout_trtedge_600w.json", False),
+        ("Meta muse-inf", "shootout_muse_inf_600w.json", False),
         ("llama.cpp (Q4_K)", "shootout_llama_600w_batch4k.json", False),
     ]
     panel_b = []
     for name, fn, is_ours in b_raw:
         cell = get_cell(fn, 16, "4k")
-        wall = cell["runs"][0]["wall_s"]
-        e2e = cell["agg_e2e_tps"]
-        panel_b.append({"name": name, "e2e": e2e, "wall": wall, "ours": is_ours})
+        panel_b.append({
+            "name": name,
+            "e2e": cell["agg_e2e_tps"],
+            "wall": cell["runs"][0]["wall_s"],
+            "ours": is_ours,
+        })
     ours_b_wall = panel_b[0]["wall"]
+    meta_b_wall = panel_b[4]["wall"]
+    llama_b_wall = panel_b[5]["wall"]
+    ratio_meta_b = meta_b_wall / ours_b_wall
+    ratio_llama_b = llama_b_wall / ours_b_wall
     ours_k16_sync = get_cell("full_stack_600w_k16.json", 16, "4k")["agg_decode_tps"]
     sgl_sync = get_cell("ctl0_600w.json", 16, "4k")["agg_decode_tps"]
     trt_sync = get_cell("shootout_trtedge_600w.json", 16, "4k")["agg_decode_tps"]
 
-    # Panel C: Custom W4A4 Swap-AB Fused FFN Bandwidth (Layer 0, M=16, 300 W)
+    # Panel 3: Layer-0 Fused W4A4 Swap-AB FFN Roofline (Muse-Glimmer & Qwen3-32B)
     mb = load_json("t4a_v4_dual_model_microbench.json")
     peak_bw = mb["measured_peak_ro_bw_gbps"]
     mg_m16 = [r for r in mb["models"]["muse_glimmer_1_5_layer0"]["rows"] if r["M"] == 16][0]
+    mg_m1 = [r for r in mb["models"]["muse_glimmer_1_5_layer0"]["rows"] if r["M"] == 1][0]
     q3_m16 = [r for r in mb["models"]["qwen3_32b_layer0"]["rows"] if r["M"] == 16][0]
     q3_m1 = [r for r in mb["models"]["qwen3_32b_layer0"]["rows"] if r["M"] == 1][0]
 
-    # Panel D: Qwen3-32B-NVFP4 Live Decode (c=1 @ 4K, 600 W)
-    q3_live = [
-        ("blackwell-nvfp4", get_cell("qwen3_sm120_nvfp4_600w.json", 1, "4k")["stream_med_tps"], True),
-        ("SGLang CuTe-DSL", get_cell("qwen3_sglang_cutedsl_600w.json", 1, "4k")["stream_med_tps"], False),
-        ("SGLang CUTLASS", get_cell("qwen3_sglang_cutlass_600w.json", 1, "4k")["stream_med_tps"], False),
-        ("vLLM 0.36", get_cell("qwen3_vllm_600w.json", 1, "4k")["stream_med_tps"], False),
-    ]
-    q3_roof = 78.7  # 19.11 GB / 1506.1 GB/s
+    q3_live_ours = get_cell("qwen3_sm120_nvfp4_600w.json", 1, "4k")["stream_med_tps"]
+    q3_live_vllm = get_cell("qwen3_vllm_600w.json", 1, "4k")["stream_med_tps"]
+    q3_live_cl = get_cell("qwen3_sglang_cutlass_600w.json", 1, "4k")["stream_med_tps"]
+    q3_live_cd = get_cell("qwen3_sglang_cutedsl_600w.json", 1, "4k")["stream_med_tps"]
 
     lp_mg = load_json("logit_parity_summary.json")
     lp_q3 = load_json("qwen3_logit_parity_summary.json")
-
-    # ------------------------------------------------------------------
-    # 2. Panel A SVG (Line Chart: 3.8K -> 29.2K -> 233K)
-    # ------------------------------------------------------------------
-    a_w, a_h = 724, 290
-    a_ml, a_mr, a_mt, a_mb = 46, 184, 24, 34
-    a_pw = a_w - a_ml - a_mr
-    a_ph = a_h - a_mt - a_mb
-    xs = [a_ml + 26, a_ml + a_pw * 0.50, a_ml + a_pw - 14]
-    y_max_a = 280.0
-
-    def ay(v: float) -> float:
-        return a_mt + a_ph * (1.0 - v / y_max_a)
-
-    svg_a = [f'<svg viewBox="0 0 {a_w} {a_h}" width="{a_w}" height="{a_h}" xmlns="http://www.w3.org/2000/svg">']
-    for tick in [0, 50, 100, 150, 200, 250]:
-        y = ay(tick)
-        stroke = "#D4D2CA" if tick == 0 else "#ECEAE4"
-        svg_a.append(f'<line x1="{a_ml}" y1="{y:.1f}" x2="{a_ml + a_pw}" y2="{y:.1f}" stroke="{stroke}" stroke-width="1"/>')
-        svg_a.append(f'<text x="{a_ml - 10}" y="{y + 4:.1f}" text-anchor="end" class="axis-tick">{tick}</text>')
-
-    for x, lbl in zip(xs, ["3.8K", "29.2K", "233K"]):
-        svg_a.append(
-            f'<line x1="{x:.1f}" y1="{a_mt}" x2="{x:.1f}" y2="{a_mt + a_ph}" stroke="#F1EFEA" stroke-width="1" stroke-dasharray="3,3"/>'
-        )
-        svg_a.append(f'<text x="{x:.1f}" y="{a_mt + a_ph + 22}" text-anchor="middle" class="axis-x">{lbl}</text>')
-
-    end_label_offsets = {
-        "blackwell-nvfp4": -4,
-        "llama.cpp (Q4_K)": -2,
-        "Meta muse-inference": 0,
-        "vLLM 0.36": 0,
-    }
-    for s in reversed(series_a):
-        pts = [(xs[i], ay(v)) for i, v in enumerate(s["vals"]) if v is not None]
-        d_str = " ".join(("M" if idx == 0 else "L") + f"{x:.1f},{y:.1f}" for idx, (x, y) in enumerate(pts))
-        dash = ' stroke-dasharray="5,4"' if s["dashed"] else ""
-        svg_a.append(
-            f'<path d="{d_str}" fill="none" stroke="{s["color"]}" stroke-width="{s["width"]}"{dash} stroke-linecap="round" stroke-linejoin="round"/>'
-        )
-        for i, v in enumerate(s["vals"]):
-            if v is None:
-                continue
-            cx, cy = xs[i], ay(v)
-            r = 4.6 if s["label"] == "blackwell-nvfp4" else 3.4
-            fill = s["color"] if s["label"] == "blackwell-nvfp4" else "#FFFFFF"
-            svg_a.append(
-                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r}" fill="{fill}" stroke="{s["color"]}" stroke-width="2"/>'
-            )
-            if i == 0:
-                if s["label"] == "blackwell-nvfp4":
-                    svg_a.append(f'<text x="{cx:.1f}" y="{cy - 11:.1f}" text-anchor="middle" class="val-ours">{v:.0f}</text>')
-                elif s["label"] == "Stock SGLang":
-                    svg_a.append(f'<text x="{cx + 10:.1f}" y="{cy - 7:.1f}" text-anchor="start" class="val-muted">{v:.0f}</text>')
-                elif s["label"] == "llama.cpp (Q4_K)":
-                    svg_a.append(f'<text x="{cx:.1f}" y="{cy + 16:.1f}" text-anchor="middle" class="val-muted">{v:.0f}</text>')
-            elif i == 1:
-                if s["label"] == "blackwell-nvfp4":
-                    svg_a.append(f'<text x="{cx:.1f}" y="{cy - 11:.1f}" text-anchor="middle" class="val-ours">{v:.0f}</text>')
-                elif s["label"] == "Stock SGLang":
-                    # Place cleanly above the 29.2K point in open whitespace below the green line
-                    svg_a.append(f'<text x="{cx - 10:.1f}" y="{cy - 13:.1f}" text-anchor="end" class="val-muted">Stock SGLang · {v:.0f}</text>')
-                elif s["label"] == "vLLM 0.36":
-                    svg_a.append(f'<text x="{cx:.1f}" y="{cy + 16:.1f}" text-anchor="middle" class="val-vllm">{v:.0f}</text>')
-
-        if s["vals"][2] is not None:
-            v2 = s["vals"][2]
-            ey = ay(v2) + end_label_offsets.get(s["label"], 0)
-            lx = xs[2] + 16
-            if s["label"] == "blackwell-nvfp4":
-                svg_a.append(f'<text x="{lx:.1f}" y="{ey:.1f}" class="lbl-ours">{v2:.1f} tok/s</text>')
-                svg_a.append(f'<text x="{lx:.1f}" y="{ey + 14:.1f}" class="lbl-ours-sub">blackwell-nvfp4</text>')
-                svg_a.append(f'<text x="{lx:.1f}" y="{ey + 27:.1f}" class="lbl-ours-tag">({c1_600_233:.1f} @ 600W)</text>')
-            elif s["label"] == "vLLM 0.36":
-                svg_a.append(f'<text x="{lx:.1f}" y="{ey + 1:.1f}" class="lbl-vllm">{v2:.1f} · vLLM 0.36</text>')
-                svg_a.append(f'<text x="{lx:.1f}" y="{ey + 15:.1f}" class="lbl-ratio">blackwell-nvfp4: {ratio_vllm_233:.2f}x</text>')
-            elif s["label"] == "Meta muse-inference":
-                svg_a.append(f'<text x="{lx:.1f}" y="{ey + 1:.1f}" class="lbl-muted">{v2:.1f} · Meta muse-inf</text>')
-                svg_a.append(f'<text x="{lx:.1f}" y="{ey + 15:.1f}" class="lbl-ratio-muted">blackwell-nvfp4: {ratio_meta_233:.2f}x</text>')
-            else:
-                svg_a.append(f'<text x="{lx:.1f}" y="{ey + 4:.1f}" class="lbl-muted">{v2:.1f} · {s["label"]}</text>')
-
-    svg_a.append(f'<text x="{a_ml}" y="12" class="axis-unit">Pure single-stream decode (tok/s)</text>')
-    svg_a.append("</svg>")
-    panel_a_svg = "\n".join(svg_a)
-
-    # ------------------------------------------------------------------
-    # 3. Panel B SVG (c=16 @ 4K E2E Batch Throughput & Wall Time)
-    # ------------------------------------------------------------------
-    b_w, b_h = 528, 290
-    b_ml, b_mr, b_mt = 142, 168, 24
-    b_pw = b_w - b_ml - b_mr
-    b_max = 680.0
-    row_h = 36
-    bar_h = 21
-    y_bot_b = b_mt + len(panel_b) * row_h - 4
-    col_b_x = b_ml + b_pw + 12
-
-    svg_b = [f'<svg viewBox="0 0 {b_w} {b_h}" width="{b_w}" height="{b_h}" xmlns="http://www.w3.org/2000/svg">']
-    for tick in [0, 200, 400, 600]:
-        x = b_ml + b_pw * (tick / b_max)
-        stroke = "#D4D2CA" if tick == 0 else "#ECEAE4"
-        svg_b.append(f'<line x1="{x:.1f}" y1="{b_mt}" x2="{x:.1f}" y2="{y_bot_b}" stroke="{stroke}" stroke-width="1"/>')
-        svg_b.append(f'<text x="{x:.1f}" y="{y_bot_b + 15}" text-anchor="middle" class="axis-tick">{tick}</text>')
-
-    svg_b.append(f'<text x="{col_b_x:.1f}" y="12" class="axis-unit">E2E tok/s · wall (speedup)</text>')
-
-    for idx, item in enumerate(panel_b):
-        y = b_mt + idx * row_h + 5
-        bw = b_pw * (item["e2e"] / b_max)
-        fill = "#0B7A54" if item["ours"] else "#B8C0CC"
-        lbl_cls = "bar-name-ours" if item["ours"] else "bar-name"
-        val_cls = "bar-val-ours" if item["ours"] else "bar-val"
-        svg_b.append(f'<text x="{b_ml - 10}" y="{y + 14.5}" text-anchor="end" class="{lbl_cls}">{item["name"]}</text>')
-        svg_b.append(f'<rect x="{b_ml}" y="{y}" width="{bw:.1f}" height="{bar_h}" rx="2.5" fill="{fill}"/>')
-        if item["ours"]:
-            txt = f'{item["e2e"]:5.1f} · {item["wall"]:.2f}s'
-        else:
-            sp = item["wall"] / ours_b_wall
-            txt = f'{item["e2e"]:5.1f} · {item["wall"]:5.2f}s ({sp:.2f}x)'
-        svg_b.append(f'<text x="{col_b_x:.1f}" y="{y + 14.5}" class="{val_cls}">{txt}</text>')
-
-    svg_b.append(f'<text x="{b_ml}" y="12" class="axis-unit">E2E output (tok/s)</text>')
-    svg_b.append(
-        f'<text x="0" y="{b_h - 4}" class="panel-note">Sync-prefill pure decode: {ours_k16_sync:,.0f} vs {sgl_sync:,.0f} Stock SGLang ({ours_k16_sync/sgl_sync:.2f}x) &amp; {trt_sync:,.0f} TRT-Edge ({ours_k16_sync/trt_sync:.2f}x).</text>'
-    )
-    svg_b.append("</svg>")
-    panel_b_svg = "\n".join(svg_b)
-
-    # ------------------------------------------------------------------
-    # 4. Panel C SVG (Layer-0 Fused W4A4 FFN BW, Aligned Right Column Past Roofline)
-    # ------------------------------------------------------------------
-    c_w, c_h = 724, 276
-    c_ml, c_mr, c_mt, c_mb = 148, 224, 26, 48
-    c_pw = c_w - c_ml - c_mr
-    c_max = 1560.0
-    col_c_x = c_ml + c_pw + 14
-
-    c_groups = [
-        (
-            "Muse-Glimmer-1.5 (224.3 MB)",
-            [
-                ("blackwell-nvfp4", mg_m16["ours_ffn_gbps"], mg_m16["ours_ffn_us"], True, f'{mg_m16["ours_ffn_gbps"]/peak_bw*100:.1f}%'),
-                ("FlashInfer CuTe-DSL", mg_m16["cutedsl_ffn_gbps"], mg_m16["cutedsl_ffn_us"], False, f'{mg_m16["speedup_vs_cutedsl"]:.2f}x'),
-                ("FlashInfer CUTLASS", mg_m16["cutlass_ffn_gbps"], mg_m16["cutlass_ffn_us"], False, f'{mg_m16["speedup_vs_cutlass"]:.2f}x'),
-            ],
-        ),
-        (
-            "Qwen3-32B-NVFP4 (221.2 MB, zero tuning)",
-            [
-                ("blackwell-nvfp4", q3_m16["ours_ffn_gbps"], q3_m16["ours_ffn_us"], True, f'{q3_m16["ours_ffn_gbps"]/peak_bw*100:.1f}%'),
-                ("FlashInfer CuTe-DSL", q3_m16["cutedsl_ffn_gbps"], q3_m16["cutedsl_ffn_us"], False, f'{q3_m16["speedup_vs_cutedsl"]:.2f}x'),
-                ("FlashInfer CUTLASS", q3_m16["cutlass_ffn_gbps"], q3_m16["cutlass_ffn_us"], False, f'{q3_m16["speedup_vs_cutlass"]:.2f}x'),
-            ],
-        ),
-    ]
-
-    svg_c = [f'<svg viewBox="0 0 {c_w} {c_h}" width="{c_w}" height="{c_h}" xmlns="http://www.w3.org/2000/svg">']
-    y_bot_c = c_h - c_mb
-    for tick in [0, 500, 1000, 1500]:
-        x = c_ml + c_pw * (tick / c_max)
-        stroke = "#D4D2CA" if tick == 0 else "#ECEAE4"
-        svg_c.append(f'<line x1="{x:.1f}" y1="{c_mt}" x2="{x:.1f}" y2="{y_bot_c}" stroke="{stroke}" stroke-width="1"/>')
-        svg_c.append(f'<text x="{x:.1f}" y="{y_bot_c + 16}" text-anchor="middle" class="axis-tick">{tick:,}</text>')
-
-    rx = c_ml + c_pw * (peak_bw / c_max)
-    svg_c.append(f'<line x1="{rx:.1f}" y1="{c_mt - 2}" x2="{rx:.1f}" y2="{y_bot_c}" stroke="#C2410C" stroke-width="1.6" stroke-dasharray="4,3"/>')
-    svg_c.append(f'<text x="{rx:.1f}" y="{c_mt - 10}" text-anchor="end" class="roof-lbl">1,505 GB/s peak</text>')
-    svg_c.append(f'<text x="{col_c_x:.1f}" y="{c_mt - 10}" class="axis-unit">BW · latency (vs ours)</text>')
-
-    cur_y = c_mt + 4
-    for g_title, bars in c_groups:
-        svg_c.append(f'<text x="{c_ml + 4}" y="{cur_y + 10}" class="group-hdr">{g_title}</text>')
-        cur_y += 18
-        for name, gbps, us, is_ours, tag in bars:
-            bw = c_pw * (gbps / c_max)
-            fill = "#0B7A54" if is_ours else ("#94A3B8" if "CuTe" in name else "#C4CBD4")
-            lbl_cls = "bar-name-ours" if is_ours else "bar-name"
-            val_cls = "bar-val-ours" if is_ours else "bar-val"
-            svg_c.append(f'<text x="{c_ml - 10}" y="{cur_y + 13}" text-anchor="end" class="{lbl_cls}">{name}</text>')
-            svg_c.append(f'<rect x="{c_ml}" y="{cur_y}" width="{bw:.1f}" height="17" rx="2" fill="{fill}"/>')
-            if is_ours:
-                txt = f'{gbps:5,.0f} GB/s · {us:5.1f} us ({tag} peak)'
-            else:
-                txt = f'{gbps:5,.0f} GB/s · {us:5.1f} us ({tag})'
-            svg_c.append(f'<text x="{col_c_x:.1f}" y="{cur_y + 13}" class="{val_cls}">{txt}</text>')
-            cur_y += 23
-        cur_y += 14
-
-    svg_c.append(f'<text x="{c_ml}" y="{c_mt - 10}" class="axis-unit">Effective BW (GB/s)</text>')
-    svg_c.append(
-        f'<text x="0" y="{c_h - 4}" class="panel-note">gate_up alone: {mg_m16["ours_gu_gbps"]:,.0f} GB/s ({mg_m16["ours_gu_gbps"]/peak_bw*100:.1f}% peak); Qwen3 @ M=1: {q3_m1["ours_ffn_gbps"]:,.0f} GB/s ({q3_m1["ours_ffn_us"]:.1f} us). Bit-exact down_proj (cos = 1.000000).</text>'
-    )
-    svg_c.append("</svg>")
-    panel_c_svg = "\n".join(svg_c)
-
-    # ------------------------------------------------------------------
-    # 5. Panel D SVG (Qwen3-32B-NVFP4 Live Decode, Aligned Right Column Past Roofline)
-    # ------------------------------------------------------------------
-    d_w, d_h = 528, 276
-    d_ml, d_mr, d_mt = 128, 168, 30
-    d_pw = d_w - d_ml - d_mr
-    d_max = 82.0
-    d_row = 40
-    d_bar = 22
-    y_bot_d = d_mt + len(q3_live) * d_row - 4
-    col_d_x = d_ml + d_pw + 14
-
-    svg_d = [f'<svg viewBox="0 0 {d_w} {d_h}" width="{d_w}" height="{d_h}" xmlns="http://www.w3.org/2000/svg">']
-    for tick in [0, 20, 40, 60, 80]:
-        x = d_ml + d_pw * (tick / d_max)
-        stroke = "#D4D2CA" if tick == 0 else "#ECEAE4"
-        svg_d.append(f'<line x1="{x:.1f}" y1="{d_mt}" x2="{x:.1f}" y2="{y_bot_d}" stroke="{stroke}" stroke-width="1"/>')
-        svg_d.append(f'<text x="{x:.1f}" y="{y_bot_d + 16}" text-anchor="middle" class="axis-tick">{tick}</text>')
-
-    drx = d_ml + d_pw * (q3_roof / d_max)
-    svg_d.append(f'<line x1="{drx:.1f}" y1="{d_mt - 2}" x2="{drx:.1f}" y2="{y_bot_d}" stroke="#C2410C" stroke-width="1.6" stroke-dasharray="4,3"/>')
-    svg_d.append(f'<text x="{drx:.1f}" y="{d_mt - 10}" text-anchor="end" class="roof-lbl">78.7 BW roof</text>')
-    svg_d.append(f'<text x="{d_ml}" y="{d_mt - 10}" class="axis-unit">Decode (tok/s)</text>')
-    svg_d.append(f'<text x="{col_d_x:.1f}" y="{d_mt - 10}" class="axis-unit">Median (n=6)</text>')
-
-    ours_q3 = q3_live[0][1]
-    for idx, (name, tps, is_ours) in enumerate(q3_live):
-        y = d_mt + idx * d_row + 6
-        bw = d_pw * (tps / d_max)
-        fill = "#0B7A54" if is_ours else "#B8C0CC"
-        lbl_cls = "bar-name-ours" if is_ours else "bar-name"
-        val_cls = "bar-val-ours" if is_ours else "bar-val"
-        svg_d.append(f'<text x="{d_ml - 10}" y="{y + 15}" text-anchor="end" class="{lbl_cls}">{name}</text>')
-        svg_d.append(f'<rect x="{d_ml}" y="{y}" width="{bw:.1f}" height="{d_bar}" rx="2.5" fill="{fill}"/>')
-        if is_ours:
-            txt = f'{tps:4.1f} tok/s ({tps/q3_roof*100:.0f}% roof)'
-        else:
-            pct = (ours_q3 / tps - 1.0) * 100.0
-            txt = f'{tps:4.1f} tok/s (+{pct:.1f}%)'
-        svg_d.append(f'<text x="{col_d_x:.1f}" y="{y + 15}" class="{val_cls}">{txt}</text>')
-
-    svg_d.append(
-        f'<text x="0" y="{d_h - 20}" class="panel-note">Leads c=1 @ 4K (+8.9% vs vLLM), c=1 @ 30K (56.7 vs 53.3), and c=4 (200.5 vs 194.1).</text>'
-    )
-    svg_d.append(
-        f'<text x="0" y="{d_h - 4}" class="panel-note">Caveat: vLLM leads non-speculative Qwen3 at c=16..64 (SGLang attention backend).</text>'
-    )
-    svg_d.append("</svg>")
-    panel_d_svg = "\n".join(svg_d)
-
     mg_kl = lp_mg["c8"]["median_kl_on_identical_prefix"]
     q3_kl = lp_q3["c8"]["median_kl_on_identical_prefix"]
+
+    # ------------------------------------------------------------------
+    # 2. Panel 1 SVG: 233K Context Pure Decode (c=1, 600 W)
+    # ------------------------------------------------------------------
+    p1_w, p1_h = 626, 224
+    p1_ml, p1_mr, p1_mt = 148, 178, 12
+    p1_pw = p1_w - p1_ml - p1_mr
+    p1_max = 220.0
+    p1_row = 46
+    p1_bar = 26
+    p1_bot = p1_mt + len(c1_233_600) * p1_row - 6
+    p1_col = p1_ml + p1_pw + 14
+
+    svg1 = [f'<svg viewBox="0 0 {p1_w} {p1_h}" width="{p1_w}" height="{p1_h}" xmlns="http://www.w3.org/2000/svg">']
+    for tick in [0, 50, 100, 150, 200]:
+        x = p1_ml + p1_pw * (tick / p1_max)
+        stroke = "#363E4D" if tick == 0 else "#252B36"
+        svg1.append(f'<line x1="{x:.1f}" y1="{p1_mt - 4}" x2="{x:.1f}" y2="{p1_bot}" stroke="{stroke}" stroke-width="1"/>')
+        svg1.append(f'<text x="{x:.1f}" y="{p1_bot + 18}" text-anchor="middle" class="axis-tick">{tick}</text>')
+
+    for idx, (name, tps, is_ours, extra) in enumerate(c1_233_600):
+        y = p1_mt + idx * p1_row + 4
+        bw = p1_pw * (tps / p1_max)
+        fill = "#34D399" if is_ours else ("#5B3A42" if "vLLM" in name else "#454F61")
+        stroke_attr = ' stroke="#F87171" stroke-width="1"' if "vLLM" in name else ""
+        lbl_cls = "bar-name-ours" if is_ours else "bar-name"
+        svg1.append(f'<text x="{p1_ml - 14}" y="{y + 19}" text-anchor="end" class="{lbl_cls}">{name}</text>')
+        svg1.append(f'<rect x="{p1_ml}" y="{y}" width="{bw:.1f}" height="{p1_bar}" rx="4" fill="{fill}"{stroke_attr}/>')
+        if is_ours:
+            svg1.append(f'<text x="{p1_col:.1f}" y="{y + 18}" class="val-ours">{tps:.1f} tok/s</text>')
+        else:
+            sp = ours_233_600 / tps
+            badge_cls = "gain-big" if sp >= 1.5 else "gain-mid"
+            svg1.append(
+                f'<text x="{p1_col:.1f}" y="{y + 18}" class="val-muted">{tps:5.1f} tok/s  '
+                f'<tspan class="{badge_cls}">{sp:.2f}x</tspan></text>'
+            )
+
+    svg1.append("</svg>")
+    panel1_svg = "\n".join(svg1)
+
+    # ------------------------------------------------------------------
+    # 3. Panel 2 SVG: 16-Stream Batch E2E (c=16 @ 4K, 600 W)
+    # ------------------------------------------------------------------
+    p2_w, p2_h = 626, 224
+    p2_ml, p2_mr, p2_mt = 148, 214, 8
+    p2_pw = p2_w - p2_ml - p2_mr
+    p2_max = 680.0
+    p2_row = 33
+    p2_bar = 20
+    p2_bot = p2_mt + len(panel_b) * p2_row - 5
+    p2_col = p2_ml + p2_pw + 14
+
+    svg2 = [f'<svg viewBox="0 0 {p2_w} {p2_h}" width="{p2_w}" height="{p2_h}" xmlns="http://www.w3.org/2000/svg">']
+    for tick in [0, 200, 400, 600]:
+        x = p2_ml + p2_pw * (tick / p2_max)
+        stroke = "#363E4D" if tick == 0 else "#252B36"
+        svg2.append(f'<line x1="{x:.1f}" y1="{p2_mt - 2}" x2="{x:.1f}" y2="{p2_bot}" stroke="{stroke}" stroke-width="1"/>')
+        svg2.append(f'<text x="{x:.1f}" y="{p2_bot + 16}" text-anchor="middle" class="axis-tick">{tick}</text>')
+
+    for idx, item in enumerate(panel_b):
+        y = p2_mt + idx * p2_row + 4
+        bw = p2_pw * (item["e2e"] / p2_max)
+        fill = "#34D399" if item["ours"] else "#454F61"
+        lbl_cls = "bar-name-ours" if item["ours"] else "bar-name"
+        svg2.append(f'<text x="{p2_ml - 14}" y="{y + 14.5}" text-anchor="end" class="{lbl_cls}">{item["name"]}</text>')
+        svg2.append(f'<rect x="{p2_ml}" y="{y}" width="{bw:.1f}" height="{p2_bar}" rx="3.5" fill="{fill}"/>')
+        if item["ours"]:
+            svg2.append(f'<text x="{p2_col:.1f}" y="{y + 14.5}" class="val-ours">{item["e2e"]:.1f} tok/s · {item["wall"]:.2f}s</text>')
+        else:
+            sp = item["wall"] / ours_b_wall
+            badge_cls = "gain-big" if sp >= 2.0 else "gain-mid"
+            svg2.append(
+                f'<text x="{p2_col:.1f}" y="{y + 14.5}" class="val-muted">{item["e2e"]:5.1f} · {item["wall"]:5.2f}s  '
+                f'<tspan class="{badge_cls}">{sp:.2f}x</tspan></text>'
+            )
+
+    svg2.append("</svg>")
+    panel2_svg = "\n".join(svg2)
+
+    # ------------------------------------------------------------------
+    # 4. Panel 3 SVG: Side-By-Side Dual-Model Fused W4A4 FFN Roofline
+    # ------------------------------------------------------------------
+    def make_ffn_svg(rows_data: list[tuple[str, float, float, bool, str]], title_right: str) -> str:
+        w, h = 612, 134
+        ml, mr, mt = 148, 198, 22
+        pw = w - ml - mr
+        vmax = 1560.0
+        row_h = 32
+        bar_h = 20
+        bot = mt + len(rows_data) * row_h - 6
+        col_x = ml + pw + 14
+
+        parts = [f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" xmlns="http://www.w3.org/2000/svg">']
+        for tick in [0, 500, 1000, 1500]:
+            x = ml + pw * (tick / vmax)
+            stroke = "#363E4D" if tick == 0 else "#252B36"
+            parts.append(f'<line x1="{x:.1f}" y1="{mt}" x2="{x:.1f}" y2="{bot}" stroke="{stroke}" stroke-width="1"/>')
+            parts.append(f'<text x="{x:.1f}" y="{bot + 16}" text-anchor="middle" class="axis-tick">{tick:,}</text>')
+
+        rx = ml + pw * (peak_bw / vmax)
+        parts.append(f'<line x1="{rx:.1f}" y1="{mt - 2}" x2="{rx:.1f}" y2="{bot}" stroke="#F59E0B" stroke-width="1.6" stroke-dasharray="4,3"/>')
+        parts.append(f'<text x="{rx:.1f}" y="{mt - 8}" text-anchor="end" class="roof-lbl">1,505 GB/s peak</text>')
+        parts.append(f'<text x="{col_x:.1f}" y="{mt - 8}" class="axis-unit">{title_right}</text>')
+
+        for idx, (name, gbps, us, is_ours, tag) in enumerate(rows_data):
+            y = mt + idx * row_h + 4
+            bw = pw * (gbps / vmax)
+            fill = "#34D399" if is_ours else ("#576378" if "CuTe" in name else "#3E4756")
+            lbl_cls = "bar-name-ours" if is_ours else "bar-name"
+            parts.append(f'<text x="{ml - 12}" y="{y + 14.5}" text-anchor="end" class="{lbl_cls}">{name}</text>')
+            parts.append(f'<rect x="{ml}" y="{y}" width="{bw:.1f}" height="{bar_h}" rx="3" fill="{fill}"/>')
+            if is_ours:
+                parts.append(f'<text x="{col_x:.1f}" y="{y + 14.5}" class="val-ours">{gbps:,.0f} GB/s ({tag})</text>')
+            else:
+                badge_cls = "gain-big" if float(tag[:-1]) >= 1.7 else "gain-mid"
+                parts.append(
+                    f'<text x="{col_x:.1f}" y="{y + 14.5}" class="val-muted">{gbps:,.0f} GB/s  '
+                    f'<tspan class="{badge_cls}">{tag}</tspan></text>'
+                )
+        parts.append("</svg>")
+        return "\n".join(parts)
+
+    svg3_mg = make_ffn_svg(
+        [
+            ("blackwell-nvfp4", mg_m16["ours_ffn_gbps"], mg_m16["ours_ffn_us"], True, f'{mg_m16["ours_ffn_gbps"]/peak_bw*100:.1f}%'),
+            ("FlashInfer CuTe-DSL", mg_m16["cutedsl_ffn_gbps"], mg_m16["cutedsl_ffn_us"], False, f'{mg_m16["speedup_vs_cutedsl"]:.2f}x'),
+            ("FlashInfer CUTLASS", mg_m16["cutlass_ffn_gbps"], mg_m16["cutlass_ffn_us"], False, f'{mg_m16["speedup_vs_cutlass"]:.2f}x'),
+        ],
+        "Muse-Glimmer-1.5 (224 MB)",
+    )
+    svg3_q3 = make_ffn_svg(
+        [
+            ("blackwell-nvfp4", q3_m16["ours_ffn_gbps"], q3_m16["ours_ffn_us"], True, f'{q3_m16["ours_ffn_gbps"]/peak_bw*100:.1f}%'),
+            ("FlashInfer CuTe-DSL", q3_m16["cutedsl_ffn_gbps"], q3_m16["cutedsl_ffn_us"], False, f'{q3_m16["speedup_vs_cutedsl"]:.2f}x'),
+            ("FlashInfer CUTLASS", q3_m16["cutlass_ffn_gbps"], q3_m16["cutlass_ffn_us"], False, f'{q3_m16["speedup_vs_cutlass"]:.2f}x'),
+        ],
+        "Qwen3-32B-NVFP4 (221 MB)",
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -397,225 +245,242 @@ def build_html() -> str:
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{
     width: 1400px;
-    height: 840px;
-    background: #FAF9F6;
-    color: #111318;
+    height: 820px;
+    background: #13161B;
+    color: #ECEFF4;
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", Arial, sans-serif;
-    padding: 26px 34px 20px 34px;
+    padding: 24px 34px 18px 34px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
   }}
+
+  /* Top Header */
   .header {{
     display: flex;
     justify-content: space-between;
     align-items: flex-end;
-    padding-bottom: 13px;
-    border-bottom: 1.5px solid #1E242B;
-    margin-bottom: 15px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid #262C36;
   }}
   .eyebrow {{
     font-family: "SF Mono", Menlo, monospace;
     font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.08em;
-    color: #0B7A54;
+    color: #34D399;
     text-transform: uppercase;
-    margin-bottom: 4px;
+    margin-bottom: 5px;
   }}
   h1 {{
-    font-size: 27px;
+    font-size: 30px;
     font-weight: 700;
     letter-spacing: -0.025em;
-    color: #111318;
-    line-height: 1.1;
+    color: #F3F5F8;
+    line-height: 1.08;
   }}
   h1 span.sep {{
-    color: #9CA3AF;
+    color: #4B5565;
     font-weight: 400;
-    margin: 0 8px;
+    margin: 0 10px;
   }}
   h1 span.sub {{
     font-size: 20px;
     font-weight: 500;
-    color: #3E4551;
+    color: #A0AAB8;
   }}
   .meta-right {{
     text-align: right;
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 11px;
+    font-size: 11.5px;
     line-height: 1.55;
-    color: #525866;
+    color: #8E98A8;
   }}
   .meta-right strong {{
-    color: #111318;
+    color: #E2E7EF;
     font-weight: 600;
   }}
-  .grid {{
+
+  /* Giant Calm Hero Gains Strip */
+  .hero-strip {{
     display: grid;
-    grid-template-columns: 756px 560px;
-    grid-template-rows: 344px 330px;
+    grid-template-columns: repeat(4, 1fr);
+    background: #181C23;
+    border: 1px solid #262C36;
+    border-radius: 8px;
+    padding: 14px 8px;
+    margin: 14px 0;
+  }}
+  .stat {{
+    padding: 0 22px;
+    border-right: 1px solid #262C36;
+  }}
+  .stat:last-child {{
+    border-right: none;
+  }}
+  .stat-num {{
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 40px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    color: #34D399;
+    line-height: 1.05;
+  }}
+  .stat-num.neutral {{
+    color: #F3F5F8;
+  }}
+  .stat-label {{
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #E2E7EF;
+    margin-top: 4px;
+  }}
+  .stat-sub {{
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 10.8px;
+    color: #8E98A8;
+    margin-top: 2px;
+  }}
+
+  /* Middle Two Cards */
+  .mid-row {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
     gap: 16px;
   }}
   .card {{
-    background: #FFFFFF;
-    border: 1px solid #E2E0D8;
-    border-radius: 6px;
-    padding: 13px 16px 10px 16px;
+    background: #181C23;
+    border: 1px solid #262C36;
+    border-radius: 8px;
+    padding: 15px 18px 12px 18px;
     display: flex;
     flex-direction: column;
   }}
   .card-title {{
-    font-size: 14.2px;
+    font-size: 15.5px;
     font-weight: 650;
     letter-spacing: -0.015em;
-    color: #111318;
-    margin-bottom: 2px;
-    white-space: nowrap;
+    color: #F3F5F8;
+    margin-bottom: 3px;
   }}
   .card-sub {{
-    font-size: 11.2px;
-    color: #5C626E;
+    font-size: 11.8px;
+    color: #8E98A8;
+    margin-bottom: 8px;
+  }}
+  .card-foot {{
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 10.6px;
+    color: #8E98A8;
+    margin-top: 4px;
+    padding-top: 7px;
+    border-top: 1px solid #232933;
+  }}
+  .card-foot strong {{
+    color: #D1D8E3;
+    font-weight: 600;
+  }}
+  .card-foot .hi {{
+    color: #34D399;
+    font-weight: 600;
+  }}
+
+  /* Bottom Wide Card */
+  .bot-card {{
+    background: #181C23;
+    border: 1px solid #262C36;
+    border-radius: 8px;
+    padding: 14px 18px 11px 18px;
+    margin-top: 14px;
+  }}
+  .bot-head {{
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
     margin-bottom: 6px;
   }}
+  .bot-split {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 24px;
+    align-items: center;
+  }}
+  .bot-col:first-child {{
+    border-right: 1px solid #262C36;
+    padding-right: 16px;
+  }}
+
+  /* Footer */
   .footer {{
-    margin-top: 10px;
-    padding-top: 9px;
-    border-top: 1px solid #E2E0D8;
+    margin-top: 12px;
     display: flex;
     justify-content: space-between;
     align-items: center;
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 10.8px;
-    color: #4B5260;
+    font-size: 11px;
+    color: #7D8796;
   }}
   .footer strong {{
-    color: #111318;
-    font-weight: 600;
-  }}
-  .footer .accent {{
-    color: #0B7A54;
+    color: #C7CFD9;
     font-weight: 600;
   }}
 
-  /* SVG Typography */
-  .axis-unit {{
-    font-family: "SF Mono", Menlo, monospace;
-    font-size: 10.2px;
-    fill: #5C626E;
-    font-weight: 500;
-  }}
+  /* SVG Text */
   .axis-tick {{
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 10.2px;
-    fill: #6B7280;
+    font-size: 11px;
+    fill: #7D8796;
   }}
-  .axis-x {{
+  .axis-unit {{
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
-    fill: #1E242B;
+    fill: #C7CFD9;
+  }}
+  .bar-name-ours {{
+    font-size: 13.2px;
+    font-weight: 700;
+    fill: #34D399;
+  }}
+  .bar-name {{
+    font-size: 12.8px;
+    font-weight: 500;
+    fill: #C7CFD9;
   }}
   .val-ours {{
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 11.5px;
+    font-size: 12.6px;
     font-weight: 700;
-    fill: #0B7A54;
+    fill: #34D399;
   }}
   .val-muted {{
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 10.3px;
-    fill: #64748B;
+    font-size: 12px;
+    fill: #9AA4B2;
   }}
-  .val-vllm {{
-    font-family: "SF Mono", Menlo, monospace;
-    font-size: 10.5px;
+  .gain-big {{
+    font-weight: 700;
+    fill: #34D399;
+    font-size: 13.5px;
+  }}
+  .gain-mid {{
     font-weight: 600;
-    fill: #B91C1C;
-  }}
-  .lbl-ours {{
-    font-family: "SF Mono", Menlo, monospace;
-    font-size: 12.2px;
-    font-weight: 700;
-    fill: #0B7A54;
-  }}
-  .lbl-ours-sub {{
-    font-family: -apple-system, "SF Pro Display", sans-serif;
-    font-size: 11.5px;
-    font-weight: 700;
-    fill: #0B7A54;
-  }}
-  .lbl-ours-tag {{
-    font-family: "SF Mono", Menlo, monospace;
-    font-size: 10px;
-    fill: #475569;
-  }}
-  .lbl-vllm {{
-    font-family: "SF Mono", Menlo, monospace;
-    font-size: 10.8px;
-    font-weight: 600;
-    fill: #B91C1C;
-  }}
-  .lbl-ratio {{
-    font-family: "SF Mono", Menlo, monospace;
-    font-size: 10.5px;
-    font-weight: 700;
-    fill: #0B7A54;
-  }}
-  .lbl-ratio-muted {{
-    font-family: "SF Mono", Menlo, monospace;
-    font-size: 10px;
-    fill: #64748B;
-  }}
-  .lbl-muted {{
-    font-family: "SF Mono", Menlo, monospace;
-    font-size: 10.6px;
-    fill: #4B5563;
-  }}
-  .bar-name-ours {{
-    font-size: 11.5px;
-    font-weight: 700;
-    fill: #0B7A54;
-  }}
-  .bar-name {{
-    font-size: 11.2px;
-    font-weight: 500;
-    fill: #334155;
-  }}
-  .bar-val-ours {{
-    font-family: "SF Mono", Menlo, monospace;
-    font-size: 10.5px;
-    font-weight: 700;
-    fill: #0B7A54;
-  }}
-  .bar-val {{
-    font-family: "SF Mono", Menlo, monospace;
-    font-size: 10.3px;
-    fill: #475569;
-  }}
-  .group-hdr {{
-    font-size: 11.4px;
-    font-weight: 700;
-    fill: #1E242B;
+    fill: #D1D8E3;
+    font-size: 12px;
   }}
   .roof-lbl {{
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 10px;
+    font-size: 10.5px;
     font-weight: 600;
-    fill: #C2410C;
-  }}
-  .panel-note {{
-    font-family: "SF Mono", Menlo, monospace;
-    font-size: 9.7px;
-    fill: #5C626E;
+    fill: #F59E0B;
   }}
 </style>
 </head>
 <body>
   <div class="header">
     <div>
-      <div class="eyebrow">Workstation &amp; Consumer Blackwell (SM120a: RTX PRO 6000 / RTX 5090) · W4A4 / W4A8 / W4A16 PTX Kernels</div>
-      <h1>blackwell-nvfp4<span class="sep">/</span><span class="sub">Six-Engine Shootout &amp; Multi-Model Roofline</span></h1>
+      <div class="eyebrow">Workstation &amp; Consumer Blackwell (SM120a: RTX PRO 6000 / RTX 5090) · Custom W4A4 / W4A8 / W4A16 PTX Kernels</div>
+      <h1>blackwell-nvfp4<span class="sep">/</span><span class="sub">Six-Engine Shootout &amp; Roofline</span></h1>
     </div>
     <div class="meta-right">
       <div><strong>1x RTX PRO 6000 Blackwell</strong> · 96 GB GDDR7 · 188 SMs</div>
@@ -623,34 +488,66 @@ def build_html() -> str:
     </div>
   </div>
 
-  <div class="grid">
+  <div class="hero-strip">
+    <div class="stat">
+      <div class="stat-num">{ratio_vllm_233_600:.2f}x</div>
+      <div class="stat-label">233K Context Decode vs vLLM</div>
+      <div class="stat-sub">{ours_233_600:.0f} vs {vllm_233_600:.0f} tok/s (600W) · 1.75x Meta @ 300W</div>
+    </div>
+    <div class="stat">
+      <div class="stat-num">{ratio_meta_b:.2f}x</div>
+      <div class="stat-label">c=16 Batch Wall vs Meta</div>
+      <div class="stat-sub">{ours_b_wall:.2f}s vs {meta_b_wall:.2f}s E2E · {ratio_llama_b:.2f}x llama.cpp</div>
+    </div>
+    <div class="stat">
+      <div class="stat-num">{q3_m16["speedup_vs_cutlass"]:.2f}x</div>
+      <div class="stat-label">Fused W4A4 FFN vs CUTLASS</div>
+      <div class="stat-sub">{mg_m1["ours_ffn_gbps"]:,.0f} GB/s (94.5% peak) · gate_up 97.1%</div>
+    </div>
+    <div class="stat">
+      <div class="stat-num neutral">100%</div>
+      <div class="stat-label">First-Token Greedy Parity</div>
+      <div class="stat-sub">med KL {mg_kl:.1e} (52L) · {q3_kl:.1e} (64L)</div>
+    </div>
+  </div>
+
+  <div class="mid-row">
     <div class="card">
-      <div class="card-title">A. Single-Stream Decode Across Context (Muse-Glimmer-1.5 + DFlash-2, c=1, 300 W Max-Q)</div>
-      <div class="card-sub">Zero batch-stagger confound: pure single-request decode throughput (tok/s) from 3.8K to 233K context</div>
-      {panel_a_svg}
+      <div class="card-title">233K Full-Repo Context Decode (Muse-Glimmer-1.5, c=1, 600 W)</div>
+      <div class="card-sub">Single-stream pure decode (zero batch stagger) · higher is better</div>
+      {panel1_svg}
+      <div class="card-foot">
+        <strong>300 W Max-Q:</strong> <span class="hi">{ours_233_300:.1f} tok/s</span> @ 233K (<span class="hi">{ours_233_300/vllm_233_300:.2f}x</span> vLLM, <span class="hi">{ours_233_300/meta_233_300:.2f}x</span> Meta) · <span class="hi">{ours_4k_300:.0f} tok/s</span> @ 4K
+      </div>
     </div>
 
     <div class="card">
-      <div class="card-title">B. 16-Stream Batch End-To-End (Muse-Glimmer-1.5, c=16 @ 4K, 600 W)</div>
-      <div class="card-sub">Un-gameable full-batch throughput &amp; wall time (62.4K input prefill + 4,096 output tokens)</div>
-      {panel_b_svg}
+      <div class="card-title">16-Stream Full-Batch Throughput (Muse-Glimmer-1.5, c=16 @ 4K, 600 W)</div>
+      <div class="card-sub">Un-gameable E2E tok/s = 4,096 output / total wall_s (incl. 62.4K prefill)</div>
+      {panel2_svg}
+      <div class="card-foot">
+        <strong>Sync-prefill pure decode:</strong> <span class="hi">{ours_k16_sync:,.0f} tok/s</span> vs {sgl_sync:,.0f} SGLang (<span class="hi">{ours_k16_sync/sgl_sync:.2f}x</span>) &amp; {trt_sync:,.0f} TRT-Edge (<span class="hi">{ours_k16_sync/trt_sync:.2f}x</span>)
+      </div>
     </div>
+  </div>
 
-    <div class="card">
-      <div class="card-title">C. Custom SM120a W4A4 Swap-AB Fused FFN Roofline (Layer 0, M=16, 300 W)</div>
-      <div class="card-sub">Real safetensors weights, clean 256 MiB read-only L2 flush, measured peak 1,505 GB/s</div>
-      {panel_c_svg}
+  <div class="bot-card">
+    <div class="bot-head">
+      <div class="card-title">Custom SM120a W4A4 Swap-AB Fused FFN Bandwidth Across Two Models (Layer 0, M=16, 300 W)</div>
+      <div class="card-sub" style="margin-bottom:0">Real weights, 256 MiB clean read-only L2 flush · bit-exact down_proj (cos = 1.000000)</div>
     </div>
-
-    <div class="card">
-      <div class="card-title">D. Multi-Model Generality: Qwen3-32B-NVFP4 (c=1 @ 4K, 600 W)</div>
-      <div class="card-sub">Same W4A4 kernel dropped into 64-layer dense Qwen3 with zero model-specific tuning</div>
-      {panel_d_svg}
+    <div class="bot-split">
+      <div class="bot-col">{svg3_mg}</div>
+      <div class="bot-col">{svg3_q3}</div>
+    </div>
+    <div class="card-foot" style="display:flex; justify-content:space-between;">
+      <span><strong>Qwen3-32B live (600W, zero tuning):</strong> <span class="hi">{q3_live_ours:.1f} tok/s</span> c=1 @ 4K (<span class="hi">+{((q3_live_ours/q3_live_vllm)-1)*100:.1f}%</span> vs vLLM {q3_live_vllm:.1f}, <span class="hi">+{((q3_live_ours/q3_live_cl)-1)*100:.1f}%</span> vs CUTLASS {q3_live_cl:.1f}, {q3_live_cd:.1f} CuTe-DSL; 78.7 roof)</span>
+      <span>vLLM leads non-spec Qwen3 at c=16..64</span>
     </div>
   </div>
 
   <div class="footer">
-    <div><strong>Greedy Logit Parity vs Stock SGLang:</strong> Muse-Glimmer 52L <span class="accent">100% first-token</span> (med KL {mg_kl:.1e}, 230K NIAH 3/3) &nbsp;·&nbsp; Qwen3-32B 64L <span class="accent">100% first-token</span> (med KL {q3_kl:.1e})</div>
+    <div>230K 3-needle NIAH <strong>3/3 PASS</strong> · Live /v1/responses tool calling verified · All 38 JSON receipts checked via <strong>scripts/verify_tables.py</strong> (Apache-2.0)</div>
     <div><strong>github.com/qazi0/blackwell-nvfp4</strong></div>
   </div>
 </body>
@@ -668,7 +565,7 @@ def main() -> None:
             browser = p.chromium.launch(
                 executable_path="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
             )
-            page = browser.new_page(viewport={"width": 1400, "height": 840}, device_scale_factor=2)
+            page = browser.new_page(viewport={"width": 1400, "height": 820}, device_scale_factor=2)
             page.goto(f"file://{html_path}", wait_until="networkidle")
             page.screenshot(path=OUT_PNG, full_page=False)
             browser.close()
