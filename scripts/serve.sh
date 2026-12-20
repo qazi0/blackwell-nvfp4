@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Push-button OpenAI-compatible server launcher for sm120-nvfp4 on Blackwell SM120a GPUs
+# Push-button OpenAI-compatible server launcher for blackwell-nvfp4 on Blackwell SM120a GPUs
 # (RTX PRO 6000 Blackwell 96 GB, RTX 5090 32 GB).
 # Supports both:
 #   - Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (--preset muse-speed | muse-throughput | muse-capacity)
@@ -8,7 +8,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${SM120_IMAGE:-lmsysorg/sglang:dev-cu13-muse-glimmer-15}"
-CONTAINER_NAME="${SM120_CONTAINER:-sm120-nvfp4-server}"
+CONTAINER_NAME="${SM120_CONTAINER:-blackwell-nvfp4-server}"
 GPU_ID="${SM120_GPU:-0}"
 PORT="${SM120_PORT:-8000}"
 PRESET="${SM120_PRESET:-muse-speed}"
@@ -17,7 +17,7 @@ DRAFT_MODEL_PATH="${SM120_DRAFT_MODEL:-}"
 SERVED_MODEL="${SM120_SERVED_MODEL:-}"
 MEM_FRACTION="${SM120_MEM_FRACTION:-0.78}"
 CONTEXT_LENGTH="${SM120_CONTEXT_LENGTH:-}"
-CACHE_DIR="${SM120_CACHE_DIR:-${HOME}/.cache/sm120-nvfp4}"
+CACHE_DIR="${SM120_CACHE_DIR:-${HOME}/.cache/blackwell-nvfp4}"
 ACTION="start"
 
 usage() {
@@ -41,7 +41,7 @@ Options:
   --mem-fraction FLOAT         Static KV cache fraction (default: 0.78)
   --context-length INT         Max sequence length
   --cache-dir PATH             Persistent SGLang/FlashInfer/HF cache dir
-  --container NAME             Docker container name (default: sm120-nvfp4-server)
+  --container NAME             Docker container name (default: blackwell-nvfp4-server)
 EOF
 }
 
@@ -66,7 +66,7 @@ done
 if [ "${ACTION}" = "stop" ]; then
   docker stop -t 30 "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-  echo "[sm120-nvfp4] Stopped ${CONTAINER_NAME}."
+  echo "[blackwell-nvfp4] Stopped ${CONTAINER_NAME}."
   exit 0
 fi
 
@@ -203,24 +203,24 @@ case "${PRESET}" in
     ;;
 esac
 
-echo "[sm120-nvfp4] Starting ${CONTAINER_NAME} on GPU ${GPU_ID} (port ${PORT}, preset=${PRESET})..."
+echo "[blackwell-nvfp4] Starting ${CONTAINER_NAME} on GPU ${GPU_ID} (port ${PORT}, preset=${PRESET})..."
 docker run "${DOCKER_ARGS[@]}" "${IMAGE}" "${SGLANG_ARGS[@]}" >/dev/null
 
 t0=$(date +%s)
 for _ in $(seq 1 240); do
   if ! docker ps --format '{{.Names}}' | grep -qx "${CONTAINER_NAME}"; then
-    echo "[sm120-nvfp4] ERROR: container exited early:" >&2
+    echo "[blackwell-nvfp4] ERROR: container exited early:" >&2
     docker logs --tail 60 "${CONTAINER_NAME}" >&2 || true
     exit 1
   fi
   if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
     dt=$(( $(date +%s) - t0 ))
-    echo "[sm120-nvfp4] READY in ${dt}s at http://127.0.0.1:${PORT}/v1 (model=${SERVED_MODEL})"
+    echo "[blackwell-nvfp4] READY in ${dt}s at http://127.0.0.1:${PORT}/v1 (model=${SERVED_MODEL})"
     exit 0
   fi
   sleep 2
 done
 
-echo "[sm120-nvfp4] ERROR: timed out waiting for /health" >&2
+echo "[blackwell-nvfp4] ERROR: timed out waiting for /health" >&2
 docker logs --tail 60 "${CONTAINER_NAME}" >&2 || true
 exit 1
