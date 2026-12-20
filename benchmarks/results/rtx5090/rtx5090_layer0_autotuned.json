@@ -1,0 +1,75 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "sm_count": 170,
+  "measured_peak_ro_bw_gbps": 1590.5,
+  "mlp_weight_bytes": 224280576,
+  "autotuned_baselines": true,
+  "rows": [
+    {
+      "M": 1,
+      "t4a_us": 150.53,
+      "t4a_gbps": 1489.9,
+      "pct_peak_ro": 93.7,
+      "cutlass_us": 323.58,
+      "cutedsl_us": 463.87,
+      "vs_cutlass": 2.15,
+      "vs_cutedsl": 3.082,
+      "cosine_sim": 0.999491
+    },
+    {
+      "M": 4,
+      "t4a_us": 151.55,
+      "t4a_gbps": 1479.9,
+      "pct_peak_ro": 93.0,
+      "cutlass_us": 368.64,
+      "cutedsl_us": 480.26,
+      "vs_cutlass": 2.432,
+      "vs_cutedsl": 3.169,
+      "cosine_sim": 0.99948
+    },
+    {
+      "M": 8,
+      "t4a_us": 152.58,
+      "t4a_gbps": 1469.9,
+      "pct_peak_ro": 92.4,
+      "cutlass_us": 332.8,
+      "cutedsl_us": 486.4,
+      "vs_cutlass": 2.181,
+      "vs_cutedsl": 3.188,
+      "cosine_sim": 0.999421
+    },
+    {
+      "M": 16,
+      "t4a_us": 154.62,
+      "t4a_gbps": 1450.5,
+      "pct_peak_ro": 91.2,
+      "cutlass_us": 332.8,
+      "cutedsl_us": 482.3,
+      "vs_cutlass": 2.152,
+      "vs_cutedsl": 3.119,
+      "cosine_sim": 0.999493
+    },
+    {
+      "M": 32,
+      "t4a_us": 157.7,
+      "t4a_gbps": 1422.2,
+      "pct_peak_ro": 89.4,
+      "cutlass_us": 372.74,
+      "cutedsl_us": 493.57,
+      "vs_cutlass": 2.364,
+      "vs_cutedsl": 3.13,
+      "cosine_sim": 0.999494
+    },
+    {
+      "M": 64,
+      "t4a_us": 161.79,
+      "t4a_gbps": 1386.2,
+      "pct_peak_ro": 87.2,
+      "cutlass_us": 351.23,
+      "cutedsl_us": 484.35,
+      "vs_cutlass": 2.171,
+      "vs_cutedsl": 2.994,
+      "cosine_sim": 0.999524
+    }
+  ]
+}

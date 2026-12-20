@@ -1,0 +1,303 @@
+{
+  "label": "rtx5090_muse_turbo",
+  "model": "muse-glimmer-1.5",
+  "port": 8000,
+  "timestamp": "2026-12-20T20:36:11Z",
+  "panels": {
+    "A_fresh_4k": {
+      "median_decode_tps": 202.67,
+      "mean_decode_tps": 204.46,
+      "min_decode_tps": 186.98,
+      "max_decode_tps": 240.27,
+      "median_ttft_s": 0.4102,
+      "metrics_before": {
+        "sglang:spec_accept_length": 0.0,
+        "sglang:spec_accept_rate": 0.0
+      },
+      "metrics_after": {
+        "sglang:spec_accept_length": 3.4,
+        "sglang:spec_accept_rate": 0.16
+      },
+      "gpu": {
+        "power_mean_w": 358.47,
+        "power_limit_w": 575.0,
+        "vram_max_mib": 31116.0,
+        "sm_clock_median_mhz": 2797.0
+      },
+      "runs": [
+        {
+          "prompt_tokens": 4036,
+          "completion_tokens": 512,
+          "chunks": 117,
+          "ttft_s": 0.5491,
+          "decode_s": 2.7043,
+          "total_s": 3.2535,
+          "decode_tps": 188.96,
+          "e2e_tps": 157.37,
+          "text_sha256": "b23119059cf654228280b3834bb3287edbd42e8fb49a6463e5b99099022b6e2b",
+          "content_chars": 0,
+          "reasoning_chars": 2381,
+          "name": "fresh_0"
+        },
+        {
+          "prompt_tokens": 4041,
+          "completion_tokens": 512,
+          "chunks": 138,
+          "ttft_s": 0.4103,
+          "decode_s": 2.7329,
+          "total_s": 3.1432,
+          "decode_tps": 186.98,
+          "e2e_tps": 162.89,
+          "text_sha256": "8f4046497efb93c4be17c38b0178c8cd42c1307a2e76a05e83edf138d31f5c6b",
+          "content_chars": 0,
+          "reasoning_chars": 2186,
+          "name": "fresh_1"
+        },
+        {
+          "prompt_tokens": 4035,
+          "completion_tokens": 512,
+          "chunks": 127,
+          "ttft_s": 0.4165,
+          "decode_s": 2.4904,
+          "total_s": 2.9069,
+          "decode_tps": 205.19,
+          "e2e_tps": 176.13,
+          "text_sha256": "6469f8f4158312c863e850961cb82df6680e35f28adb27d65565786bba2b6c2e",
+          "content_chars": 0,
+          "reasoning_chars": 2360,
+          "name": "fresh_2"
+        },
+        {
+          "prompt_tokens": 4041,
+          "completion_tokens": 512,
+          "chunks": 128,
+          "ttft_s": 0.4039,
+          "decode_s": 2.5054,
+          "total_s": 2.9094,
+          "decode_tps": 203.96,
+          "e2e_tps": 175.98,
+          "text_sha256": "74634d9d03ebc129bc144a252ce6ef7b59ef50b339c4e8162d3091cb3832016e",
+          "content_chars": 0,
+          "reasoning_chars": 2296,
+          "name": "fresh_3"
+        },
+        {
+          "prompt_tokens": 4039,
+          "completion_tokens": 512,
+          "chunks": 108,
+          "ttft_s": 0.41,
+          "decode_s": 2.1268,
+          "total_s": 2.5368,
+          "decode_tps": 240.27,
+          "e2e_tps": 201.83,
+          "text_sha256": "9de76b495cb901f85e76947dea6115c5fc5cf83d42121a90d37bd4f2a9d4ffaa",
+          "content_chars": 0,
+          "reasoning_chars": 2330,
+          "name": "fresh_4"
+        },
+        {
+          "prompt_tokens": 4039,
+          "completion_tokens": 512,
+          "chunks": 128,
+          "ttft_s": 0.4023,
+          "decode_s": 2.5376,
+          "total_s": 2.9399,
+          "decode_tps": 201.37,
+          "e2e_tps": 174.15,
+          "text_sha256": "e1d1c57ed393d7645f9a74d9d4cea82e3095f4b8c5224a7da554f95420067135",
+          "content_chars": 0,
+          "reasoning_chars": 2290,
+          "name": "fresh_5"
+        }
+      ]
+    },
+    "B_edit_panel": {
+      "mean_decode_tps": 519.85,
+      "median_decode_tps": 421.68,
+      "peak_decode_tps": 1015.49,
+      "weighted_decode_tps": 353.69,
+      "metrics_before": {
+        "sglang:spec_accept_length": 3.4,
+        "sglang:spec_accept_rate": 0.16
+      },
+      "metrics_after": {
+        "sglang:spec_accept_length": 5.1,
+        "sglang:spec_accept_rate": 0.2733333333333333
+      },
+      "gpu": {
+        "power_mean_w": 344.33,
+        "power_limit_w": 575.0,
+        "vram_max_mib": 31176.0,
+        "sm_clock_median_mhz": 2797.0
+      },
+      "runs": [
+        {
+          "prompt_tokens": 1816,
+          "completion_tokens": 1400,
+          "chunks": 36,
+          "ttft_s": 0.3583,
+          "decode_s": 1.3777,
+          "total_s": 1.7359,
+          "decode_tps": 1015.49,
+          "e2e_tps": 806.48,
+          "text_sha256": "f05e17ff4a31ffdd2bd53c3134e9031fa06beaa7da371a4dd01ad4d402c10e70",
+          "content_chars": 0,
+          "reasoning_chars": 5908,
+          "name": "p1_verbatim_bugfix"
+        },
+        {
+          "prompt_tokens": 1076,
+          "completion_tokens": 1400,
+          "chunks": 103,
+          "ttft_s": 0.2206,
+          "decode_s": 2.3255,
+          "total_s": 2.5462,
+          "decode_tps": 601.58,
+          "e2e_tps": 549.85,
+          "text_sha256": "fef9f5cf4a528a792c5b9c4030f5cfd4a87b723a817aac6da8376b78d82f356f",
+          "content_chars": 0,
+          "reasoning_chars": 6250,
+          "name": "p2_add_type_hints"
+        },
+        {
+          "prompt_tokens": 1140,
+          "completion_tokens": 1400,
+          "chunks": 263,
+          "ttft_s": 0.2275,
+          "decode_s": 5.7864,
+          "total_s": 6.0139,
+          "decode_tps": 241.77,
+          "e2e_tps": 232.79,
+          "text_sha256": "dbda81aaf38d5c661c6934516e2e18c1c99fb9aedc7136b1ec2f24edcd3738e2",
+          "content_chars": 0,
+          "reasoning_chars": 6220,
+          "name": "p3_feature_edit"
+        },
+        {
+          "prompt_tokens": 261,
+          "completion_tokens": 1400,
+          "chunks": 330,
+          "ttft_s": 0.1527,
+          "decode_s": 6.3434,
+          "total_s": 6.4961,
+          "decode_tps": 220.54,
+          "e2e_tps": 215.51,
+          "text_sha256": "1f2ba7fb3d571cf86dc2bb526eacee37a94b5fc3a813eaa06b5a471c4d0b80d9",
+          "content_chars": 0,
+          "reasoning_chars": 6434,
+          "name": "p4_fresh_systems"
+        }
+      ]
+    },
+    "L_edit_panel_low": {
+      "mean_decode_tps": 737.39,
+      "median_decode_tps": 436.88,
+      "peak_decode_tps": 1816.14,
+      "weighted_decode_tps": 432.38,
+      "metrics_before": {
+        "sglang:spec_accept_length": 5.1,
+        "sglang:spec_accept_rate": 0.2733333333333333
+      },
+      "metrics_after": {
+        "sglang:spec_accept_length": 7.5,
+        "sglang:spec_accept_rate": 0.43333333333333335
+      },
+      "gpu": {
+        "power_mean_w": 334.65,
+        "power_limit_w": 575.0,
+        "vram_max_mib": 31156.0,
+        "sm_clock_median_mhz": 2797.0
+      },
+      "runs": [
+        {
+          "prompt_tokens": 1816,
+          "completion_tokens": 1614,
+          "chunks": 21,
+          "ttft_s": 0.1864,
+          "decode_s": 0.8881,
+          "total_s": 1.0746,
+          "decode_tps": 1816.14,
+          "e2e_tps": 1502.02,
+          "text_sha256": "04f273125480d41587cefcd3666b784ea47081949c77c2e01361e0ebb007efb1",
+          "content_chars": 6758,
+          "reasoning_chars": 158,
+          "name": "p1_verbatim_bugfix"
+        },
+        {
+          "prompt_tokens": 1076,
+          "completion_tokens": 1279,
+          "chunks": 106,
+          "ttft_s": 0.1376,
+          "decode_s": 3.6617,
+          "total_s": 3.7994,
+          "decode_tps": 349.01,
+          "e2e_tps": 336.64,
+          "text_sha256": "26706461b2e09d6c5122f2e6e0af55a1a28d1fc5279653b1732bef6536278a36",
+          "content_chars": 4256,
+          "reasoning_chars": 1063,
+          "name": "p2_add_type_hints"
+        },
+        {
+          "prompt_tokens": 1140,
+          "completion_tokens": 1529,
+          "chunks": 123,
+          "ttft_s": 0.126,
+          "decode_s": 2.9119,
+          "total_s": 3.0379,
+          "decode_tps": 524.75,
+          "e2e_tps": 503.31,
+          "text_sha256": "55b6a8398501ebd69a5bb6004b16eb58b38e6c904d26fdf0a5bbe38ba3edaa89",
+          "content_chars": 4682,
+          "reasoning_chars": 1983,
+          "name": "p3_feature_edit"
+        },
+        {
+          "prompt_tokens": 261,
+          "completion_tokens": 1800,
+          "chunks": 334,
+          "ttft_s": 0.0703,
+          "decode_s": 6.9285,
+          "total_s": 6.9988,
+          "decode_tps": 259.65,
+          "e2e_tps": 257.19,
+          "text_sha256": "74d09f092e0a23e97b8f3a0f8ec1207999cfb611a73b7cb18647905359cb8384",
+          "content_chars": 5870,
+          "reasoning_chars": 1714,
+          "name": "p4_fresh_systems"
+        }
+      ]
+    },
+    "S_sampling_temp07": {
+      "runs": [
+        {
+          "prompt_tokens": 1816,
+          "completion_tokens": 512,
+          "chunks": 36,
+          "ttft_s": 1.7418,
+          "decode_s": 1.1273,
+          "total_s": 2.8691,
+          "decode_tps": 453.3,
+          "e2e_tps": 178.45,
+          "text_sha256": "1b27456873e0c4f8b44f459c93c5770ed1833dff1159957101018bfbd0c7dd9c",
+          "content_chars": 0,
+          "reasoning_chars": 2369,
+          "name": "sample_p1_verbatim_bugfix"
+        },
+        {
+          "prompt_tokens": 1076,
+          "completion_tokens": 512,
+          "chunks": 3,
+          "ttft_s": 0.2185,
+          "decode_s": 0.1899,
+          "total_s": 0.4084,
+          "decode_tps": 2690.62,
+          "e2e_tps": 1253.71,
+          "text_sha256": "48a02c9fa4fa163ebb648517ed052efa4cda47c48f2ecaed6fb8c332a10b307f",
+          "content_chars": 0,
+          "reasoning_chars": 2207,
+          "name": "sample_p2_add_type_hints"
+        }
+      ]
+    }
+  }
+}

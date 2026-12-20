@@ -953,13 +953,18 @@ class FlashInferAttnBackend(AttentionBackend):
                 plan=forward_batch.iteration_ids,
             )
         elif forward_mode.is_target_verify():
+            _use_cm = (
+                spec_info is not None
+                and getattr(spec_info, "custom_mask", None) is not None
+            )
+            _meta_key = (bs, True) if _use_cm else bs
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
                 seq_lens[:bs],
                 seq_lens_cpu[:bs] if seq_lens_cpu is not None else None,
                 seq_lens_sum,
                 prefix_lens=None,
-                prefill_wrappers=self.prefill_cuda_graph_metadata[bs],
+                prefill_wrappers=self.prefill_cuda_graph_metadata[_meta_key],
                 use_ragged=False,
                 encoder_lens=encoder_lens[:bs] if encoder_lens is not None else None,
                 spec_info=spec_info,
@@ -1326,11 +1331,14 @@ class FlashInferAttnBackend(AttentionBackend):
                 self.cuda_graph_kv_indices[i][0] = 0
 
         if not self.skip_prefill:
-            self.cuda_graph_custom_mask = torch.zeros(
-                (max_num_tokens * self.max_kv_len),
-                dtype=torch.uint8,
-                device="cuda",
-            )
+            # Give every wrapper (e.g. SWA-2048 wrapper[0] and global wrapper[1]) its own
+            # packed custom_mask buffer so full-attention planning never overwrites the
+            # sliding-window tree mask when seq_len >= window_size.
+            mask_buf_bytes = ((max_num_tokens * (self.max_kv_len + 128)) // 4) + 4096
+            self.cuda_graph_custom_mask = [
+                torch.zeros((mask_buf_bytes,), dtype=torch.uint8, device="cuda")
+                for _ in range(self.num_wrappers)
+            ]
             self.cuda_graph_qk_indptr = [x.clone() for x in self.kv_indptr]
             self.cuda_graph_qo_indptr = [x.clone() for x in self.kv_indptr]
 
@@ -1376,7 +1384,7 @@ class FlashInferAttnBackend(AttentionBackend):
         for i in range(self.num_wrappers):
             extra = (
                 {
-                    "custom_mask_buf": self.cuda_graph_custom_mask,
+                    "custom_mask_buf": self.cuda_graph_custom_mask[i],
                     "mask_indptr_buf": self.cuda_graph_qk_indptr[i][: bs + 1],
                 }
                 if use_custom_mask
@@ -1533,10 +1541,11 @@ class FlashInferAttnBackend(AttentionBackend):
                 and spec_info is not None
                 and getattr(spec_info, "custom_mask", None) is not None
             )
-            prefill_wrappers = self.prefill_cuda_graph_metadata.get(bs)
+            meta_key = (bs, True) if use_custom_mask else bs
+            prefill_wrappers = self.prefill_cuda_graph_metadata.get(meta_key)
             if prefill_wrappers is None:
                 prefill_wrappers = self._create_prefill_wrappers(bs, use_custom_mask)
-                self.prefill_cuda_graph_metadata[bs] = prefill_wrappers
+                self.prefill_cuda_graph_metadata[meta_key] = prefill_wrappers
             self.forward_metadata = PrefillMetadata(
                 prefill_wrappers,
                 forward_mode.is_dllm_extend() and not self.use_paged,

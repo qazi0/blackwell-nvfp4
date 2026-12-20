@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Push-button OpenAI-compatible SGLang launcher for blackwell-nvfp4 on Blackwell SM120a GPUs
-# (tested on 1x RTX PRO 6000 Blackwell 96 GB; SPLIT_K auto-queries SM count for other sm_120a GPUs).
+# (tested on 1x RTX PRO 6000 Blackwell 96 GB and 1x RTX 5090 32 GB).
 # Supports:
-#   - Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (--preset muse-speed | muse-throughput | muse-capacity)
+#   - Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (--preset muse-turbo | muse-speed | muse-throughput | muse-capacity)
 #   - Generic dense ModelOpt NVFP4 models like nvidia/Qwen3.8-27B-NVFP4 or nvidia/Qwen3-32B-NVFP4 (--preset dense)
 set -euo pipefail
 
@@ -15,8 +15,9 @@ PRESET="${SM120_PRESET:-muse-speed}"
 MODEL_PATH="${SM120_MODEL:-}"
 DRAFT_MODEL_PATH="${SM120_DRAFT_MODEL:-}"
 SERVED_MODEL="${SM120_SERVED_MODEL:-}"
-MEM_FRACTION="${SM120_MEM_FRACTION:-0.78}"
+MEM_FRACTION="${SM120_MEM_FRACTION:-}"
 CONTEXT_LENGTH="${SM120_CONTEXT_LENGTH:-}"
+CUDA_GRAPH_MAX_BS="${SM120_CUDA_GRAPH_MAX_BS:-}"
 CACHE_DIR="${SM120_CACHE_DIR:-${HOME}/.cache/blackwell-nvfp4}"
 ACTION="start"
 
@@ -25,7 +26,8 @@ usage() {
 Usage: ./scripts/serve.sh [start|stop] [options]
 
 Presets:
-  muse-speed       Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=16 (peak c=1..2 speed)
+  muse-turbo       Muse-Glimmer-1.5-30B-NVFP4 + Stage-0 Suffix + V=32 DFlash-2 Tree (peak c=1..2)
+  muse-speed       Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=16 (peak c=1..2 linear)
   muse-ring        Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=16 + draft KV ring
   muse-throughput  Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=8 (peak c=4..16 throughput)
   muse-capacity    Muse-Glimmer-1.5-30B-NVFP4 + Hybrid NVFP4 Global KV (3.56x capacity)
@@ -70,15 +72,32 @@ if [ "${ACTION}" = "stop" ]; then
   exit 0
 fi
 
+# Auto-detect GPU VRAM so 32 GB RTX 5090 and 96 GB RTX PRO 6000 both boot cleanly out of the box.
+GPU_VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${GPU_ID}" 2>/dev/null | head -n1 | tr -dc '0-9' || true)"
+IS_32GB_GPU=0
+if [ -n "${GPU_VRAM_MIB}" ] && [ "${GPU_VRAM_MIB}" -lt 45000 ]; then
+  IS_32GB_GPU=1
+fi
+
 if [ "${PRESET}" = "dense" ]; then
   MODEL_PATH="${MODEL_PATH:-nvidia/Qwen3-32B-NVFP4}"
   SERVED_MODEL="${SERVED_MODEL:-qwen3-32b-nvfp4}"
   CONTEXT_LENGTH="${CONTEXT_LENGTH:-32768}"
+  MEM_FRACTION="${MEM_FRACTION:-0.78}"
+  CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-64}"
 else
   MODEL_PATH="${MODEL_PATH:-meta-models/Muse-Glimmer-1.5-30B-NVFP4}"
   DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-meta-models/Muse-Glimmer-1.5-30B-NVFP4-Assistant}"
   SERVED_MODEL="${SERVED_MODEL:-muse-glimmer-1.5}"
-  CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
+  if [ "${IS_32GB_GPU}" = "1" ]; then
+    CONTEXT_LENGTH="${CONTEXT_LENGTH:-32768}"
+    MEM_FRACTION="${MEM_FRACTION:-0.72}"
+    CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-8}"
+  else
+    CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
+    MEM_FRACTION="${MEM_FRACTION:-0.78}"
+    CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-32}"
+  fi
 fi
 
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
@@ -108,6 +127,14 @@ DOCKER_ARGS=(
   -v "${REPO_ROOT}/sglang_overlays/python/dflash.py:${SGL_PY}/srt/models/dflash.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/modelopt_quant.py:${SGL_PY}/srt/layers/quantization/modelopt_quant.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/dflash_utils.py:${SGL_PY}/srt/speculative/dflash_utils.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/spec_info.py:${SGL_PY}/srt/speculative/spec_info.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/dflash_draft_ring.py:${SGL_PY}/srt/speculative/dflash_draft_ring.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/dflash_worker_v2.py:${SGL_PY}/srt/speculative/dflash_worker_v2.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/muse_suffix_lookup.py:${SGL_PY}/srt/speculative/muse_suffix_lookup.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/muse_kv_compact.py:${SGL_PY}/srt/speculative/muse_kv_compact.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/muse_tree_extractor.py:${SGL_PY}/srt/speculative/muse_tree_extractor.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/muse_tree_graph_runner.py:${SGL_PY}/srt/speculative/muse_tree_graph_runner.py:ro"
+  -v "${REPO_ROOT}/sglang_overlays/python/muse_hybrid_spec.py:${SGL_PY}/srt/speculative/muse_hybrid_spec.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/fused_kv_materialize.py:${SGL_PY}/kernels/ops/speculative/fused_kv_materialize.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/swa_memory_pool.py:${SGL_PY}/srt/mem_cache/swa_memory_pool.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/flashinfer_backend.py:${SGL_PY}/srt/layers/attention/flashinfer_backend.py:ro"
@@ -155,16 +182,24 @@ SGLANG_ARGS=(
 case "${PRESET}" in
   dense)
     DOCKER_ARGS+=(-e SM120_NVFP4_GEMM=1)
-    SGLANG_ARGS+=(--cuda-graph-max-bs-decode 64)
+    SGLANG_ARGS+=(--cuda-graph-max-bs-decode "${CUDA_GRAPH_MAX_BS}")
     ;;
-  muse-speed|muse-ring|muse-throughput|muse-capacity)
+  muse-turbo|muse-speed|muse-ring|muse-throughput|muse-capacity)
+    # On 32 GB RTX 5090, disable T4B prescaled FP8 weight copies (+4.3 GB VRAM) by default
+    # so muse-turbo keeps full 32K KV cache and >1 GB CUDA-graph headroom.
+    DEFAULT_T4B=1
+    DEFAULT_T4B_LM_HEAD=1
+    if [ "${IS_32GB_GPU}" = "1" ] && [ "${PRESET}" = "muse-turbo" ]; then
+      DEFAULT_T4B=0
+      DEFAULT_T4B_LM_HEAD=0
+    fi
     DOCKER_ARGS+=(
       -e MUSE_TURBO_FUSED_QKV_GATE=1
       -e MUSE_TURBO_FUSED_DRAFT_KV=1
       -e MUSE_TURBO_SM120_MLP_T4A=1
       -e MUSE_TURBO_T4A_MAX_M=64
-      -e MUSE_TURBO_SM120_W4A8_T4B=1
-      -e MUSE_TURBO_W4A8_INCLUDE_LM_HEAD=1
+      -e "MUSE_TURBO_SM120_W4A8_T4B=${MUSE_TURBO_SM120_W4A8_T4B:-${DEFAULT_T4B}}"
+      -e "MUSE_TURBO_W4A8_INCLUDE_LM_HEAD=${MUSE_TURBO_W4A8_INCLUDE_LM_HEAD:-${DEFAULT_T4B_LM_HEAD}}"
       -e MUSE_TURBO_SM120_W4A16_T4C=1
       -e MUSE_TURBO_T4C_MAX_M=32
     )
@@ -173,13 +208,25 @@ case "${PRESET}" in
       --language-model-only
       --tool-call-parser muse
       --reasoning-parser muse
-      --cuda-graph-max-bs-decode 32
+      --cuda-graph-max-bs-decode "${CUDA_GRAPH_MAX_BS}"
       --decode-attention-backend trtllm_mha
       --prefill-attention-backend flashinfer
       --speculative-algorithm DFLASH
       --speculative-draft-model-path "${DRAFT_ARG}"
     )
-    if [ "${PRESET}" = "muse-speed" ]; then
+    if [ "${PRESET}" = "muse-turbo" ]; then
+      DOCKER_ARGS+=(
+        -e "MUSE_TURBO_HYBRID_SPEC=1"
+        -e "MUSE_TURBO_STAGE0_SUFFIX=${MUSE_TURBO_STAGE0_SUFFIX:-1}"
+        -e "MUSE_TURBO_STAGE1_TREE=${MUSE_TURBO_STAGE1_TREE:-1}"
+        -e "MUSE_TURBO_TIER_C_K128=${MUSE_TURBO_TIER_C_K128:-1}"
+        -e "MUSE_TURBO_TREE_V=${MUSE_TURBO_TREE_V:-32}"
+        -e "MUSE_TURBO_MAX_VERIFY_TOKENS=${MUSE_TURBO_MAX_VERIFY_TOKENS:-512}"
+        -e "MUSE_TURBO_TREE_TAU=${MUSE_TURBO_TREE_TAU:-0.65}"
+        -e "MUSE_TURBO_SPINE_THRESH=${MUSE_TURBO_SPINE_THRESH:-0.20}"
+      )
+      SGLANG_ARGS+=(--speculative-num-draft-tokens 16)
+    elif [ "${PRESET}" = "muse-speed" ]; then
       SGLANG_ARGS+=(--speculative-num-draft-tokens 16)
     elif [ "${PRESET}" = "muse-ring" ]; then
       DOCKER_ARGS+=(-e SGLANG_OPT_DFLASH_DRAFT_KV_RING=1)

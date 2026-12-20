@@ -1,0 +1,14 @@
+{
+  "ok": true,
+  "leaked_atem": false,
+  "function_calls": [
+    {
+      "arguments": "{\"path\": \"/etc/hostname\"}",
+      "call_id": "call_d8eea8d7aaf0444b88362076",
+      "name": "read_file",
+      "type": "function_call",
+      "id": "fc_8c33515b",
+      "status": "completed"
+    }
+  ]
+}

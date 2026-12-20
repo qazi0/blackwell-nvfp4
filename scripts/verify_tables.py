@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Recompute every published benchmark number in blackwell-nvfp4 directly from
-benchmarks/results/*.json:
-  1. Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (6 engines, 300 W & 600 W)
-  2. nvidia/Qwen3.8-27B-NVFP4 + MTP (4 arms, 300 W & 600 W)
-  3. nvidia/Qwen3-32B-NVFP4 (4 arms, 300 W & 600 W)
-  4. Layer-0 W4A4 Swap-AB FFN microbenchmarks (all 3 dense models)
-  5. End-to-end greedy logit parity (all 3 models)
+benchmarks/results/:
+  1. Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (6 engines, RTX PRO 6000)
+  2. Muse-Glimmer-1.5 muse-turbo (Stage-0 Suffix + V=32 Tree) on RTX PRO 6000 & RTX 5090
+  3. nvidia/Qwen3.8-27B-NVFP4 + MTP (4 arms, RTX PRO 6000)
+  4. nvidia/Qwen3-32B-NVFP4 (4 arms, RTX PRO 6000)
+  5. Layer-0 W4A4 Swap-AB FFN microbenchmarks (RTX PRO 6000 & RTX 5090)
+  6. End-to-end greedy logit parity & RTX 5090 tool-calling gate
 """
 
 from __future__ import annotations
@@ -179,6 +180,69 @@ def main() -> None:
                 f"top1={b['prefix_top1_agreement']*100:.2f}% ({b['prefix_aligned_positions']} pos) "
                 f"med_KL={b['median_kl_on_identical_prefix']:.6f} mean_KL={b['mean_kl_on_identical_prefix']:.6f}"
             )
+
+    def print_hybrid_suite(title: str, entries: list[tuple[str, str]]) -> None:
+        print(f"\n================ {title} ================")
+        for panel in ("A_fresh_4k", "B_edit_panel", "L_edit_panel_low", "S_sampling_temp07"):
+            rows_printed = []
+            for label, rel in entries:
+                p = os.path.join(RES_DIR, rel)
+                if not os.path.exists(p):
+                    continue
+                pd = load(rel).get("panels", {}).get(panel)
+                if not pd:
+                    continue
+                runs = pd if isinstance(pd, list) else pd.get("runs", [])
+                if not runs:
+                    continue
+                decs = [r["decode_tps"] for r in runs]
+                p1 = next((r["decode_tps"] for r in runs if "p1" in r.get("name", "")), None)
+                extra = f" p1={p1:.1f}" if p1 is not None else ""
+                rows_printed.append(
+                    f"  {label:<22s} | mean={statistics.mean(decs):7.1f} med={statistics.median(decs):7.1f} max={max(decs):7.1f}{extra}"
+                )
+            if rows_printed:
+                print(f"  [{panel}]")
+                for line in rows_printed:
+                    print(line)
+
+    print_hybrid_suite(
+        "MUSE-TURBO (STAGE-0 SUFFIX + V=32 TREE) ON 1x RTX PRO 6000 BLACKWELL (96 GB)",
+        [
+            ("llama.cpp (600W)", "hybrid_spec/llama_cpp_600w.json"),
+            ("Stock SGLang (600W)", "hybrid_spec/stock_sglang_600w.json"),
+            ("Ours K=16 (600W)", "hybrid_spec/ctl_k16_full_600w.json"),
+            ("Ours muse-turbo 600W", "hybrid_spec/turbo_v32_k512_600w.json"),
+            ("Ours muse-turbo 300W", "hybrid_spec/turbo_v32_k512_300w.json"),
+        ],
+    )
+    print_hybrid_suite(
+        "MUSE-TURBO (STAGE-0 SUFFIX + V=32 TREE) ON 1x RTX 5090 (32 GB, 170 SMs)",
+        [
+            ("Stock SGLang", "rtx5090/rtx5090_stock_sglang.json"),
+            ("Ours K=16", "rtx5090/rtx5090_k16.json"),
+            ("Ours muse-turbo T4B=0", "rtx5090/rtx5090_muse_turbo_clean.json"),
+            ("Ours muse-turbo T4B=1", "rtx5090/rtx5090_muse_turbo.json"),
+        ],
+    )
+
+    l0_5090 = os.path.join(RES_DIR, "rtx5090", "rtx5090_layer0_autotuned.json")
+    if os.path.exists(l0_5090):
+        d = load("rtx5090/rtx5090_layer0_autotuned.json")
+        print(
+            f"\n================ RTX 5090 LAYER-0 W4A4 MICROBENCH "
+            f"(170 SMs, peak {d['measured_peak_ro_bw_gbps']} GB/s, autotuned) ================"
+        )
+        for row in d["rows"]:
+            print(
+                f"  M={row['M']:2d} | ours={row['t4a_us']:6.2f}us ({row['t4a_gbps']:6.1f} GB/s = {row['pct_peak_ro']:4.1f}%) "
+                f"| cutlass={row['cutlass_us']:6.2f}us ({row['vs_cutlass']:.2f}x) "
+                f"| cutedsl={row['cutedsl_us']:6.2f}us ({row['vs_cutedsl']:.2f}x) | cos={row['cosine_sim']:.6f}"
+            )
+    tg_5090 = os.path.join(RES_DIR, "rtx5090", "rtx5090_tool_gate.json")
+    if os.path.exists(tg_5090):
+        t = load("rtx5090/rtx5090_tool_gate.json")
+        print(f"\n  RTX 5090 /v1/responses tool gate: ok={t['ok']} leaked_atem={t['leaked_atem']}")
 
 
 if __name__ == "__main__":
