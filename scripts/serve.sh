@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Push-button OpenAI-compatible SGLang launcher for blackwell-nvfp4 on Blackwell SM120a GPUs
+# OpenAI-compatible SGLang launcher for blackwell-nvfp4 on Blackwell SM120a GPUs
 # (tested on 1x RTX PRO 6000 Blackwell 96 GB and 1x RTX 5090 32 GB).
 # Supports:
 #   - Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (--preset muse-turbo | muse-speed | muse-throughput | muse-capacity)
@@ -26,7 +26,7 @@ usage() {
 Usage: ./scripts/serve.sh [start|stop] [options]
 
 Presets:
-  muse-turbo       Muse-Glimmer-1.5-30B-NVFP4 + Stage-0 Suffix + V=32 DFlash-2 Tree (peak c=1..2)
+  muse-turbo       Muse-Glimmer-1.5-30B-NVFP4 + hybrid suffix and DFlash-2 tree spec (peak c=1..2)
   muse-speed       Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=16 (peak c=1..2 linear)
   muse-ring        Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=16 + draft KV ring
   muse-throughput  Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=8 (peak c=4..16 throughput)

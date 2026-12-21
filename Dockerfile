@@ -1,4 +1,4 @@
-# blackwell-nvfp4: Ready-to-serve Blackwell SM120a (RTX PRO 6000 & RTX 5090) dense NVFP4 SGLang image
+# SGLang container image with blackwell-nvfp4 SM120a kernels and overlays
 FROM lmsysorg/sglang:dev-cu13-muse-glimmer-15@sha256:b3bf08e765265b5e5e49a33d1f04e3d335a04dc5b46076f66043c7ab0383e587
 
 COPY csrc/ /opt/blackwell-nvfp4/csrc/

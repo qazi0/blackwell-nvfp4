@@ -118,8 +118,41 @@ import json, types, torch
 from safetensors import safe_open
 from pathlib import Path
 from sglang.srt.models import muse_sm120_t4a as t4a
+from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.quantization.utils import swizzle_blockscale
 from flashinfer import fp4_quantize, mm_fp4
+from flashinfer.autotuner import autotune
+
+try:
+    from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+        silu_and_mul_fp4_quant as _sgl_silu_fp4_quant,
+    )
+except Exception:
+    _sgl_silu_fp4_quant = None
+
+try:
+    from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize as _fi_silu_fp4_quant
+except Exception:
+    _fi_silu_fp4_quant = None
+
+# 1. Measure physical 1 GiB read-only streaming bandwidth before running kernels.
+ro_1gib = torch.ones((1024**3 // 4,), dtype=torch.float32, device="cuda")
+for _ in range(5):
+    _ = ro_1gib.sum()
+torch.cuda.synchronize()
+ro_times_ms = []
+for _ in range(20):
+    s = torch.cuda.Event(enable_timing=True)
+    e = torch.cuda.Event(enable_timing=True)
+    s.record()
+    _ = ro_1gib.sum()
+    e.record()
+    torch.cuda.synchronize()
+    ro_times_ms.append(s.elapsed_time(e))
+ro_times_ms.sort()
+peak_ro_bw_gbps = round((1024**3 / 1e9) / (ro_times_ms[len(ro_times_ms) // 2] * 1e-3), 1)
+del ro_1gib
+torch.cuda.empty_cache()
 
 model_dir = Path("/root/models/muse-target")
 idx = json.loads((model_dir / "model.safetensors.index.json").read_text())["weight_map"]
@@ -152,78 +185,179 @@ mlp = types.SimpleNamespace(
     ),
     down_proj=types.SimpleNamespace(
         weight=dn_w, weight_scale_interleaved=dn_ws_i, alpha=dn_alpha, input_scale_inv=dn_gs,
-        bias=None, weights_padding_cols=0, tp_size=1,
+        bias=None, weights_padding_cols=0, tp_size=1, scheme=None,
     ),
+    _down_input_scale_inv_1d=dn_gs.reshape(1),
+    _masked_m_cache={},
 )
+act_fn = SiluAndMul()
 t4a.warmup_t4a(torch.device("cuda"))
 
+I = gu_w.shape[0] // 2
 H = gu_w.shape[1] * 2
 bytes_mlp = gu_w.numel() + gu_ws.numel() + dn_w.numel() + dn_ws.numel()
-l2_flush = torch.empty((256 * 1024 * 1024 // 4,), dtype=torch.int32, device="cuda")
+
+# 2. Clean 256 MiB read-only L2 flush (eliminates dirty writeback artifact from .zero_()).
+l2_flush = torch.ones((256 * 1024 * 1024 // 4,), dtype=torch.float32, device="cuda")
 
 def bench(fn, iters=60, warm=15):
     for _ in range(warm):
-        l2_flush.zero_()
+        _ = l2_flush.sum()
         fn()
     torch.cuda.synchronize()
     times = []
     for _ in range(iters):
-        l2_flush.zero_()
+        _ = l2_flush.sum()
         s = torch.cuda.Event(enable_timing=True)
         e = torch.cuda.Event(enable_timing=True)
         s.record(); fn(); e.record()
         torch.cuda.synchronize()
         times.append(s.elapsed_time(e) * 1000.0)
     times.sort()
-    return round(times[len(times)//2], 2)
+    return round(times[len(times) // 2], 2)
+
+def fused_silu_fp4_quant(gate_up, masked_m):
+    if _sgl_silu_fp4_quant is not None:
+        return _sgl_silu_fp4_quant(mlp, gate_up)
+    if _fi_silu_fp4_quant is not None:
+        y_fp4, y_sf = _fi_silu_fp4_quant(
+            gate_up.unsqueeze(0),
+            masked_m,
+            mlp._down_input_scale_inv_1d,
+        )
+        y_fp4 = y_fp4.squeeze(0).view(torch.uint8)
+        m_padded = y_sf.shape[2] * y_sf.shape[0] * y_sf.shape[3]
+        y_sf = y_sf.view(torch.uint8).permute(2, 4, 0, 1, 3, 5).reshape(m_padded, -1)
+        return y_fp4, y_sf
+    return None
+
+BACKENDS = (
+    ("cutlass", "cutlass"),
+    ("cute-dsl", "cutedsl"),
+    ("b12x", "b12x"),
+)
 
 rows = []
 for M in [1, 4, 8, 16, 32, 64]:
     x = torch.randn((M, H), dtype=torch.bfloat16, device="cuda") * 0.1
+    out_gu = torch.empty((M, 2 * I), dtype=torch.bfloat16, device="cuda")
+    out_dn = torch.empty((M, H), dtype=torch.bfloat16, device="cuda")
+    masked_m = torch.tensor([M], dtype=torch.int32, device="cuda")
+
+    # Pre-quantized reference inputs for autotuning and isolated 2-GEMM timing.
+    q_ref, qs_ref = fp4_quantize(x, gu_gs, is_sf_swizzled_layout=True)
+    mm_fp4(q_ref, gu_w.t(), qs_ref, gu_ws_i.t(), gu_alpha, torch.bfloat16, out=out_gu, backend="cutlass")
+    act_ref = act_fn(out_gu)
+    qa_ref, qas_ref = fp4_quantize(act_ref, dn_gs, is_sf_swizzled_layout=True)
+
+    # Probe optional FlashInfer/SGLang fused SiLU+FP4 quant path on this GPU.
+    fused_silu_ok = False
+    if _sgl_silu_fp4_quant is not None or _fi_silu_fp4_quant is not None:
+        try:
+            fq, fqs = fused_silu_fp4_quant(out_gu, masked_m)
+            mm_fp4(fq, dn_w.t(), fqs, dn_ws_i.t(), dn_alpha, torch.bfloat16, out=out_dn, backend="cutlass")
+            torch.cuda.synchronize()
+            fused_silu_ok = True
+        except Exception:
+            fused_silu_ok = False
+
     def run_t4a():
         return t4a.run_sm120_mlp(mlp, x)
-    def run_fi(backend):
-        q, qs = fp4_quantize(x, gu_gs, is_sf_swizzled_layout=True)
-        gu = mm_fp4(q, gu_w.t(), qs, gu_ws_i.t(), gu_alpha, torch.bfloat16, backend=backend)
-        g, u = gu.chunk(2, dim=-1)
-        act = (torch.nn.functional.silu(g.float()) * u.float()).to(torch.bfloat16)
-        qa, qas = fp4_quantize(act, dn_gs, is_sf_swizzled_layout=True)
-        return mm_fp4(qa, dn_w.t(), qas, dn_ws_i.t(), dn_alpha, torch.bfloat16, backend=backend)
-    y_t4a = run_t4a()
-    y_ref = run_fi("cutlass")
+
+    def make_fi_full(backend):
+        def _run():
+            q, qs = fp4_quantize(x, gu_gs, is_sf_swizzled_layout=True)
+            mm_fp4(q, gu_w.t(), qs, gu_ws_i.t(), gu_alpha, torch.bfloat16, out=out_gu, backend=backend)
+            act = act_fn(out_gu)
+            qa, qas = fp4_quantize(act, dn_gs, is_sf_swizzled_layout=True)
+            mm_fp4(qa, dn_w.t(), qas, dn_ws_i.t(), dn_alpha, torch.bfloat16, out=out_dn, backend=backend)
+            return out_dn
+        return _run
+
+    def make_fi_2gemm(backend):
+        def _run():
+            mm_fp4(q_ref, gu_w.t(), qs_ref, gu_ws_i.t(), gu_alpha, torch.bfloat16, out=out_gu, backend=backend)
+            mm_fp4(qa_ref, dn_w.t(), qas_ref, dn_ws_i.t(), dn_alpha, torch.bfloat16, out=out_dn, backend=backend)
+            return out_dn
+        return _run
+
+    def make_fi_fused_silu(backend):
+        def _run():
+            q, qs = fp4_quantize(x, gu_gs, is_sf_swizzled_layout=True)
+            mm_fp4(q, gu_w.t(), qs, gu_ws_i.t(), gu_alpha, torch.bfloat16, out=out_gu, backend=backend)
+            qa, qas = fused_silu_fp4_quant(out_gu, masked_m)
+            mm_fp4(qa, dn_w.t(), qas, dn_ws_i.t(), dn_alpha, torch.bfloat16, out=out_dn, backend=backend)
+            return out_dn
+        return _run
+
+    y_t4a = run_t4a().clone()
+    y_ref = make_fi_full("cutlass")().clone()
     cos = float(torch.nn.functional.cosine_similarity(y_t4a.float().flatten(), y_ref.float().flatten(), dim=0))
+
     t_t4a = bench(run_t4a)
-    t_cut = bench(lambda: run_fi("cutlass"))
-    t_dsl = bench(lambda: run_fi("cute-dsl"))
-    gbps = round((bytes_mlp / (t_t4a * 1e-6)) / 1e9, 1)
-    rows.append({
+    t4a_gbps = round((bytes_mlp / (t_t4a * 1e-6)) / 1e9, 1)
+    row = {
         "M": M,
         "t4a_us": t_t4a,
-        "t4a_gbps": gbps,
-        "cutlass_us": t_cut,
-        "cutedsl_us": t_dsl,
-        "vs_cutlass": round(t_cut / t_t4a, 3),
-        "vs_cutedsl": round(t_dsl / t_t4a, 3),
-        "cosine_sim": round(cos, 6),
-    })
+        "t4a_gbps": t4a_gbps,
+        "pct_peak_ro": round(100.0 * t4a_gbps / peak_ro_bw_gbps, 1),
+        "fused_silu_fp4_available": fused_silu_ok,
+    }
+
+    for backend, key in BACKENDS:
+        try:
+            with autotune(True):
+                mm_fp4(q_ref, gu_w.t(), qs_ref, gu_ws_i.t(), gu_alpha, torch.bfloat16, out=out_gu, backend=backend)
+                mm_fp4(qa_ref, dn_w.t(), qas_ref, dn_ws_i.t(), dn_alpha, torch.bfloat16, out=out_dn, backend=backend)
+            t_full = bench(make_fi_full(backend))
+            t_2gemm = bench(make_fi_2gemm(backend))
+            full_gbps = round((bytes_mlp / (t_full * 1e-6)) / 1e9, 1)
+            gemm2_gbps = round((bytes_mlp / (t_2gemm * 1e-6)) / 1e9, 1)
+            row[f"{key}_us"] = t_full
+            row[f"{key}_gbps"] = full_gbps
+            row[f"{key}_pct_peak_ro"] = round(100.0 * full_gbps / peak_ro_bw_gbps, 1)
+            row[f"{key}_2gemm_us"] = t_2gemm
+            row[f"{key}_2gemm_gbps"] = gemm2_gbps
+            row[f"{key}_2gemm_pct_peak_ro"] = round(100.0 * gemm2_gbps / peak_ro_bw_gbps, 1)
+            row[f"vs_{key}"] = round(t_full / t_t4a, 3)
+            row[f"vs_{key}_2gemm"] = round(t_2gemm / t_t4a, 3)
+            if fused_silu_ok:
+                t_fs = bench(make_fi_fused_silu(backend))
+                row[f"{key}_fused_silu_us"] = t_fs
+                row[f"vs_{key}_fused_silu"] = round(t_fs / t_t4a, 3)
+        except Exception as exc:
+            row[f"{key}_us"] = None
+            row[f"{key}_2gemm_us"] = None
+            row[f"{key}_error"] = str(exc)
+
+    row["cosine_sim"] = round(cos, 6)
+    rows.append(row)
 
 p = torch.cuda.get_device_properties(0)
 print(json.dumps({
     "gpu": p.name,
     "sm_count": p.multi_processor_count,
+    "measured_peak_ro_bw_gbps": peak_ro_bw_gbps,
     "mlp_weight_bytes": bytes_mlp,
+    "autotuned_baselines": True,
+    "l2_flush": "256MiB_ro_sum",
+    "silu_reference": "sglang.srt.layers.activation.SiluAndMul",
     "rows": rows,
 }, indent=2))
 PYEOF
 cat "${OUT}/rtx5090_layer0_microbench.json"
 
-echo "=== 6. Arm 2: blackwell-nvfp4 K=16 (muse-speed) on RTX 5090 ==="
+# Default T4B=0 on 32 GB RTX 5090 (matching scripts/serve.sh) to save ~4.3 GB duplicate W4A16 VRAM.
+T4B_ENABLE="${MUSE_TURBO_SM120_W4A8_T4B:-0}"
+T4B_LM_HEAD="${MUSE_TURBO_W4A8_INCLUDE_LM_HEAD:-0}"
+
+echo "=== 6. Arm 2: blackwell-nvfp4 K=16 (muse-speed) on RTX 5090 (T4B=${T4B_ENABLE}) ==="
 stop_server
 SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
 SM120_NVFP4_MLP=1 SM120_NVFP4_MAX_M=64 \
 MUSE_TURBO_FUSED_QKV_GATE=1 MUSE_TURBO_FUSED_DRAFT_KV=1 \
 MUSE_TURBO_SM120_MLP_T4A=1 MUSE_TURBO_T4A_MAX_M=64 \
-MUSE_TURBO_SM120_W4A8_T4B=1 MUSE_TURBO_W4A8_INCLUDE_LM_HEAD=1 \
+MUSE_TURBO_SM120_W4A8_T4B="${T4B_ENABLE}" MUSE_TURBO_W4A8_INCLUDE_LM_HEAD="${T4B_LM_HEAD}" \
 MUSE_TURBO_SM120_W4A16_T4C=1 MUSE_TURBO_T4C_MAX_M=32 \
   python3 -m sglang.launch_server "${COMMON_ARGS[@]}" --fp4-gemm-backend flashinfer_cutedsl \
   > /root/server.log 2>&1 &
@@ -234,13 +368,13 @@ python3 "${REPO}/benchmarks/bench_hybrid_spec.py" \
   --out "${OUT}/rtx5090_k16.json"
 stop_server
 
-echo "=== 7. Arm 3: blackwell-nvfp4 muse-turbo (V=32 Tree + K=512 Stage-0) on RTX 5090 ==="
+echo "=== 7. Arm 3: blackwell-nvfp4 muse-turbo (V=32 Tree + K=512 Stage-0) on RTX 5090 (T4B=${T4B_ENABLE}) ==="
 stop_server
 SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
 SM120_NVFP4_MLP=1 SM120_NVFP4_MAX_M=64 \
 MUSE_TURBO_FUSED_QKV_GATE=1 MUSE_TURBO_FUSED_DRAFT_KV=1 \
 MUSE_TURBO_SM120_MLP_T4A=1 MUSE_TURBO_T4A_MAX_M=64 \
-MUSE_TURBO_SM120_W4A8_T4B=1 MUSE_TURBO_W4A8_INCLUDE_LM_HEAD=1 \
+MUSE_TURBO_SM120_W4A8_T4B="${T4B_ENABLE}" MUSE_TURBO_W4A8_INCLUDE_LM_HEAD="${T4B_LM_HEAD}" \
 MUSE_TURBO_SM120_W4A16_T4C=1 MUSE_TURBO_T4C_MAX_M=32 \
 MUSE_TURBO_HYBRID_SPEC=1 MUSE_TURBO_STAGE0_SUFFIX=1 MUSE_TURBO_STAGE1_TREE=1 \
 MUSE_TURBO_TIER_C_K128=1 MUSE_TURBO_TREE_V=32 MUSE_TURBO_MAX_VERIFY_TOKENS=512 \

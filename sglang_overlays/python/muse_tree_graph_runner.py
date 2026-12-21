@@ -24,6 +24,7 @@ from sglang.srt.model_executor.runner import decode_cuda_graph_runner as _dcgr_m
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
+from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.eagle_info import EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInputType
 
@@ -135,6 +136,98 @@ class MuseTreeDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         if spec_info.spec_input_type != SpecInputType.EAGLE_VERIFY:
             return False
         if getattr(spec_info, "custom_mask", None) is None:
+            return False
+        if int(spec_info.draft_token_num) != self.captured_req_width:
+            return False
+        if forward_batch.batch_size not in self.capture_bs:
+            return False
+        return super().can_run_graph(forward_batch)
+
+
+class MuseLinearStage0CudaGraphRunner(DecodeCudaGraphRunner):
+    """Captures bs=1 causal TARGET_VERIFY CUDA graphs for Stage-0 K in (64, 128).
+
+    Uses DFlashVerifyInput with `custom_mask=None` so FlashInfer dispatches its
+    native causal prefill path with dedicated `(bs, K)` wrapper metadata, avoiding
+    any CTA Q-tile collision with the primary `K=16` graph runner.
+    """
+
+    def __init__(
+        self,
+        model_runner,
+        *,
+        verify_k: int = 64,
+        capture_bs: Optional[List[int]] = None,
+    ) -> None:
+        self._muse_verify_k = int(verify_k)
+        if self._muse_verify_k not in (64, 128):
+            raise ValueError(
+                f"MuseLinearStage0CudaGraphRunner supports verify_k in (64, 128), got {self._muse_verify_k}"
+            )
+        req_bs = [1] if capture_bs is None else [int(b) for b in capture_bs]
+        primary = getattr(model_runner, "decode_cuda_graph_runner", None)
+        max_avail_bs = int(getattr(primary, "max_bs", 1))
+        max_avail_tokens = int(getattr(primary, "max_num_token", 0))
+        filtered_bs = [
+            b
+            for b in req_bs
+            if 1 <= b <= max(1, max_avail_bs)
+            and (max_avail_tokens <= 0 or b * self._muse_verify_k <= max_avail_tokens)
+        ]
+        if not filtered_bs:
+            raise RuntimeError(
+                f"Primary runner max_num_token={max_avail_tokens} cannot fit "
+                f"MuseLinearStage0CudaGraphRunner verify_k={self._muse_verify_k}"
+            )
+        self._muse_capture_bs = filtered_bs
+
+        real_attn = model_runner.attn_backend
+        proxy_attn = _NoResetAttnBackendProxy(real_attn)
+        orig_get_bs = _dcgr_mod.get_batch_sizes_to_capture
+
+        def _muse_get_bs(
+            mr,
+            captured_req_width: int = 1,
+            *,
+            gathered_buffer_required=None,
+        ) -> Tuple[List[int], List[int]]:
+            return list(self._muse_capture_bs), []
+
+        _dcgr_mod.get_batch_sizes_to_capture = _muse_get_bs
+        try:
+            super().__init__(
+                model_runner,
+                attn_backend=proxy_attn,
+                speculative_num_steps=self._muse_verify_k - 1,
+                speculative_num_draft_tokens=self._muse_verify_k,
+                record_nolora_graph=False,
+            )
+        finally:
+            _dcgr_mod.get_batch_sizes_to_capture = orig_get_bs
+            self.attn_backend = real_attn
+
+        logger.info(
+            "MuseLinearStage0CudaGraphRunner captured: bs=%s, verify_k=%d",
+            self.capture_bs,
+            self.captured_req_width,
+        )
+
+    def get_spec_info(self, num_tokens: int, ragged_verify_layout=None):
+        return DFlashVerifyInput(
+            draft_token=None,
+            positions=None,
+            draft_token_num=self.captured_req_width,
+            custom_mask=None,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
+
+    def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        spec_info = forward_batch.spec_info
+        if spec_info is None:
+            return False
+        if spec_info.spec_input_type != SpecInputType.DFLASH_VERIFY:
+            return False
+        if getattr(spec_info, "custom_mask", None) is not None:
             return False
         if int(spec_info.draft_token_num) != self.captured_req_width:
             return False

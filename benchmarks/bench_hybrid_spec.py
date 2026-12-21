@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """Head-to-head benchmark for Stage-0 Suffix Lookup + Stage-1 DFlash-2 Tree Verification.
 
-Measures BOTH:
-  - Panel A: Exact 6 fresh-coding prompts at ~4K prompt tokens (identical to shootout_harness.py)
+Measures:
+  - Panel A: Exact 6 fresh-coding prompts at ~4K prompt tokens (deterministic fixed prompt IDs)
   - Panel B: Realistic 4-prompt coding-agent edit/refactor/fresh panel
-  - Optional Panel C: Non-greedy sampling sanity (temp=0.7) + /v1/responses tool call check
+  - Panel L: Panel B with reasoning_effort=low (full-file edits reaching EOS + AST check)
+  - Panel F: Clean zero-filler single-file New Code Generation with reasoning_effort=low (max_tokens=2048, EOS + AST check)
+  - Optional Panel S: Non-greedy sampling sanity (temp=0.7)
 
-Records full completion text per prompt so exact greedy token/text parity can be audited
-against unmodified baseline runs. Uses server-reported usage token counts and /flush_cache.
+Records full completion text by default for Panel L and Panel F (opt out with --no-save-text)
+alongside automatic AST, EOS, and prompt-echo verification metadata so greedy parity and output
+quality are directly auditable across engines.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -532,6 +536,123 @@ PANEL_B_PROMPTS = [
 ]
 
 
+# --- Panel F: Clean Zero-Filler New Code Generation (Single-File Prompt, reasoning_effort=low) ---
+PANEL_F_PROMPTS = [
+    (
+        "f1_spsc_deque",
+        "Write a complete, self-contained Python module (~120 lines) in a single Python code block with:\n"
+        "1. `SPSCRingBuffer`: fixed power-of-two capacity, index masking, `push`, `pop`, `push_batch`, `pop_batch`, and `len`.\n"
+        "2. `WorkStealingDeque`: local `push_bottom` and `pop_bottom`, plus `steal_top` for remote workers.\n"
+        "3. A concise `run_self_tests()` function asserting wrap-around, empty/full boundaries, and LIFO/FIFO steal order.\n"
+        "Output ONLY the Python code block with zero surrounding prose.",
+    ),
+    (
+        "f2_token_bucket_limiter",
+        "Write a complete, self-contained Python module (~120 lines) in a single Python code block implementing:\n"
+        "1. `TokenBucket`: configurable capacity, refill rate per second, injectable monotonic clock function, and `allow(cost=1.0) -> bool`.\n"
+        "2. `TenantRateLimiter`: thread-safe per-tenant bucket registry with default limits, per-tenant overrides, and `snapshot_stats() -> dict`.\n"
+        "3. A concise `run_self_tests()` function exercising burst exhaustion, fractional refill over synthetic time, and tenant isolation.\n"
+        "Output ONLY the Python code block with zero surrounding prose.",
+    ),
+    (
+        "f3_binary_frame_codec",
+        "Write a complete, self-contained Python module (~120 lines) in a single Python code block implementing:\n"
+        "1. `Frame` dataclass (`msg_type: int`, `payload: bytes`) with 2-byte magic `b'BV'`, 1-byte version, 1-byte type, 4-byte big-endian length, payload, and 4-byte `zlib.crc32`.\n"
+        "2. `encode_frame(frame) -> bytes` and incremental `FrameDecoder` using `bytearray` and `memoryview` slicing with `feed(chunk) -> list[Frame]`.\n"
+        "3. A concise `run_self_tests()` function verifying fragmented reads, back-to-back frames, and CRC corruption rejection.\n"
+        "Output ONLY the Python code block with zero surrounding prose.",
+    ),
+    (
+        "f4_lru_ttl_cache",
+        "Write a complete, self-contained Python module (~120 lines) in a single Python code block implementing:\n"
+        "1. `LRUTTLCache`: O(1) doubly-linked-list LRU cache with `max_entries`, per-key `ttl_s`, injectable clock, `get`, `put`, `delete`, and `purge_expired`.\n"
+        "2. Internal counters for `hits`, `misses`, `evictions`, and `expirations` returned by `stats() -> dict`.\n"
+        "3. A concise `run_self_tests()` function validating LRU promotion, capacity eviction, and TTL expiry under a fake clock.\n"
+        "Output ONLY the Python code block with zero surrounding prose.",
+    ),
+]
+
+
+_CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def extract_python_code(content_text: str) -> str:
+    """Extract Python source from fenced code blocks or raw Python content."""
+    stripped = content_text.strip()
+    if not stripped:
+        return ""
+    blocks = [m.group(1).strip() for m in _CODE_FENCE_RE.finditer(stripped) if m.group(1).strip()]
+    if blocks:
+        return max(blocks, key=len)
+    # Handle an unclosed trailing fence if completion truncated right before ```.
+    if stripped.startswith("```"):
+        first_nl = stripped.find("\n")
+        if first_nl != -1:
+            return stripped[first_nl + 1 :].strip()
+    return stripped
+
+
+def detect_prompt_echo(prompt: str, reasoning_text: str) -> bool:
+    """Detect verbatim prompt echoing inside reasoning tokens (<think>)."""
+    if not reasoning_text:
+        return False
+    if "# FIXED_BENCH" in reasoning_text:
+        return True
+    # Check 4-line contiguous verbatim prompt spans (totaling >= 100 chars).
+    p_lines = [ln.strip() for ln in prompt.splitlines() if ln.strip()]
+    if len(p_lines) >= 4:
+        norm_reason = "\n".join(ln.strip() for ln in reasoning_text.splitlines() if ln.strip())
+        for i in range(len(p_lines) - 3):
+            span = "\n".join(p_lines[i : i + 4])
+            if len(span) >= 100 and span in norm_reason:
+                return True
+    # Check raw 160-char sliding windows from long prompts.
+    clean_prompt = " ".join(prompt.split())
+    clean_reason = " ".join(reasoning_text.split())
+    if len(clean_prompt) >= 160 and len(clean_reason) >= 160:
+        for pos in range(0, len(clean_prompt) - 159, 80):
+            if clean_prompt[pos : pos + 160] in clean_reason:
+                return True
+    return False
+
+
+def verify_code_completion(
+    prompt: str,
+    content_text: str,
+    reasoning_text: str,
+    finish_reason: str | None,
+    completion_tokens: int,
+    max_tokens: int,
+) -> dict[str, Any]:
+    """Verify EOS completion, Python AST syntax validity, and absence of prompt echo."""
+    eos_reached = (
+        (finish_reason == "stop")
+        if finish_reason is not None
+        else (completion_tokens < max_tokens)
+    )
+    echo_detected = detect_prompt_echo(prompt, reasoning_text)
+    code = extract_python_code(content_text)
+    ast_ok = False
+    ast_lines = 0
+    ast_error: str | None = None
+    if code:
+        ast_lines = len(code.splitlines())
+        try:
+            ast.parse(code)
+            ast_ok = True
+        except SyntaxError as exc:
+            ast_error = f"{exc.__class__.__name__}: {exc.msg} (line {exc.lineno})"
+    else:
+        ast_error = "empty_content"
+    return {
+        "eos_reached": eos_reached,
+        "ast_ok": ast_ok,
+        "echo_detected": echo_detected,
+        "ast_lines": ast_lines,
+        "ast_error": ast_error,
+    }
+
+
 def detect_model(port: int, override: str) -> str:
     if override and override != "auto":
         return override
@@ -624,6 +745,7 @@ def run_chat_stream(
     chunks = 0
     prompt_tokens = 0
     completion_tokens = 0
+    finish_reason: str | None = None
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
 
@@ -647,6 +769,9 @@ def run_chat_stream(
                     completion_tokens = int(usage["completion_tokens"])
             choices = obj.get("choices") or []
             if choices:
+                fr = choices[0].get("finish_reason")
+                if fr is not None:
+                    finish_reason = str(fr)
                 delta = choices[0].get("delta") or {}
                 c = delta.get("content")
                 r = delta.get("reasoning_content")
@@ -663,23 +788,39 @@ def run_chat_stream(
     ttft = (first_tok_t - t0) if first_tok_t is not None else (t1 - t0)
     decode_s = max(1e-6, t1 - (first_tok_t if first_tok_t is not None else t0))
     total_s = max(1e-6, t1 - t0)
-    full_text = "".join(reasoning_parts) + "\n<<<CONTENT>>>\n" + "".join(content_parts)
+    reasoning_text = "".join(reasoning_parts)
+    content_text = "".join(content_parts)
+    full_text = reasoning_text + "\n<<<CONTENT>>>\n" + content_text
     if completion_tokens == 0:
         completion_tokens = chunks
     decode_tps = (max(0, completion_tokens - 1) / decode_s) if completion_tokens > 1 else (completion_tokens / total_s)
     e2e_tps = completion_tokens / total_s
+    ver = verify_code_completion(
+        prompt=prompt,
+        content_text=content_text,
+        reasoning_text=reasoning_text,
+        finish_reason=finish_reason,
+        completion_tokens=completion_tokens,
+        max_tokens=max_tokens,
+    )
     return {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "chunks": chunks,
+        "finish_reason": finish_reason,
         "ttft_s": round(ttft, 4),
         "decode_s": round(decode_s, 4),
         "total_s": round(total_s, 4),
         "decode_tps": round(decode_tps, 2),
         "e2e_tps": round(e2e_tps, 2),
         "text_sha256": hashlib.sha256(full_text.encode("utf-8")).hexdigest(),
-        "content_chars": len("".join(content_parts)),
-        "reasoning_chars": len("".join(reasoning_parts)),
+        "content_chars": len(content_text),
+        "reasoning_chars": len(reasoning_text),
+        "eos_reached": ver["eos_reached"],
+        "ast_ok": ver["ast_ok"],
+        "echo_detected": ver["echo_detected"],
+        "ast_lines": ver["ast_lines"],
+        "ast_error": ver["ast_error"],
         "text": full_text,
     }
 
@@ -701,14 +842,32 @@ def main() -> None:
     ap.add_argument("--gpu", type=int, default=1)
     ap.add_argument("--model", default="auto")
     ap.add_argument("--label", required=True)
-    ap.add_argument("--panels", default="A,B,L", help="Comma-separated subset of A,B,L,S (L=B with reasoning_effort=low, S=temp=0.7)")
+    ap.add_argument(
+        "--panels",
+        default="A,B,L",
+        help="Comma-separated subset of A,B,L,F,S (L=B with reasoning_effort=low, F=clean single-file fresh coding with reasoning_effort=low, S=temp=0.7)",
+    )
     ap.add_argument("--max-tokens-a", type=int, default=512)
     ap.add_argument("--max-tokens-b", type=int, default=1400)
+    ap.add_argument("--max-tokens-f", type=int, default=2048)
     ap.add_argument("--repeats-b", type=int, default=1)
+    ap.add_argument("--repeats-f", type=int, default=1)
     ap.add_argument("--no-flush", action="store_true")
-    ap.add_argument("--save-text", action="store_true")
+    ap.add_argument(
+        "--save-text",
+        action="store_true",
+        help="Save full completion text for all panels (Panel L and Panel F already save text by default).",
+    )
+    ap.add_argument(
+        "--no-save-text",
+        action="store_true",
+        help="Disable saving completion text on all panels, including Panel L and Panel F.",
+    )
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+
+    save_text_all = bool(args.save_text) and not bool(args.no_save_text)
+    save_text_lf = not bool(args.no_save_text)
 
     model_id = detect_model(args.port, args.model)
     panels = [p.strip().upper() for p in args.panels.split(",") if p.strip()]
@@ -736,15 +895,18 @@ def main() -> None:
         for idx in range(len(PANEL_A_TASKS)):
             if not args.no_flush:
                 flush_cache(args.port)
-            prompt = make_panel_a_prompt(idx, 4000, salt_suffix=f"_{args.label}")
+            # Deterministic fixed prompt IDs (no label salt) so cross-engine and
+            # cross-power SHA256 parity is directly testable.
+            prompt = make_panel_a_prompt(idx, 4000)
             r = run_chat_stream(args.port, model_id, prompt, args.max_tokens_a, 0.0)
             r["name"] = f"fresh_{idx}"
-            if not args.save_text:
+            if not save_text_all:
                 r.pop("text", None)
             rows.append(r)
             print(
                 f"[{args.label}][A:{r['name']}] tok={r['completion_tokens']} "
-                f"ttft={r['ttft_s']}s dec={r['decode_tps']} tok/s sha={r['text_sha256'][:10]}",
+                f"ttft={r['ttft_s']}s dec={r['decode_tps']} tok/s sha={r['text_sha256'][:10]} "
+                f"eos={r['eos_reached']} ast={r['ast_ok']} echo={r['echo_detected']}",
                 flush=True,
             )
         m1 = read_metrics(args.port)
@@ -777,7 +939,7 @@ def main() -> None:
                 # Use exact identical prompt text across engines so greedy parity is 100% comparable!
                 r = run_chat_stream(args.port, model_id, prompt, args.max_tokens_b, 0.0)
                 r["name"] = name if args.repeats_b == 1 else f"{name}_r{rep}"
-                if not args.save_text:
+                if not save_text_all:
                     r.pop("text", None)
                 rows.append(r)
                 print(
@@ -822,12 +984,13 @@ def main() -> None:
                     extra_body={"chat_template_kwargs": {"reasoning_effort": "low"}},
                 )
                 r["name"] = name if args.repeats_b == 1 else f"{name}_r{rep}"
-                if not args.save_text:
+                if not save_text_lf:
                     r.pop("text", None)
                 rows.append(r)
                 print(
                     f"[{args.label}][L:{r['name']}] ptok={r['prompt_tokens']} ctok={r['completion_tokens']} "
-                    f"ttft={r['ttft_s']}s dec={r['decode_tps']} tok/s e2e={r['e2e_tps']} sha={r['text_sha256'][:10]}",
+                    f"ttft={r['ttft_s']}s dec={r['decode_tps']} tok/s e2e={r['e2e_tps']} "
+                    f"sha={r['text_sha256'][:10]} eos={r['eos_reached']} ast={r['ast_ok']} echo={r['echo_detected']}",
                     flush=True,
                 )
         m1 = read_metrics(args.port)
@@ -841,6 +1004,62 @@ def main() -> None:
             "median_decode_tps": round(statistics.median(tps), 2),
             "peak_decode_tps": round(max(tps), 2),
             "weighted_decode_tps": round(total_toks / max(1e-6, total_dec_s), 2),
+            "ast_pass_count": sum(1 for r in rows if r["ast_ok"]),
+            "eos_reached_count": sum(1 for r in rows if r["eos_reached"]),
+            "echo_detected_count": sum(1 for r in rows if r["echo_detected"]),
+            "total_runs": len(rows),
+            "metrics_before": m0,
+            "metrics_after": m1,
+            "gpu": summarize_gpu(samples),
+            "runs": rows,
+        }
+
+    if "F" in panels:
+        samples = []
+        stop_evt = threading.Event()
+        t = threading.Thread(target=sample_gpu, args=(args.gpu, stop_evt, samples), daemon=True)
+        t.start()
+        m0 = read_metrics(args.port)
+        rows = []
+        for rep in range(args.repeats_f):
+            for name, prompt in PANEL_F_PROMPTS:
+                if not args.no_flush:
+                    flush_cache(args.port)
+                r = run_chat_stream(
+                    args.port,
+                    model_id,
+                    prompt,
+                    args.max_tokens_f,
+                    0.0,
+                    extra_body={"chat_template_kwargs": {"reasoning_effort": "low"}},
+                )
+                r["name"] = name if args.repeats_f == 1 else f"{name}_r{rep}"
+                if not save_text_lf:
+                    r.pop("text", None)
+                rows.append(r)
+                print(
+                    f"[{args.label}][F:{r['name']}] ptok={r['prompt_tokens']} ctok={r['completion_tokens']} "
+                    f"ttft={r['ttft_s']}s dec={r['decode_tps']} tok/s e2e={r['e2e_tps']} "
+                    f"sha={r['text_sha256'][:10]} eos={r['eos_reached']} ast={r['ast_ok']} echo={r['echo_detected']}",
+                    flush=True,
+                )
+        m1 = read_metrics(args.port)
+        stop_evt.set()
+        t.join(timeout=2)
+        tps = [r["decode_tps"] for r in rows]
+        total_toks = sum(r["completion_tokens"] for r in rows)
+        total_dec_s = sum(r["decode_s"] for r in rows)
+        report["panels"]["F_fresh_low"] = {
+            "mean_decode_tps": round(statistics.mean(tps), 2),
+            "median_decode_tps": round(statistics.median(tps), 2),
+            "min_decode_tps": round(min(tps), 2),
+            "max_decode_tps": round(max(tps), 2),
+            "weighted_decode_tps": round(total_toks / max(1e-6, total_dec_s), 2),
+            "median_ttft_s": round(statistics.median(r["ttft_s"] for r in rows), 4),
+            "ast_pass_count": sum(1 for r in rows if r["ast_ok"]),
+            "eos_reached_count": sum(1 for r in rows if r["eos_reached"]),
+            "echo_detected_count": sum(1 for r in rows if r["echo_detected"]),
+            "total_runs": len(rows),
             "metrics_before": m0,
             "metrics_after": m1,
             "gpu": summarize_gpu(samples),
@@ -854,11 +1073,12 @@ def main() -> None:
                 flush_cache(args.port)
             r = run_chat_stream(args.port, model_id, prompt, 512, 0.7)
             r["name"] = f"sample_{name}"
-            if not args.save_text:
+            if not save_text_all:
                 r.pop("text", None)
             rows.append(r)
             print(
-                f"[{args.label}][S:{r['name']}] ctok={r['completion_tokens']} dec={r['decode_tps']} tok/s",
+                f"[{args.label}][S:{r['name']}] ctok={r['completion_tokens']} dec={r['decode_tps']} tok/s "
+                f"eos={r['eos_reached']} ast={r['ast_ok']} echo={r['echo_detected']}",
                 flush=True,
             )
         report["panels"]["S_sampling_temp07"] = {"runs": rows}

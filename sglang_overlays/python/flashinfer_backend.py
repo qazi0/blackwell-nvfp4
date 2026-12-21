@@ -953,11 +953,9 @@ class FlashInferAttnBackend(AttentionBackend):
                 plan=forward_batch.iteration_ids,
             )
         elif forward_mode.is_target_verify():
-            _use_cm = (
-                spec_info is not None
-                and getattr(spec_info, "custom_mask", None) is not None
-            )
-            _meta_key = (bs, True) if _use_cm else bs
+            _meta_key = self._verify_prefill_meta_key(bs, forward_mode, spec_info)
+            if _meta_key not in self.prefill_cuda_graph_metadata:
+                _meta_key = bs
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
                 seq_lens[:bs],
@@ -1061,7 +1059,12 @@ class FlashInferAttnBackend(AttentionBackend):
             # replay that otherwise stall the CPU behind the in-flight graph.
             # EAGLE uses the separate opt-in branch below because it must
             # also pack its actual tree mask on every replay.
-            for w in self.prefill_cuda_graph_metadata[bs]:
+            _dflash_meta_key = self._verify_prefill_meta_key(
+                bs, forward_mode, spec_info
+            )
+            if _dflash_meta_key not in self.prefill_cuda_graph_metadata:
+                _dflash_meta_key = bs
+            for w in self.prefill_cuda_graph_metadata[_dflash_meta_key]:
                 w.begin_forward = partial(fast_prefill_plan, w)
 
         if (
@@ -1077,7 +1080,12 @@ class FlashInferAttnBackend(AttentionBackend):
             and self.flashinfer_kv_cache_dtype
             in (torch.bfloat16, torch.float16, torch.float8_e4m3fn, torch.float8_e5m2)
         ):
-            for w in self.prefill_cuda_graph_metadata[bs]:
+            _eagle_meta_key = self._verify_prefill_meta_key(
+                bs, forward_mode, spec_info
+            )
+            if _eagle_meta_key not in self.prefill_cuda_graph_metadata:
+                _eagle_meta_key = bs
+            for w in self.prefill_cuda_graph_metadata[_eagle_meta_key]:
                 w.begin_forward = partial(fast_prefill_plan, w)
 
         # Refill the SWA write-target buffer from the live out_cache_loc before
@@ -1520,6 +1528,30 @@ class FlashInferAttnBackend(AttentionBackend):
             for i in range(self.num_wrappers)
         ]
 
+    @staticmethod
+    def _verify_prefill_meta_key(
+        bs: int,
+        forward_mode: ForwardMode,
+        spec_info: Optional[SpecInput],
+    ):
+        use_custom_mask = (
+            forward_mode.is_target_verify()
+            and spec_info is not None
+            and getattr(spec_info, "custom_mask", None) is not None
+        )
+        draft_token_num = (
+            getattr(spec_info, "draft_token_num", None)
+            if (forward_mode.is_target_verify() and spec_info is not None)
+            else None
+        )
+        if use_custom_mask:
+            if draft_token_num is not None:
+                return (bs, int(draft_token_num), True)
+            return (bs, "custom_mask")
+        if forward_mode.is_target_verify() and draft_token_num is not None:
+            return (bs, int(draft_token_num))
+        return bs
+
     def _prepare_cuda_graph_metadata(
         self,
         bs: int,
@@ -1541,11 +1573,19 @@ class FlashInferAttnBackend(AttentionBackend):
                 and spec_info is not None
                 and getattr(spec_info, "custom_mask", None) is not None
             )
-            meta_key = (bs, True) if use_custom_mask else bs
+            meta_key = self._verify_prefill_meta_key(bs, forward_mode, spec_info)
             prefill_wrappers = self.prefill_cuda_graph_metadata.get(meta_key)
             if prefill_wrappers is None:
                 prefill_wrappers = self._create_prefill_wrappers(bs, use_custom_mask)
                 self.prefill_cuda_graph_metadata[meta_key] = prefill_wrappers
+                # Preserve backward-compatible bare `bs` lookup for the primary
+                # causal verify wrappers (e.g. K=16) without colliding secondary K.
+                if (
+                    not use_custom_mask
+                    and meta_key != bs
+                    and bs not in self.prefill_cuda_graph_metadata
+                ):
+                    self.prefill_cuda_graph_metadata[bs] = prefill_wrappers
             self.forward_metadata = PrefillMetadata(
                 prefill_wrappers,
                 forward_mode.is_dllm_extend() and not self.use_paged,

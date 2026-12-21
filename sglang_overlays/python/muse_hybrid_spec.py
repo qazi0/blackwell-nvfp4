@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -44,9 +44,10 @@ from sglang.srt.speculative.eagle_info import EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import eagle_prepare_for_verify
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
 from sglang.srt.speculative.muse_kv_compact import TargetKVCompactor
-from sglang.srt.speculative.muse_suffix_lookup import MuseSuffixLookup
+from sglang.srt.speculative.muse_suffix_lookup import MuseSuffixLookup, mode_to_id
 from sglang.srt.speculative.muse_tree_extractor import MuseTreeBuilder
 from sglang.srt.speculative.muse_tree_graph_runner import (
+    MuseLinearStage0CudaGraphRunner,
     MuseTreeDecodeCudaGraphRunner,
 )
 
@@ -80,6 +81,7 @@ class MuseHybridSpecController:
         self.suffix_lookup = MuseSuffixLookup() if self.stage0_suffix else None
         self.tree_builder: Optional[MuseTreeBuilder] = None
         self.tree_graph_runner: Optional[MuseTreeDecodeCudaGraphRunner] = None
+        self.linear_graph_runners: Dict[int, MuseLinearStage0CudaGraphRunner] = {}
         self.kv_compactor: Optional[TargetKVCompactor] = None
 
         # 2-slot rid-keyed pinned host staging ring for zero-stall overlap readback.
@@ -110,6 +112,26 @@ class MuseHybridSpecController:
         self._linear_host_buf = torch.zeros(
             (1, self.mega_k), dtype=torch.int64, pin_memory=True
         )
+        # Preallocated zero-copy CPU/pinned buffers for native C++ suffix matching.
+        self._out_cont_slot = 0
+        self._suffix_out_cont = [
+            torch.zeros(
+                (self.max_bs, max(1, self.mega_k - 1)),
+                dtype=torch.int64,
+                pin_memory=True,
+            )
+            for _ in range(2)
+        ]
+        self._suffix_out_meta = torch.zeros((self.max_bs, 5), dtype=torch.int32)
+        self._suffix_req_keys = torch.zeros((self.max_bs,), dtype=torch.int64)
+        self._suffix_prev_tokens = torch.zeros(
+            (self.max_bs, self.mega_k), dtype=torch.int64
+        )
+        self._suffix_prev_lens = torch.zeros((self.max_bs,), dtype=torch.int32)
+        self._suffix_prev_modes = torch.zeros((self.max_bs,), dtype=torch.int32)
+        self._suffix_prev_mls = torch.zeros((self.max_bs,), dtype=torch.int32)
+        self._suffix_anchors = torch.zeros((self.max_bs,), dtype=torch.int64)
+        self._suffix_empty_prev = torch.empty((self.max_bs, 0), dtype=torch.int64)
         self._step_counters = {
             "tier_e": 0,
             "tier_d": 0,
@@ -119,11 +141,14 @@ class MuseHybridSpecController:
             "stage1": 0,
             "fallback": 0,
         }
+        self._linear_cg_hits: Dict[int, int] = {}
+        self._linear_eager_hits: Dict[int, int] = {}
 
         logger.info(
-            "MuseHybridSpecController initialized: stage0=%s stage1_tree=%s tier_c_k128=%s "
-            "V=%d mega_K=%d max_bs=%d tau=%.2f spine=%.2f",
+            "MuseHybridSpecController initialized: stage0=%s suffix_backend=%s "
+            "stage1_tree=%s tier_c_k128=%s V=%d mega_K=%d max_bs=%d tau=%.2f spine=%.2f",
             self.stage0_suffix,
+            self.suffix_lookup.backend_name if self.suffix_lookup is not None else "disabled",
             self.stage1_tree,
             self.tier_c_k128,
             self.tree_v,
@@ -144,7 +169,8 @@ class MuseHybridSpecController:
         if not (self.stage1_tree or self.stage0_suffix):
             return
         target_runner = self.worker.target_worker.model_runner
-        if target_runner.decode_cuda_graph_runner is None:
+        primary_runner = target_runner.decode_cuda_graph_runner
+        if primary_runner is None:
             return
         try:
             self.tree_graph_runner = MuseTreeDecodeCudaGraphRunner(
@@ -161,6 +187,50 @@ class MuseHybridSpecController:
             )
             self.tree_graph_runner = None
 
+        if self.stage0_suffix:
+            primary_max_tokens = int(getattr(primary_runner, "max_num_token", 0))
+            min_free_bytes = int(0.5 * 1024 * 1024 * 1024)
+            for linear_k in (64, 128):
+                if linear_k > self.mega_k:
+                    continue
+                if linear_k > primary_max_tokens:
+                    logger.info(
+                        "Skipping Stage-0 K=%d CUDA graph capture: exceeds primary max_num_token=%d",
+                        linear_k,
+                        primary_max_tokens,
+                    )
+                    continue
+                try:
+                    free_bytes, _ = torch.cuda.mem_get_info(self.device)
+                except Exception:
+                    free_bytes = min_free_bytes
+                if free_bytes < min_free_bytes:
+                    logger.warning(
+                        "Skipping Stage-0 K=%d CUDA graph capture: free VRAM %.2f GiB < 0.50 GiB",
+                        linear_k,
+                        free_bytes / (1024.0**3),
+                    )
+                    continue
+                try:
+                    self.linear_graph_runners[linear_k] = (
+                        MuseLinearStage0CudaGraphRunner(
+                            target_runner,
+                            verify_k=linear_k,
+                            capture_bs=[1],
+                        )
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "MuseLinearStage0CudaGraphRunner K=%d capture failed; falling back to eager verify: %s",
+                        linear_k,
+                        e,
+                        exc_info=True,
+                    )
+            logger.info(
+                "MuseHybridSpecController Stage-0 linear CUDA graphs ready: captured_K=%s",
+                sorted(self.linear_graph_runners.keys()),
+            )
+
     def _ensure_kv_compactor(self) -> TargetKVCompactor:
         if self.kv_compactor is None:
             pool = self.worker.target_worker.model_runner.token_to_kv_pool_allocator.get_kvcache()
@@ -176,7 +246,11 @@ class MuseHybridSpecController:
         for req in batch.reqs:
             if req is batch.chunked_req:
                 continue
-            self.suffix_lookup.seed_prompt(req.rid, req.origin_input_ids_unpadded)
+            prompt_ids = req.origin_input_ids_unpadded
+            if isinstance(prompt_ids, torch.Tensor):
+                self.suffix_lookup.seed_prompt_tensor(req.rid, prompt_ids)
+            else:
+                self.suffix_lookup.seed_prompt(req.rid, prompt_ids)
         if bs <= self.max_bs:
             slot = self._stage_slot
             self._stage_slot ^= 1
@@ -224,7 +298,7 @@ class MuseHybridSpecController:
 
     def _sync_and_query_suffix(
         self, batch: ScheduleBatch
-    ) -> Tuple[List[bool], List[int], List[List[int]], List[int], List[int]]:
+    ) -> Tuple[List[bool], List[int], List[Any], List[int], List[int]]:
         bs = len(batch.reqs)
         if self.suffix_lookup is None:
             return [False] * bs, [0] * bs, [[] for _ in range(bs)], [0] * bs, [0] * bs
@@ -236,49 +310,199 @@ class MuseHybridSpecController:
             self._prev_staged.pop(rid, None)
         self._active_rids = cur_rids
 
-        aligned_list: List[bool] = []
-        match_lens: List[int] = []
-        conts: List[List[int]] = []
-        cooldowns: List[int] = []
-        streaks: List[int] = []
+        # Zero-copy native tensor fast path: pass already-allocated pinned CPU
+        # tensors straight into torch.ops.blackwell_nvfp4.suffix_store_sync_and_match_batch
+        # (or ctypes C-ABI via data_ptr()) and write continuations directly into a
+        # 2-slot pinned output ring with zero `.tolist()` round-trip.
+        if self.suffix_lookup.is_native:
+            rids: List[str] = []
+            staged_entries = []
+            can_direct_pinned = True
+            shared_slot: Optional[int] = None
+            all_append_inflight = True
+
+            for i, req in enumerate(batch.reqs):
+                rid = req.rid
+                rids.append(rid)
+                meta = self.suffix_lookup.ensure_native_meta(rid)
+                if not meta.prompt_seeded:
+                    prompt_ids = req.origin_input_ids_unpadded
+                    if isinstance(prompt_ids, torch.Tensor):
+                        self.suffix_lookup.seed_prompt_tensor(rid, prompt_ids)
+                    else:
+                        self.suffix_lookup.seed_prompt(rid, prompt_ids)
+
+                cur_out_len = len(req.output_ids)
+                if cur_out_len > meta.synced_output_len:
+                    self.suffix_lookup.append_tokens(
+                        rid, req.output_ids[meta.synced_output_len : cur_out_len]
+                    )
+                    meta.synced_output_len = cur_out_len
+
+                staged = self._prev_staged.pop(rid, None)
+                staged_entries.append((req, meta, cur_out_len, staged))
+                if staged is None:
+                    can_direct_pinned = False
+                    all_append_inflight = False
+                else:
+                    slot, row_idx, prev_mode, prev_ml = staged
+                    if shared_slot is None:
+                        shared_slot = slot
+                    elif shared_slot != slot:
+                        can_direct_pinned = False
+                    if row_idx != i:
+                        can_direct_pinned = False
+                    if not (req.inflight_steps > 1 and cur_out_len >= meta.synced_output_len):
+                        can_direct_pinned = False
+                        all_append_inflight = False
+
+            out_slot = self._out_cont_slot
+            self._out_cont_slot ^= 1
+            out_cont_buf = self._suffix_out_cont[out_slot][:bs]
+            out_meta_buf = self._suffix_out_meta[:bs]
+            req_keys_buf = self._suffix_req_keys[:bs]
+            modes_buf = self._suffix_prev_modes[:bs]
+            mls_buf = self._suffix_prev_mls[:bs]
+
+            if can_direct_pinned and shared_slot is not None:
+                pinned_lens = self._pinned_lens[shared_slot][:bs]
+                for i, (req, meta, cur_out_len, staged) in enumerate(staged_entries):
+                    _, _, prev_mode, prev_ml = staged
+                    prev_len = int(pinned_lens[i].item())
+                    if prev_len > 0:
+                        meta.synced_output_len = cur_out_len + prev_len
+                    modes_buf[i] = mode_to_id(prev_mode)
+                    mls_buf[i] = int(prev_ml)
+                self.suffix_lookup.sync_and_match_tensors(
+                    rids,
+                    self._pinned_tokens[shared_slot][:bs],
+                    pinned_lens,
+                    modes_buf,
+                    mls_buf,
+                    self._pinned_anchor[shared_slot][:bs],
+                    max_draft=self.mega_k - 1,
+                    min_match=3,
+                    out_cont_tokens=out_cont_buf,
+                    out_meta=out_meta_buf,
+                    req_keys_cpu=req_keys_buf,
+                )
+            else:
+                lens_buf = self._suffix_prev_lens[:bs]
+                anc_buf = self._suffix_anchors[:bs]
+                prev_tok_buf = self._suffix_prev_tokens[:bs] if all_append_inflight else None
+                for i, (req, meta, cur_out_len, staged) in enumerate(staged_entries):
+                    if staged is None:
+                        lens_buf[i] = 0
+                        modes_buf[i] = 0
+                        mls_buf[i] = 0
+                        anc_buf[i] = -1
+                        continue
+                    slot, row_idx, prev_mode, prev_ml = staged
+                    prev_len = int(self._pinned_lens[slot][row_idx].item())
+                    anchor_id = int(self._pinned_anchor[slot][row_idx].item())
+                    lens_buf[i] = prev_len
+                    modes_buf[i] = mode_to_id(prev_mode)
+                    mls_buf[i] = int(prev_ml)
+                    anc_buf[i] = anchor_id
+                    if (
+                        req.inflight_steps > 1
+                        and prev_len > 0
+                        and cur_out_len >= meta.synced_output_len
+                    ):
+                        meta.synced_output_len = cur_out_len + prev_len
+                        if prev_tok_buf is not None:
+                            prev_tok_buf[i, :prev_len].copy_(
+                                self._pinned_tokens[slot][row_idx, :prev_len]
+                            )
+                        else:
+                            self.suffix_lookup.append_tokens(
+                                req.rid, self._pinned_tokens[slot][row_idx, :prev_len]
+                            )
+                self.suffix_lookup.sync_and_match_tensors(
+                    rids,
+                    prev_tok_buf if prev_tok_buf is not None else self._suffix_empty_prev[:bs],
+                    lens_buf,
+                    modes_buf,
+                    mls_buf,
+                    anc_buf,
+                    max_draft=self.mega_k - 1,
+                    min_match=3,
+                    out_cont_tokens=out_cont_buf,
+                    out_meta=out_meta_buf,
+                    req_keys_cpu=req_keys_buf,
+                )
+
+            meta_rows = out_meta_buf.tolist()
+            aligned_list: List[bool] = []
+            match_lens: List[int] = []
+            conts: List[Any] = []
+            cooldowns: List[int] = []
+            streaks: List[int] = []
+            for i in range(bs):
+                al, ml, cl, cd, st = meta_rows[i]
+                aligned_list.append(bool(al))
+                match_lens.append(int(ml))
+                conts.append(out_cont_buf[i, :cl])
+                cooldowns.append(int(cd))
+                streaks.append(int(st))
+            return aligned_list, match_lens, conts, cooldowns, streaks
+
+        rids = []
+        prompts = []
+        committed_outputs = []
+        inflight_list: List[Optional[List[int]]] = []
+        prev_modes: List[Optional[str]] = []
+        prev_accept_lens: List[int] = []
+        prev_match_lens: List[int] = []
+        anchor_ids: List[Optional[int]] = []
 
         for req in batch.reqs:
             staged = self._prev_staged.pop(req.rid, None)
             inflight: Optional[List[int]] = None
             anchor_id: Optional[int] = None
+            prev_mode: Optional[str] = None
+            prev_len = 0
+            prev_ml = 0
             if staged is not None:
                 slot, row_idx, prev_mode, prev_ml = staged
                 # Because FlashInfer has needs_cpu_seq_lens=True, FutureMap already
                 # synchronized on_publish() before this step started.
                 prev_len = int(self._pinned_lens[slot][row_idx].item())
                 anchor_id = int(self._pinned_anchor[slot][row_idx].item())
-                if prev_mode != "prefill":
-                    self.suffix_lookup.record_outcome(
-                        req.rid, mode=prev_mode, accept_len=prev_len, match_len=prev_ml
-                    )
                 if req.inflight_steps > 1 and prev_len > 0:
                     inflight = self._pinned_tokens[slot][row_idx, :prev_len].tolist()
+            rids.append(req.rid)
+            prompts.append(req.origin_input_ids_unpadded)
+            committed_outputs.append(req.output_ids)
+            inflight_list.append(inflight)
+            prev_modes.append(prev_mode)
+            prev_accept_lens.append(prev_len)
+            prev_match_lens.append(prev_ml)
+            anchor_ids.append(anchor_id)
 
-            _, aligned = self.suffix_lookup.sync_request(
-                req.rid,
-                req.origin_input_ids_unpadded,
-                req.output_ids,
-                inflight_tokens=inflight,
-                anchor_token_id=anchor_id,
-            )
-            aligned_list.append(aligned)
-            if aligned:
-                mlen, cont, cd, streak = self.suffix_lookup.match(
-                    req.rid, max_draft=self.mega_k - 1, min_match=3
-                )
-            else:
-                mlen, cont, cd, streak = 0, [], 0, 0
-            match_lens.append(mlen)
-            conts.append(cont)
-            cooldowns.append(cd)
-            streaks.append(streak)
+        return self.suffix_lookup.sync_and_match_batch(
+            rids,
+            prompts,
+            committed_outputs,
+            inflight_tokens=inflight_list,
+            prev_modes=prev_modes,
+            prev_accept_lens=prev_accept_lens,
+            prev_match_lens=prev_match_lens,
+            anchor_token_ids=anchor_ids,
+            max_draft=self.mega_k - 1,
+            min_match=3,
+        )
 
-        return aligned_list, match_lens, conts, cooldowns, streaks
+    def _is_tier_a_eligible(
+        self, match_len: int, cont_len: int, cooldown: int, streak: int
+    ) -> bool:
+        if cooldown != 0:
+            return False
+        return (
+            streak >= 1
+            and match_len >= self.tier_a_min_match
+            and cont_len >= self.tier_a_min_cont
+        ) or (match_len >= 10 and cont_len >= 48)
 
     def _resolve_prefix_lens_cpu(
         self, batch: ScheduleBatch, draft_input: DFlashDraftInputV2, prefix_lens: torch.Tensor
@@ -371,7 +595,7 @@ class MuseHybridSpecController:
         draft_input: DFlashDraftInputV2,
         prefix_lens: torch.Tensor,
         prefix_lens_cpu: torch.Tensor,
-        cont: List[int],
+        cont: Any,
         verify_k: int,
         mode_name: str,
         match_len: int,
@@ -384,15 +608,24 @@ class MuseHybridSpecController:
         bs = 1
 
         # Build [1, K] draft tokens: [anchor, cont[0..K-2]]
-        clen = min(len(cont), K - 1)
-        self._linear_host_buf[0, 1 : 1 + clen] = torch.as_tensor(
-            cont[:clen], dtype=torch.int64
-        )
-        if 1 + clen < K:
-            self._linear_host_buf[0, 1 + clen : K].zero_()
-        self._linear_draft_buf[0, 1:K].copy_(
-            self._linear_host_buf[0, 1:K], non_blocking=True
-        )
+        if isinstance(cont, torch.Tensor):
+            clen = min(int(cont.shape[0]), K - 1)
+            if clen > 0:
+                self._linear_draft_buf[0, 1 : 1 + clen].copy_(
+                    cont[:clen], non_blocking=True
+                )
+            if 1 + clen < K:
+                self._linear_draft_buf[0, 1 + clen : K].zero_()
+        else:
+            clen = min(len(cont), K - 1)
+            self._linear_host_buf[0, 1 : 1 + clen] = torch.as_tensor(
+                cont[:clen], dtype=torch.int64
+            )
+            if 1 + clen < K:
+                self._linear_host_buf[0, 1 + clen : K].zero_()
+            self._linear_draft_buf[0, 1:K].copy_(
+                self._linear_host_buf[0, 1:K], non_blocking=True
+            )
         self._linear_draft_buf[0, 0].copy_(draft_input.bonus_tokens[0])
         draft_tokens = self._linear_draft_buf[:, :K]  # [1, K]
 
@@ -432,10 +665,15 @@ class MuseHybridSpecController:
 
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
+        target_runner = worker.target_worker.model_runner
+        orig_graph_runner = target_runner.decode_cuda_graph_runner
+        linear_runner = self.linear_graph_runners.get(K)
         verify_host_seq_lens = prefix_lens_cpu + K
         batch.seq_lens_cpu = verify_host_seq_lens
         batch.seq_lens_sum = int(verify_host_seq_lens.sum().item())
         try:
+            if linear_runner is not None:
+                target_runner.decode_cuda_graph_runner = linear_runner
             verify_forward_batch, _ = verify_input.prepare_for_verify(
                 batch, worker.target_worker, defer_metadata_init=False
             )
@@ -446,6 +684,7 @@ class MuseHybridSpecController:
                 is_verify=True,
             )
         finally:
+            target_runner.decode_cuda_graph_runner = orig_graph_runner
             batch.seq_lens_cpu = seq_lens_cpu_backup
             batch.seq_lens_sum = seq_lens_sum_backup
             batch.forward_mode = ForwardMode.DECODE
@@ -525,9 +764,18 @@ class MuseHybridSpecController:
             new_seq_lens=new_seq_lens,
         )
         self._step_counters[mode_name] += 1
+        if target_out.can_run_cuda_graph:
+            self._linear_cg_hits[K] = self._linear_cg_hits.get(K, 0) + 1
+        else:
+            self._linear_eager_hits[K] = self._linear_eager_hits.get(K, 0) + 1
         total_steps = sum(self._step_counters.values())
-        if total_steps % 100 == 0:
-            logger.info("MuseHybridSpec steps=%s", self._step_counters)
+        if total_steps % 50 == 0:
+            logger.info(
+                "MuseHybridSpec steps=%s linear_cg_hits=%s linear_eager_hits=%s",
+                self._step_counters,
+                self._linear_cg_hits,
+                self._linear_eager_hits,
+            )
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept_tokens.reshape(-1),
@@ -776,10 +1024,9 @@ class MuseHybridSpecController:
             if (
                 self.tier_c_k128
                 and self.mega_k >= 256
-                and (
-                    (streaks[0] >= 1 and ml0 >= 6 and cl0 >= 160)
-                    or (ml0 >= 14 and cl0 >= 192)
-                )
+                and streaks[0] >= 1
+                and ml0 >= 6
+                and cl0 >= 160
             ):
                 return self._run_linear_stage0(
                     batch=batch,
@@ -795,10 +1042,9 @@ class MuseHybridSpecController:
             if (
                 self.tier_c_k128
                 and self.mega_k >= 128
-                and (
-                    (streaks[0] >= 1 and ml0 >= 5 and cl0 >= 80)
-                    or (ml0 >= 8 and cl0 >= 96)
-                )
+                and streaks[0] >= 1
+                and ml0 >= 5
+                and cl0 >= 80
             ):
                 return self._run_linear_stage0(
                     batch=batch,
@@ -811,11 +1057,18 @@ class MuseHybridSpecController:
                     match_len=ml0,
                     on_publish=on_publish,
                 )
-            if ml0 >= self.tier_a_min_match and cl0 >= self.tier_a_min_cont:
-                if self.tree_v >= 64 and cl0 >= 48:
+            if self._is_tier_a_eligible(ml0, cl0, cooldowns[0], streaks[0]):
+                if (
+                    64 not in self.linear_graph_runners
+                    and self.tree_v >= 64
+                    and cl0 >= 48
+                ):
                     pass  # Fall through to unified V=64 CUDA graph Tier A below!
                 else:
-                    vk = 64 if cl0 >= 40 else min(64, max(32, ((cl0 + 1 + 15) // 16) * 16))
+                    if 64 in self.linear_graph_runners:
+                        vk = 64
+                    else:
+                        vk = 64 if cl0 >= 40 else min(64, max(32, ((cl0 + 1 + 15) // 16) * 16))
                     return self._run_linear_stage0(
                         batch=batch,
                         draft_input=draft_input,
@@ -829,13 +1082,15 @@ class MuseHybridSpecController:
                     )
 
         # Step 3: Check Tier A (V=64 pure causal Stage-0 suffix verify, 0 ms draft).
+        # Uses the identical streak/cold-start guard as Step 2 so cold-start
+        # ml in [4..9] cannot fall through past Step 2 into Tier A.
         all_tier_a = (
             self.stage0_suffix
             and all(aligned)
             and all(
-                match_lens[i] >= self.tier_a_min_match
-                and len(conts[i]) >= self.tier_a_min_cont
-                and cooldowns[i] == 0
+                self._is_tier_a_eligible(
+                    match_lens[i], len(conts[i]), cooldowns[i], streaks[i]
+                )
                 for i in range(bs)
             )
         )
@@ -851,6 +1106,8 @@ class MuseHybridSpecController:
             suffix_chains = []
             for i in range(bs):
                 c = conts[i][: V - 1]
+                if isinstance(c, torch.Tensor):
+                    c = c.tolist()
                 if len(c) < V - 1:
                     c = list(c) + [0] * (V - 1 - len(c))
                 suffix_chains.append(c)
@@ -879,6 +1136,8 @@ class MuseHybridSpecController:
                     and len(conts[i]) >= 1
                 ):
                     graft = conts[i][: self.hybrid_graft_max]
+                    if isinstance(graft, torch.Tensor):
+                        graft = graft.tolist()
                     suffix_chains.append(graft)
                     modes.append("tier_b")
                     if len(graft) > max_slen:
@@ -893,8 +1152,13 @@ class MuseHybridSpecController:
             else:
                 self._step_counters["stage1"] += 1
         total_steps = sum(self._step_counters.values())
-        if total_steps % 100 == 0:
-            logger.info("MuseHybridSpec steps=%s", self._step_counters)
+        if total_steps % 50 == 0:
+            logger.info(
+                "MuseHybridSpec steps=%s linear_cg_hits=%s linear_eager_hits=%s",
+                self._step_counters,
+                self._linear_cg_hits,
+                self._linear_eager_hits,
+            )
 
         # Step 4: Per-row calibration temperature and greedy spine threshold.
         taus: List[float] = []

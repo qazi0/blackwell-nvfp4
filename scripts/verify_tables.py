@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Recompute every published benchmark number in blackwell-nvfp4 directly from
 benchmarks/results/:
-  1. Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (6 engines, RTX PRO 6000)
-  2. Muse-Glimmer-1.5 muse-turbo (Stage-0 Suffix + V=32 Tree) on RTX PRO 6000 & RTX 5090
-  3. nvidia/Qwen3.8-27B-NVFP4 + MTP (4 arms, RTX PRO 6000)
-  4. nvidia/Qwen3-32B-NVFP4 (4 arms, RTX PRO 6000)
-  5. Layer-0 W4A4 Swap-AB FFN microbenchmarks (RTX PRO 6000 & RTX 5090)
-  6. End-to-end greedy logit parity & RTX 5090 tool-calling gate
+  1. Five-engine Muse-Glimmer-1.5 + DFlash-2 hero matrix (RTX PRO 6000, 600 W)
+  2. Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 multi-context & concurrent batch tables
+  3. Muse-Glimmer-1.5 muse-turbo (Stage-0 Suffix + V=32 Tree) on RTX PRO 6000 & RTX 5090
+  4. nvidia/Qwen3.8-27B-NVFP4 + MTP (4 arms, RTX PRO 6000)
+  5. nvidia/Qwen3-32B-NVFP4 (4 arms, RTX PRO 6000)
+  6. Layer-0 W4A4 / W4A16 / W4A8 microbenchmarks (RTX PRO 6000 & RTX 5090)
+  7. End-to-end greedy logit parity, 300 W SHA256 parity, & RTX 5090 tool-calling gate
 """
 
 from __future__ import annotations
@@ -97,7 +98,7 @@ def main() -> None:
     mg_600 = {
         "Ours(K8)": cell_map("full_stack_600w_k8.json"),
         "Ours(K16)": cell_map("full_stack_600w_k16.json"),
-        "SGLang(ctl0)": cell_map("ctl0_600w.json"),
+        "SGLang(ctl0)": cell_map("ctl0_600w.json", "stock_sglang_233k_600w.json"),
         "Meta": cell_map("shootout_muse_inf_600w.json"),
         "vLLM": cell_map("shootout_vllm_600w_k16.json"),
         "TRT-Edge": cell_map("shootout_trtedge_600w.json"),
@@ -183,7 +184,7 @@ def main() -> None:
 
     def print_hybrid_suite(title: str, entries: list[tuple[str, str]]) -> None:
         print(f"\n================ {title} ================")
-        for panel in ("A_fresh_4k", "B_edit_panel", "L_edit_panel_low"):
+        for panel in ("A_fresh_4k", "B_edit_panel", "L_edit_panel_low", "F_fresh_low"):
             rows_printed = []
             for label, rel in entries:
                 p = os.path.join(RES_DIR, rel)
@@ -198,14 +199,29 @@ def main() -> None:
                 decs = [r["decode_tps"] for r in runs]
                 p1 = next((r["decode_tps"] for r in runs if "p1" in r.get("name", "")), None)
                 extra = f" p1={p1:.1f}" if p1 is not None else ""
+                if any("ast_ok" in r for r in runs):
+                    eos_n = sum(1 for r in runs if r.get("eos_reached"))
+                    ast_n = sum(1 for r in runs if r.get("ast_ok"))
+                    echo_n = sum(1 for r in runs if r.get("echo_detected"))
+                    extra += f" eos={eos_n}/{len(runs)} ast={ast_n}/{len(runs)} echo={echo_n}/{len(runs)}"
                 rows_printed.append(
-                    f"  {label:<22s} | mean={statistics.mean(decs):7.1f} med={statistics.median(decs):7.1f} max={max(decs):7.1f}{extra}"
+                    f"  {label:<24s} | mean={statistics.mean(decs):7.1f} med={statistics.median(decs):7.1f} max={max(decs):7.1f}{extra}"
                 )
             if rows_printed:
                 print(f"  [{panel}]")
                 for line in rows_printed:
                     print(line)
 
+    print_hybrid_suite(
+        "FIVE-ENGINE HERO MATRIX (PANELS L & F, 1x RTX PRO 6000 BLACKWELL, 600 W)",
+        [
+            ("blackwell-nvfp4", "hybrid_spec/turbo_v32_cpp_k64_k128_cg_600w.json"),
+            ("Meta muse-inference", "hybrid_spec/muse_inference_lf_600w.json"),
+            ("vLLM", "hybrid_spec/vllm_lf_600w.json"),
+            ("Stock SGLang", "hybrid_spec/stock_sglang_lf_600w.json"),
+            ("llama.cpp", "hybrid_spec/llama_cpp_lf_600w.json"),
+        ],
+    )
     print_hybrid_suite(
         "MUSE-TURBO (STAGE-0 SUFFIX + V=32 TREE) ON 1x RTX PRO 6000 BLACKWELL (96 GB)",
         [
@@ -216,6 +232,38 @@ def main() -> None:
             ("Ours muse-turbo 300W", "hybrid_spec/turbo_v32_k512_300w.json"),
         ],
     )
+    p600 = os.path.join(RES_DIR, "hybrid_spec", "turbo_v32_k512_600w.json")
+    p300 = os.path.join(RES_DIR, "hybrid_spec", "turbo_v32_k512_300w.json")
+    if os.path.exists(p600) and os.path.exists(p300):
+        d6, d3 = load("hybrid_spec/turbo_v32_k512_600w.json"), load("hybrid_spec/turbo_v32_k512_300w.json")
+        parity_parts = []
+        for pn in ("B_edit_panel", "L_edit_panel_low"):
+            r6, r3 = d6["panels"][pn]["runs"], d3["panels"][pn]["runs"]
+            hits = sum(1 for a, b in zip(r6, r3) if a["text_sha256"] == b["text_sha256"])
+            parity_parts.append(f"{pn}={hits}/{len(r6)}")
+        print("\n  300 W vs 600 W SHA256 parity: " + ", ".join(parity_parts))
+
+    t4c_path = os.path.join(RES_DIR, "t4c_v2_microbench.json")
+    if os.path.exists(t4c_path):
+        t4c = load("t4c_v2_microbench.json")
+        lm1 = next((r for r in t4c if r["name"] == "lm_head_full" and r["M"] == 1), None)
+        op_rows = [r for r in t4c if r["name"] == "o_proj_postnorm_res_fused"]
+        if lm1 and op_rows:
+            print(
+                f"\n  W4A16 T4C: lm_head@M=1 {lm1['t4c_us']:.2f}us ({lm1['t4c_gbs']:.1f} GB/s, cos={lm1['cos']:.6f}) "
+                f"| fused o_proj+norm+res {min(r['t4c_us'] for r in op_rows):.2f}-{max(r['t4c_us'] for r in op_rows):.2f}us "
+                f"({min(r['speedup'] for r in op_rows):.2f}x-{max(r['speedup'] for r in op_rows):.2f}x Marlin)"
+            )
+    t4b_path = os.path.join(RES_DIR, "t4b_v21_microbench.json")
+    if os.path.exists(t4b_path):
+        t4b = load("t4b_v21_microbench.json")
+        op_b = [r for r in t4b if r["name"] == "attn_o_proj" and r["M"] in (48, 64, 128)]
+        lm_b = [r for r in t4b if r["name"] == "lm_head_full" and r["M"] >= 64]
+        if op_b and lm_b:
+            print(
+                f"  W4A8 T4B: o_proj M=48..128 {min(r['speedup'] for r in op_b):.2f}x-{max(r['speedup'] for r in op_b):.2f}x Marlin "
+                f"| lm_head M=64..1024 {min(r['speedup'] for r in lm_b):.2f}x-{max(r['speedup'] for r in lm_b):.2f}x Marlin"
+            )
     print_hybrid_suite(
         "MUSE-TURBO (STAGE-0 SUFFIX + V=32 TREE) ON 1x RTX 5090 (32 GB, 170 SMs)",
         [

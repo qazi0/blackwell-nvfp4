@@ -1,0 +1,288 @@
+// Bare-metal C++20 Stage-0 suffix / prompt-lookup matcher for Muse-Glimmer-1.5.
+//
+// Features:
+// - Fixed-capacity O(1) LRU request pool keyed by int64 req_key.
+// - Per-request open-addressing power-of-2 flat hash table mapping 63-bit
+//   3-gram keys (21 bits/token, vocab up to 2,097,151) to inline Ring16
+//   position buffers (zero per-key heap allocations).
+// - Backward match extension up to 64 tokens with newest-first tie breaking.
+// - Hard anchor_token_id self-alignment check (-1 disables check).
+// - Exact streak and cooldown state machine matching muse_suffix_lookup.py.
+// - Clean standalone C++20 compilation (zero PyTorch dependency unless
+//   BLACKWELL_NVFP4_WITH_TORCH is defined) plus C-ABI exports for ctypes.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#if defined(_WIN32)
+#define BWNVFP4_EXPORT __declspec(dllexport)
+#else
+#define BWNVFP4_EXPORT __attribute__((visibility("default")))
+#endif
+
+namespace blackwell_nvfp4 {
+
+inline constexpr int32_t kSuffixTokenBits = 21;
+inline constexpr uint64_t kSuffixTokenMask = (uint64_t{1} << kSuffixTokenBits) - 1u;
+inline constexpr int32_t kSuffixMaxPosPer3Gram = 16;
+inline constexpr int32_t kSuffixMaxBackMatch = 64;
+
+// Mode IDs matching the locked torch.ops.blackwell_nvfp4 contract.
+inline constexpr int32_t kSuffixModeNone = 0;
+inline constexpr int32_t kSuffixModeStage0Linear = 1;
+inline constexpr int32_t kSuffixModeTierBGraft = 2;
+inline constexpr int32_t kSuffixModeStage1Tree = 3;
+
+inline uint64_t pack3_tokens(int32_t a, int32_t b, int32_t c) noexcept {
+  return ((static_cast<uint64_t>(static_cast<uint32_t>(a)) & kSuffixTokenMask) << 42) |
+         ((static_cast<uint64_t>(static_cast<uint32_t>(b)) & kSuffixTokenMask) << 21) |
+         (static_cast<uint64_t>(static_cast<uint32_t>(c)) & kSuffixTokenMask);
+}
+
+inline uint64_t splitmix64_mix(uint64_t x) noexcept {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  return x;
+}
+
+// Inline 16-entry circular buffer of 3-gram end positions (zero heap allocs).
+struct Ring16 {
+  int32_t pos[kSuffixMaxPosPer3Gram];
+  uint8_t head;
+  uint8_t count;
+
+  inline void init(int32_t p) noexcept {
+    pos[0] = p;
+    head = 0;
+    count = 1;
+  }
+
+  inline void push(int32_t p) noexcept {
+    if (count < kSuffixMaxPosPer3Gram) {
+      pos[count++] = p;
+    } else {
+      pos[head] = p;
+      head = static_cast<uint8_t>((head + 1u) & 15u);
+    }
+  }
+
+  // Returns the k-th most recent position (k = 0 is newest, k = count - 1 is oldest).
+  inline int32_t newest(uint8_t k) const noexcept {
+    return pos[(static_cast<uint32_t>(head) + static_cast<uint32_t>(count) - 1u -
+                static_cast<uint32_t>(k)) &
+               15u];
+  }
+};
+
+// Open-addressing power-of-2 flat hash table mapping 63-bit packed 3-grams to Ring16.
+// Separate key and value arrays keep 8 keys per 64B cache line during linear probing.
+class FlatGram3Map {
+ public:
+  static constexpr uint64_t kEmptyKey = ~uint64_t{0};
+
+  FlatGram3Map() = default;
+  FlatGram3Map(const FlatGram3Map&) = delete;
+  FlatGram3Map& operator=(const FlatGram3Map&) = delete;
+  FlatGram3Map(FlatGram3Map&&) noexcept = default;
+  FlatGram3Map& operator=(FlatGram3Map&&) noexcept = default;
+
+  void reserve_for_insert(size_t extra_items);
+  void insert(uint64_t key, int32_t pos);
+  const Ring16* find(uint64_t key) const noexcept;
+  void clear_and_maybe_shrink(size_t max_retained_capacity = 4096);
+
+  size_t size() const noexcept { return size_; }
+  size_t capacity() const noexcept { return capacity_; }
+
+ private:
+  void rehash(size_t new_capacity);
+  static size_t next_pow2(size_t n) noexcept;
+
+  std::unique_ptr<uint64_t[]> keys_;
+  std::unique_ptr<Ring16[]> rings_;
+  size_t capacity_ = 0;
+  size_t mask_ = 0;
+  size_t size_ = 0;
+  size_t grow_threshold_ = 0;
+};
+
+struct MatchResult {
+  int32_t aligned = 0;
+  int32_t best_match_len = 0;
+  int32_t cont_len = 0;
+  int32_t cooldown = 0;
+  int32_t streak = 0;
+};
+
+// Bounded LRU store of per-request suffix matchers.
+class SuffixMatcherEngine {
+ public:
+  explicit SuffixMatcherEngine(int64_t max_requests = 256,
+                               int64_t max_prompt_tokens = 65536);
+
+  void clear();
+  void erase(int64_t req_key);
+
+  void seed_i64(int64_t req_key, const int64_t* tokens, int64_t num_tokens);
+  void seed_i32(int64_t req_key, const int32_t* tokens, int64_t num_tokens);
+
+  void append_i64(int64_t req_key, const int64_t* tokens, int64_t num_tokens);
+  void append_i32(int64_t req_key, const int32_t* tokens, int64_t num_tokens);
+
+  void record_outcome(int64_t req_key, int32_t mode_id, int32_t match_len,
+                      int32_t accept_len);
+
+  MatchResult match_one(int64_t req_key, int64_t anchor_id, int32_t max_draft,
+                        int32_t min_match, int64_t* out_cont_tokens);
+
+  void match_batch(int64_t batch_size, const int64_t* req_keys,
+                   const int64_t* anchor_ids, int32_t max_draft, int32_t min_match,
+                   int64_t* out_cont_tokens, int32_t* out_meta);
+
+  void sync_and_match_batch(int64_t batch_size, const int64_t* req_keys,
+                            const int64_t* prev_tokens, int64_t prev_tokens_stride,
+                            const int32_t* prev_lens, const int32_t* prev_mode_ids,
+                            const int32_t* prev_match_lens,
+                            const int64_t* anchor_ids, int32_t max_draft,
+                            int32_t min_match, int64_t* out_cont_tokens,
+                            int32_t* out_meta);
+
+  int64_t active_requests() const;
+  int64_t request_len(int64_t req_key) const;
+
+ private:
+  static constexpr uint32_t kInvalidSlot = ~uint32_t{0};
+
+  struct RequestSlot {
+    int64_t req_key = 0;
+    std::vector<int32_t> tokens;
+    FlatGram3Map gram3;
+    uint32_t lru_prev = kInvalidSlot;
+    uint32_t lru_next = kInvalidSlot;
+    int32_t stage0_cooldown = 0;
+    int32_t stage0_streak = 0;
+    bool prompt_seeded = false;
+    bool in_use = false;
+
+    void reset() {
+      req_key = 0;
+      tokens.clear();
+      if (tokens.capacity() > 8192) {
+        std::vector<int32_t>().swap(tokens);
+      }
+      gram3.clear_and_maybe_shrink(4096);
+      lru_prev = kInvalidSlot;
+      lru_next = kInvalidSlot;
+      stage0_cooldown = 0;
+      stage0_streak = 0;
+      prompt_seeded = false;
+      in_use = false;
+    }
+  };
+
+  // Flat open-addressing map for req_key -> slot_idx with backward-shift deletion.
+  class ReqKeyMap {
+   public:
+    explicit ReqKeyMap(size_t max_requests);
+
+    uint32_t find(int64_t key) const noexcept;
+    void insert(int64_t key, uint32_t slot) noexcept;
+    void erase(int64_t key) noexcept;
+    void clear() noexcept;
+
+   private:
+    struct Bucket {
+      int64_t key = 0;
+      uint32_t slot = kInvalidSlot;
+      uint8_t occupied = 0;
+    };
+
+    std::vector<Bucket> buckets_;
+    size_t mask_ = 0;
+  };
+
+  uint32_t find_slot_nolock(int64_t req_key) const noexcept;
+  uint32_t get_or_create_slot_nolock(int64_t req_key);
+  void touch_lru_nolock(uint32_t slot_idx) noexcept;
+  void unlink_lru_nolock(uint32_t slot_idx) noexcept;
+  void push_front_lru_nolock(uint32_t slot_idx) noexcept;
+  void erase_nolock(int64_t req_key);
+
+  template <typename IntT>
+  void seed_nolock(int64_t req_key, const IntT* tokens, int64_t num_tokens);
+
+  template <typename IntT>
+  void append_slot_nolock(RequestSlot& slot, const IntT* tokens, int64_t num_tokens);
+
+  void record_outcome_nolock(int64_t req_key, int32_t mode_id, int32_t match_len,
+                             int32_t accept_len);
+
+  MatchResult match_one_nolock(int64_t req_key, int64_t anchor_id, int32_t max_draft,
+                               int32_t min_match, int64_t* out_cont_tokens);
+
+  int64_t max_requests_;
+  int64_t max_prompt_tokens_;
+  mutable std::mutex mu_;
+  std::vector<RequestSlot> slots_;
+  std::vector<uint32_t> free_slots_;
+  ReqKeyMap req_map_;
+  uint32_t lru_head_ = kInvalidSlot;
+  uint32_t lru_tail_ = kInvalidSlot;
+  int64_t active_count_ = 0;
+};
+
+// Global thread-safe store registry (store_id >= 1).
+int64_t suffix_store_create_impl(int64_t max_requests, int64_t max_prompt_tokens);
+void suffix_store_destroy_impl(int64_t store_id);
+std::shared_ptr<SuffixMatcherEngine> suffix_store_get(int64_t store_id);
+
+}  // namespace blackwell_nvfp4
+
+// Lightweight C-ABI for ctypes loading and standalone native testing.
+extern "C" {
+
+BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_create(int64_t max_requests,
+                                                   int64_t max_prompt_tokens);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_destroy(int64_t store_id);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_clear(int64_t store_id);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_erase(int64_t store_id, int64_t req_key);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_seed_i64(int64_t store_id, int64_t req_key,
+                                                  const int64_t* tokens,
+                                                  int64_t num_tokens);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_seed_i32(int64_t store_id, int64_t req_key,
+                                                  const int32_t* tokens,
+                                                  int64_t num_tokens);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_append_i64(int64_t store_id, int64_t req_key,
+                                                    const int64_t* tokens,
+                                                    int64_t num_tokens);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_append_i32(int64_t store_id, int64_t req_key,
+                                                    const int32_t* tokens,
+                                                    int64_t num_tokens);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_record_outcome(int64_t store_id,
+                                                        int64_t req_key,
+                                                        int32_t mode_id,
+                                                        int32_t match_len,
+                                                        int32_t accept_len);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_match_batch(
+    int64_t store_id, int64_t batch_size, const int64_t* req_keys,
+    const int64_t* anchor_ids, int32_t max_draft, int32_t min_match,
+    int64_t* out_cont_tokens, int32_t* out_meta);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_sync_and_match_batch(
+    int64_t store_id, int64_t batch_size, const int64_t* req_keys,
+    const int64_t* prev_tokens, int64_t prev_tokens_stride, const int32_t* prev_lens,
+    const int32_t* prev_mode_ids, const int32_t* prev_match_lens,
+    const int64_t* anchor_ids, int32_t max_draft, int32_t min_match,
+    int64_t* out_cont_tokens, int32_t* out_meta);
+BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_active_requests(int64_t store_id);
+BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_request_len(int64_t store_id,
+                                                        int64_t req_key);
+
+}  // extern "C"

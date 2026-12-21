@@ -1,0 +1,78 @@
+{
+  "label": "stock_sglang_233k_600w",
+  "model_id": "muse-glimmer-1.5",
+  "timestamp": "2026-12-21T15:58:38Z",
+  "gpu": 0,
+  "port": 30000,
+  "temperature": 0.0,
+  "expected_pl_w": 600.0,
+  "config_meta": {
+    "engine": "stock_sglang",
+    "image": "lmsysorg/sglang:dev-cu13-muse-glimmer-15",
+    "fp4_gemm_backend": "flashinfer_cutlass",
+    "k": 16,
+    "pl": 600
+  },
+  "results": [
+    {
+      "label": "stock_sglang_233k_600w",
+      "engine_model_id": "muse-glimmer-1.5",
+      "c": 1,
+      "target_prompt_toks": 240000,
+      "actual_prompt_toks": 233103,
+      "max_tokens": 256,
+      "repeats": 1,
+      "stream_med_tps": 198.91,
+      "stream_all_tps": [
+        198.91
+      ],
+      "agg_decode_tps": 198.91,
+      "agg_e2e_tps": 6.84,
+      "ttft_med_s": 36.1375,
+      "prefill_tps": 6450.4,
+      "max_cached_toks": 0,
+      "pwr_med_w": 600.4,
+      "enforced_pl_w": 600.0,
+      "pl_ok": true,
+      "sm_clk_med_mhz": 2325.0,
+      "vram_peak_mib": 88083.0,
+      "any_degenerate": false,
+      "runs": [
+        {
+          "rep": 0,
+          "actual_prompt_toks": 233103,
+          "max_cached_toks": 0,
+          "wall_s": 37.4289,
+          "stream_med_tps": 198.91,
+          "agg_decode_tps": 198.91,
+          "agg_e2e_tps": 6.84,
+          "ttft_med_s": 36.1375,
+          "prefill_tps": 6450.4,
+          "pwr_med_w": 600.4,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2325.0,
+          "vram_peak_mib": 88083.0,
+          "degenerate": false,
+          "streams": [
+            {
+              "slot": 0,
+              "task_idx": 0,
+              "in_tok": 233103,
+              "cached_tok": 0,
+              "out_tok": 256,
+              "chunks": 60,
+              "ttft_s": 36.1375,
+              "gen_s": 1.282,
+              "wall_s": 37.4195,
+              "decode_tps": 198.91,
+              "e2e_tps": 6.84,
+              "degenerate": false,
+              "server_timings": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
