@@ -183,7 +183,7 @@ def main() -> None:
 
     def print_hybrid_suite(title: str, entries: list[tuple[str, str]]) -> None:
         print(f"\n================ {title} ================")
-        for panel in ("A_fresh_4k", "B_edit_panel", "L_edit_panel_low", "S_sampling_temp07"):
+        for panel in ("A_fresh_4k", "B_edit_panel", "L_edit_panel_low"):
             rows_printed = []
             for label, rel in entries:
                 p = os.path.join(RES_DIR, rel)

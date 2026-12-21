@@ -13,12 +13,12 @@
 
 With `--preset muse-turbo` (hand-written SM120a PTX kernels + Stage-0 zero-cost suffix lookup up to `K=512` + Stage-1 `V=32` multi-branch DFlash-2 draft tree verification + CUDA-graph-captured tree verification):
 
-- **201-Line Python Bugfix (`reasoning_effort=low`, `1,614` Output Tokens):** **`2,818 tok/s`** deterministic (**`4.37x`** vs `llama.cpp`'s `644 tok/s`, **`3.48x`** vs Stock SGLang's `809 tok/s`) on bare-metal RTX PRO 6000; **`1,816 tok/s`** (**`2.18x`** Stock SGLang) on RunPod RTX 5090. Verbatim span peak: **`5,192 tok/s`** on RTX PRO 6000 and **`2,803 tok/s`** on RTX 5090 (100% audited non-loop output).
-- **4-Prompt Real Coding-Agent Edit & Refactor Panel:** **`1,080 tok/s` mean** (`1,337 tok/s` across the 3 edit prompts, **`2.42x`** vs `llama.cpp`, **`1.94x`** vs Stock SGLang) at `reasoning_effort=low`, and **`659 tok/s` mean** (RTX PRO 6000) / **`686 tok/s` mean** (RTX 5090, **`1.58x`** Stock SGLang) at default `xhigh` reasoning.
-- **Pure Fresh Coding (`4K` Context, 6 Tasks, Zero Input Overlap):** **`262 tok/s` mean** (up to `394 tok/s`, **`1.73x`** vs `llama.cpp`'s `152 tok/s`, **`1.50x`** vs Stock SGLang's `174 tok/s`) on RTX PRO 6000; **`211 tok/s` mean** on RunPod RTX 5090.
-- **Full-Repo Context (`233K` Tokens, Single-Stream Decode):** **`200 tok/s`** (`194 tok/s` at `300 W`), beating `vLLM 0.36` (`52 tok/s`) by **`3.89x`**, Meta `muse-inference` (`128 tok/s`) by **`1.57x`**, and `llama.cpp` (`160 tok/s`) by **`2.14x` E2E wall time**.
-- **RTX 5090 (`32 GB`, `170 SMs`) Real-Weight Kernel Roofline:** Layer-0 fused `W4A4` MLP clocks **`150.5 us` (`1,490 GB/s = 93.7%` of measured `1,590.5 GB/s` peak)** at `M=1` and **`154.6 us` (`1,451 GB/s = 91.2%`)** at `M=16`: **`2.15x-2.43x`** faster than autotuned FlashInfer CUTLASS (`323.6-372.7 us`).
-- **Zero Quality Regression:** Verified across 62 raw JSON receipts in `benchmarks/results/` (`python3 scripts/verify_tables.py`), `100%` first-token greedy match across all 3 dense models, `ast.parse` + live bugfix correctness checks, `230K` 3-needle NIAH `3/3`, and live `/v1/responses` tool-calling gates on both RTX PRO 6000 and RTX 5090.
+- **201-Line Python Bugfix (`reasoning_effort=low`, `1,614` Output Tokens, Complete to EOS, `ast.parse` PASS, Both Fixes Verified):** **`2,818 tok/s`** deterministic (**`4.37x`** vs `llama.cpp` + DFlash-2 at `644 tok/s`, **`3.48x`** vs Stock SGLang at `809 tok/s`) on bare-metal RTX PRO 6000; **`1,816 tok/s`** (**`2.18x`** Stock SGLang) on RunPod RTX 5090.
+- **4-Task Coding-Agent Edit & Refactor Panel (`reasoning_effort=low`):** **`1,080 tok/s` mean / `596 tok/s` median** (`1,337 tok/s` mean across the 3 edit tasks; **`2.42x`** mean vs `llama.cpp`, **`1.94x`** mean vs Stock SGLang) on bare-metal RTX PRO 6000, winning `3/4` tasks (`p1` `2,818`, `p3` `650`, `p4` `309`; trailing on `p2` `542` vs `644`).
+- **Pure Fresh Coding (`4K` Context, 6 Tasks, Zero Input Overlap):** **`262 tok/s` mean / `234 tok/s` median** (up to `394 tok/s`, winning **`6/6`** tasks; **`1.73x`** mean / **`1.69x`** median vs `llama.cpp` `152` / `139`, **`1.50x`** mean / **`1.37x`** median vs Stock SGLang `174` / `171`; still wins with fastest task dropped: `236` vs `163` SGLang) on RTX PRO 6000; **`211 tok/s` mean** on RunPod RTX 5090.
+- **Full-Repo Context (`233K` Tokens, Single-Stream Decode):** **`200 tok/s`** (`200.4`, or `193.7` at `300 W`), beating `vLLM 0.36` (`51.5 tok/s`) by **`3.89x`**, Meta `muse-inference` (`127.6 tok/s`) by **`1.57x`**, and `llama.cpp` (`159.5 tok/s`) by **`2.14x` E2E wall time**.
+- **RTX 5090 (`32 GB`, `170 SMs`) Real-Weight Kernel Roofline:** Layer-0 fused `W4A4` MLP clocks **`150.5 us` (`1,490 GB/s = 93.7%` of measured `1,590.5 GB/s` peak)** at `M=1` and **`154.6 us` (`1,451 GB/s = 91.2%`)** at `M=16`.
+- **Zero Quality Regression:** Verified across 62 raw JSON receipts in `benchmarks/results/` (`python3 scripts/verify_tables.py`), `100%` first-token greedy match across all 3 dense models, `ast.parse` PASS on all 3 complete Python files in `Panel L` (including both requested bug fixes in `p1`), `230K` 3-needle NIAH `3/3`, and live `/v1/responses` tool-calling gates on both RTX PRO 6000 and RTX 5090.
 
 ---
 
@@ -28,30 +28,29 @@ All runs use `Muse-Glimmer-1.5-30B-NVFP4` + `DFlash-2` (`llama.cpp` uses `Q4_K` 
 
 ### 1. Bare-Metal `1x` NVIDIA RTX PRO 6000 Blackwell (`96 GB`, `188 SMs`)
 
-| Workload Panel | `blackwell-nvfp4` (`muse-turbo`) | `blackwell-nvfp4` (`K=16`) | Stock SGLang (`cutlass`) | `llama.cpp` (`Q4_K`) | Speedup (`muse-turbo`) |
+| Workload Panel | `blackwell-nvfp4` (`muse-turbo`) | `blackwell-nvfp4` (`K=16`) | Stock SGLang (`cutlass`) | `llama.cpp` (`Q4_K` + DFlash-2) | Speedup (`muse-turbo`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Fresh Coding @ `4K`** (6-task mean / max) | **`262.1`** / **`394.3`** | `208.5` / `265.7` | `174.3` / `230.9` | `151.7` / `201.1` | **`1.50x`** SGLang, **`1.73x`** `llama.cpp` |
-| **Code Edit (`xhigh` Default)** (4-task mean / `p1` bugfix) | **`659.4`** / **`1,493.0`** | `479.0` / `908.6` | `465.9` / `714.5` | `321.9` / `508.4` | **`1.42x`** mean, **`2.94x`** `p1` vs `llama.cpp` |
-| **Code Edit (`reasoning_effort=low`)** (4-task mean) | **`1,079.9`** | `576.2` | `556.6` | `445.6` | **`1.94x`** SGLang, **`2.42x`** `llama.cpp` |
-| &nbsp;&nbsp;↳ `p1`: 201-Line Python Bugfix (`1,614` tok) | **`2,818.4`** (`2,168` e2e) | `885.5` | `809.0` | `644.4` | **`3.48x`** SGLang, **`4.37x`** `llama.cpp` |
-| &nbsp;&nbsp;↳ `p2`: Add Type Hints (`1,249` tok) | `541.7` | **`649.3`** | `643.5` | `469.2` | `1.15x` `llama.cpp` |
-| &nbsp;&nbsp;↳ `p3`: Feature Edit (`1,438` tok) | **`650.3`** | `473.5` | `511.0` | `410.9` | **`1.27x`** SGLang, **`1.58x`** `llama.cpp` |
+| **Fresh Coding @ `4K`** (6-task mean / med) | **`262.1`** / **`234.3`** | `208.5` / `209.0` | `174.3` / `170.6` | `151.7` / `138.8` | **`1.50x`** SGLang, **`1.73x`** `llama.cpp` (`6/6` wins) |
+| **Code Edit (`reasoning_effort=low`)** (4-task mean / med) | **`1,079.9`** / **`596.0`** | `576.2` / `561.4` | `556.6` / `577.3` | `445.6` / `440.1` | **`1.94x`** SGLang, **`2.42x`** `llama.cpp` (`3/4` wins) |
+| &nbsp;&nbsp;↳ `p1`: 201-Line Python Bugfix (`1,614` tok, EOS, `ast` PASS) | **`2,818.4`** (`2,168` e2e) | `885.5` | `809.0` | `644.4` | **`3.48x`** SGLang, **`4.37x`** `llama.cpp` |
+| &nbsp;&nbsp;↳ `p2`: Add Type Hints (`1,249` tok, EOS, `ast` PASS) | `541.7` | **`649.3`** | `643.5` | `469.2` | `1.15x` `llama.cpp` (`0.84x` SGLang) |
+| &nbsp;&nbsp;↳ `p3`: Feature Edit (`1,438` tok, EOS, `ast` PASS) | **`650.3`** | `473.5` | `511.0` | `410.9` | **`1.27x`** SGLang, **`1.58x`** `llama.cpp` |
 | &nbsp;&nbsp;↳ `p4`: Fresh Systems Code (`1,800` tok, zero overlap) | **`309.2`** | `296.5` | `263.0` | `258.0` | **`1.18x`** SGLang, **`1.20x`** `llama.cpp` |
-| **Verbatim Span Peak** (`Panel S`, `temp=0.7`, `512` tok) | **`5,192.3`** (`3` steps) | - | - | - | Audited non-loop output |
+| **Reasoning Trace (`xhigh`, `1,400` tok cap)** (mean / med)* | **`659.4`** / `465.9` | `479.0` / `410.9` | `465.9` / **`480.9`** | `321.9` / `302.7` | **`1.42x`** mean vs SGLang (`p1` `1,493.0`) |
 
-*300 W Max-Q check:* `muse-turbo` at `300 W` delivers bit-identical outputs (`233.8` fresh mean, `1,017.6` low-reasoning edit mean, `2,599.5` on `p1` bugfix).
+*\*Honest Methodology Notes: (1) `llama.cpp` ran with its official `--spec-type draft-dflash2` drafter (no prompt-lookup fork). (2) In default `xhigh` mode (`Panel B`), Muse-Glimmer thinks for >1,400 tokens before emitting code, so `Panel B` measures 1,400 tokens of reasoning trace; `Panel L` (`reasoning_effort=low`) is the complete end-to-end edited-code benchmark where all 3 edit files reach EOS and pass `ast.parse`. (3) `Panel S` (`temp=0.7`, `max_tokens=512`) is retained in the JSON receipts strictly as a non-greedy sampling crash/smoke check, not a headline speed metric, because `sample_p2` echoed the prompt inside its reasoning trace before `max_tokens=512`. (4) `300 W Max-Q` `muse-turbo` produced bit-identical SHA256 outputs (`233.8` fresh mean, `1,017.6` low-reasoning edit mean, `2,599.5` on `p1`).*
 
 ### 2. Consumer `1x` NVIDIA GeForce RTX 5090 (`32 GB`, `170 SMs`, RunPod Secure Cloud)
 
-| Workload / Benchmark | `blackwell-nvfp4` (`muse-turbo`, `T4B=0`) | `blackwell-nvfp4` (`K=16`) | Stock SGLang (`cutlass`) | Speedup vs Stock SGLang |
-| --- | ---: | ---: | ---: | ---: |
-| **Layer-0 `W4A4` MLP (`M=1` / `M=16`, autotuned)** | **`150.5 us` (`1,490 GB/s`)** / **`154.6 us` (`1,451 GB/s`)** | same kernel | `323.6 us` / `332.8 us` | **`2.15x`** CUTLASS (`93.7%` peak BW) |
-| **Fresh Coding @ `4K`** (6-task mean / max) | **`211.4`** / `241.2` | `196.8` / `230.5` | `194.5` / `256.6` | **`1.09x`** mean |
-| **Code Edit (`xhigh` Default)** (4-task mean / `p1` / `p3`) | **`685.8`** / **`1,110.9`** / **`735.7`** | `463.3` / `809.6` / `248.2` | `434.8` / `763.5` / `235.2` | **`1.58x`** mean, **`3.13x`** on `p3` |
-| **Code Edit (`reasoning_effort=low`)** (4-task mean / `p1`) | **`720.4`** (`737.4`*) / **`1,781.3`** (`1,816.1`*) | `610.5` / `897.1` | `546.2` / `833.4` | **`1.35x`** mean, **`2.18x`** on `p1` |
-| **Verbatim Span Peak** (`Panel S`, `temp=0.7`, `512` tok) | **`2,803.1`** (`3` steps) | - | - | Live `/v1/responses` tool gate: **PASS** |
+| Workload / Benchmark | `blackwell-nvfp4` (`muse-turbo`, `T4B=0`) | `blackwell-nvfp4` (`K=16`) | Stock SGLang (`cutlass`) | Honest Comparison vs Stock SGLang |
+| --- | ---: | ---: | ---: | --- |
+| **Layer-0 `W4A4` MLP (`M=1` / `M=16`)*** | **`150.5 us` (`1,490 GB/s`)** / **`154.6 us` (`1,451 GB/s`)** | same kernel | `323.6 us` / `332.8 us` | **`93.7%`** / **`91.2%`** of measured `1,590.5 GB/s` peak |
+| **Fresh Coding @ `4K`** (6-task mean / med) | **`211.4`** / **`208.8`** | `196.8` / `201.9` | `194.5` / `187.8` | **`1.09x`** mean / **`1.11x`** med (`4/6` wins) |
+| **Reasoning Trace (`xhigh`, `1,400` tok cap)** (mean / med) | **`685.8`** / **`704.0`** | `463.3` / `426.4` | `434.8` / `389.5` | **`1.58x`** mean / **`1.81x`** med (`4/4` wins; `p1` `1,111`, `p3` `736`) |
+| **Code Edit (`reasoning_effort=low`)** (4-task mean / med) | `720.4` (`737.4`*) / `416.3` (`436.9`*) | `610.5` / **`617.5`** | `546.2` / `524.0` | **`2.18x`** on `p1` (`1,816` vs `833`), **`1.14x`** on `p3` (`525` vs `462`), trails on `p2` (`349` vs `586`) & `p4` (`260` vs `304`) |
+| **Live `/v1/responses` Tool-Calling Gate** | **PASS** (`leaked_atem=False`) | - | - | Verified `read_file` JSON args on 32 GB RTX 5090 |
 
-*\*`737.4` / `1,816.1` from `rtx5090_muse_turbo.json` (`T4B=1, W4A8_LM_HEAD=0`); `rtx5090_muse_turbo_clean.json` (`T4B=0`, default on 32 GB GPUs in `serve.sh`) leaves `>1 GB` free VRAM with `32K` KV cache. Note: the RunPod cloud host uses virtualized EPYC 7V13 CPUs at 65% scaling, adding host step-dispatch overhead on dynamic tree/Stage-0 steps compared to bare-metal desktops; pure GPU Layer-0 bandwidth (`1,490 GB/s`) is `+5%` faster on RTX 5090 than RTX PRO 6000 (`1,422 GB/s`).*
+*\*`737.4` / `1,816.1` from `rtx5090_muse_turbo.json` (`T4B=1, W4A8_LM_HEAD=0`); `rtx5090_muse_turbo_clean.json` (`T4B=0`, default on 32 GB GPUs in `serve.sh`) leaves `>1 GB` free VRAM with `32K` KV cache. On this RunPod host, virtualized EPYC 7V13 CPUs (65% clock scaling) add host step-dispatch latency on dynamic tree steps, causing `muse-turbo` to trail linear `K=16` (`617.5` med) on low-overlap tasks (`p2`, `p4`) while still delivering `2.18x` on verbatim bugfixes (`p1`) and `4/4` wins on `Panel B`. \*\*\*The standalone RTX 5090 microbenchmark script ran unfused PyTorch FP32 SiLU on the FlashInfer reference (and FlashInfer's standalone autotuner selected a single untiled `M=1` CuTe-DSL tactic), so we highlight our physics-verified absolute throughput (`1,490 GB/s = 93.7%` peak) rather than standalone ratio multiples.*
 
 ---
 
@@ -59,7 +58,7 @@ All runs use `Muse-Glimmer-1.5-30B-NVFP4` + `DFlash-2` (`llama.cpp` uses `Q4_K` 
 
 | Component | Precision / Mechanism | Verified Performance |
 | --- | --- | --- |
-| [`csrc/sm120_nvfp4_swapab.cuh`](csrc/sm120_nvfp4_swapab.cuh) | **Swap-AB + Split-K `W4A4` NVFP4** (`mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64`) + fused RMSNorm/FP4Quant/SwiGLU/Residual | **RTX 5090 (`170 SMs`):** `150.5 us` (`1,490 GB/s = 93.7%` peak), **`2.15x-2.43x`** CUTLASS. **RTX PRO 6000 (`188 SMs`):** `93-95%` peak on Muse-Glimmer, Qwen3.8-27B, and Qwen3-32B, **`1.38x-1.86x`** CUTLASS, bit-exact `down_proj`. |
+| [`csrc/sm120_nvfp4_swapab.cuh`](csrc/sm120_nvfp4_swapab.cuh) | **Swap-AB + Split-K `W4A4` NVFP4** (`mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64`) + fused RMSNorm/FP4Quant/SwiGLU/Residual | **RTX 5090 (`170 SMs`):** `150.5 us` (`1,490 GB/s = 93.7%` peak). **RTX PRO 6000 (`188 SMs`):** `93-95%` peak on Muse-Glimmer, Qwen3.8-27B, and Qwen3-32B, **`1.38x-1.86x`** CUTLASS, **`1.15x-1.43x`** CuTe-DSL, bit-exact `down_proj`. |
 | [`csrc/sm120_w4a8_gemm.cuh`](csrc/sm120_w4a8_gemm.cuh) | **Dynamic `1x128` `W4A8`** (`FP8 E4M3` act x prescaled `e2m1 -> e4m3`, `mma.sync.kind::f8f6f4.m16n8k32`) | Lifts `300 W` Tensor Core ceiling `245.8 -> 537.7 TFLOPS` (`2.19x`). Beats Marlin `1.39x` on `o_proj`, `1.46x-1.69x` on `lm_head`. |
 | [`csrc/sm120_w4a16_swapab.cuh`](csrc/sm120_w4a16_swapab.cuh) | **Small-M Swap-AB + Split-K `W4A16_NVFP4`** via CUDA 13.4 native `cvt.rn.bf16x2.e2m1x2` + `m16n8k16.bf16` | Exact BF16 dequant (`cos = 0.999996`, zero extra VRAM). `1.90x-2.46x` on fused `o_proj + post_attn_norm + residual`; `1,484 GB/s` (`98.6%` peak) on `lm_head @ M=1`. |
 | `muse_suffix_lookup.py` + `muse_tree_extractor.py` + `muse_kv_compact.py` + `muse_tree_graph_runner.py` | **Stage-0 Suffix Matcher (`K=64..512` pure causal)** + **Stage-1 `V=32` Markov Draft Tree** + **Race-Free Triton KV Compactor** + **Captured `bs=1,2` Tree CUDA Graphs** | Exact 1-CTA GPU best-first tree extraction (`~20 us`) over `DFlash-2`'s `[15, 16, 16]` `CandidateSelector` lattice, distinct-sibling lossless sampling, plus a fix for upstream SGLang's shared SWA/Global `cuda_graph_custom_mask` bug. |

@@ -117,10 +117,6 @@ def build_html() -> str:
     lc_vllm = get_shootout_c1("shootout_vllm_600w_k16.json", "240k")
 
     # Secondary verified highlights
-    peak_6000 = max(
-        r["decode_tps"]
-        for r in load_json("hybrid_spec/turbo_v32_k512_600w.json")["panels"]["S_sampling_temp07"]["runs"]
-    )
     p1_5090 = get_panel_prompt("rtx5090/rtx5090_muse_turbo.json", "L_edit_panel_low", "p1_verbatim")
     l0_5090 = load_json("rtx5090/rtx5090_layer0_autotuned.json")["rows"][0]
     l0_5090_gbps = l0_5090["t4a_gbps"]
@@ -290,14 +286,14 @@ def build_html() -> str:
     </div>
     <div class="headline-pill">
       <div class="headline-big">{p1_ours / p1_llama:.1f}x Faster</div>
-      <div class="headline-sub">Up to {p1_ours:,.0f} tok/s Bugfix &middot; {peak_6000:,.0f} tok/s Peak</div>
+      <div class="headline-sub">{p1_ours:,.0f} tok/s Full-File Bugfix &middot; {fr_ours:,.0f} tok/s Fresh Coding</div>
     </div>
   </div>
 
   <div class="sections">
     <div class="section">
       <div class="sec-head">
-        <div class="sec-title">201-Line Python Bugfix</div>
+        <div class="sec-title">201-Line Python Bugfix (Full-File Edit, Complete to EOS)</div>
         <div class="sec-gain">{p1_ours / p1_llama:.1f}x vs llama.cpp &middot; {p1_ours / p1_sgl:.1f}x vs Stock SGLang</div>
       </div>
       {svg_bugfix}
@@ -305,7 +301,7 @@ def build_html() -> str:
 
     <div class="section">
       <div class="sec-head">
-        <div class="sec-title">Fresh Coding (4K Context, 6-Prompt Mean)</div>
+        <div class="sec-title">Fresh Coding (4K Context, 6-Prompt Mean, Zero Overlap)</div>
         <div class="sec-gain">{fr_ours / fr_llama:.1f}x vs llama.cpp &middot; {fr_ours / fr_sgl:.1f}x vs Stock SGLang</div>
       </div>
       {svg_fresh}
@@ -313,7 +309,7 @@ def build_html() -> str:
 
     <div class="section">
       <div class="sec-head">
-        <div class="sec-title">Full-Repo Context (233K Tokens)</div>
+        <div class="sec-title">Full-Repo Context (233K Tokens, Single-Stream Decode)</div>
         <div class="sec-gain">{lc_ours / lc_vllm:.1f}x vs vLLM &middot; {lc_ours / lc_meta:.1f}x vs Meta muse-inference</div>
       </div>
       {svg_233k}
