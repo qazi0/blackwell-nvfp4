@@ -20,6 +20,7 @@ CONTEXT_LENGTH="${SM120_CONTEXT_LENGTH:-}"
 CUDA_GRAPH_MAX_BS="${SM120_CUDA_GRAPH_MAX_BS:-}"
 CACHE_DIR="${SM120_CACHE_DIR:-${HOME}/.cache/blackwell-nvfp4}"
 WHEEL_PATH="${BLACKWELL_NVFP4_WHEEL:-}"
+ENABLE_VISION="${MUSE_ENABLE_VISION:-0}"
 ACTION="start"
 
 usage() {
@@ -45,6 +46,7 @@ Options:
   --context-length INT         Max sequence length
   --cache-dir PATH             Persistent SGLang/FlashInfer/HF cache dir
   --wheel PATH                 Optional prebuilt blackwell_nvfp4 wheel (or BLACKWELL_NVFP4_WHEEL)
+  --enable-vision              Keep Muse-Glimmer vision encoder enabled (omit --language-model-only)
   --container NAME             Docker container name (default: blackwell-nvfp4-server)
 EOF
 }
@@ -62,6 +64,7 @@ while [ $# -gt 0 ]; do
     --context-length) CONTEXT_LENGTH="$2"; shift 2 ;;
     --cache-dir) CACHE_DIR="$2"; shift 2 ;;
     --wheel) WHEEL_PATH="$2"; shift 2 ;;
+    --enable-vision) ENABLE_VISION="1"; shift ;;
     --container) CONTAINER_NAME="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
@@ -115,6 +118,10 @@ else
     CONTEXT_LENGTH="${CONTEXT_LENGTH:-32768}"
     MEM_FRACTION="${MEM_FRACTION:-0.72}"
     CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-8}"
+  elif [ "${PRESET}" = "muse-capacity" ]; then
+    CONTEXT_LENGTH="${CONTEXT_LENGTH:-1048576}"
+    MEM_FRACTION="${MEM_FRACTION:-0.65}"
+    CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-16}"
   else
     CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
     MEM_FRACTION="${MEM_FRACTION:-0.78}"
@@ -218,10 +225,10 @@ case "${PRESET}" in
     ;;
   muse-turbo|muse-speed|muse-ring|muse-throughput|muse-capacity)
     # On 32 GB RTX 5090, disable T4B prescaled FP8 weight copies (+4.3 GB VRAM) by default
-    # so muse-turbo keeps full 32K KV cache and >1 GB CUDA-graph headroom.
+    # for muse-turbo and muse-capacity so KV cache and CUDA-graph headroom stay intact.
     DEFAULT_T4B=1
     DEFAULT_T4B_LM_HEAD=1
-    if [ "${IS_32GB_GPU}" = "1" ] && [ "${PRESET}" = "muse-turbo" ]; then
+    if [ "${IS_32GB_GPU}" = "1" ] && { [ "${PRESET}" = "muse-turbo" ] || [ "${PRESET}" = "muse-capacity" ]; }; then
       DEFAULT_T4B=0
       DEFAULT_T4B_LM_HEAD=0
     fi
@@ -237,7 +244,6 @@ case "${PRESET}" in
     )
     SGLANG_ARGS+=(
       --trust-remote-code
-      --language-model-only
       --tool-call-parser muse
       --reasoning-parser muse
       --cuda-graph-max-bs-decode "${CUDA_GRAPH_MAX_BS}"
@@ -246,6 +252,9 @@ case "${PRESET}" in
       --speculative-algorithm DFLASH
       --speculative-draft-model-path "${DRAFT_ARG}"
     )
+    if [ "${ENABLE_VISION}" != "1" ]; then
+      SGLANG_ARGS+=(--language-model-only)
+    fi
     if [ "${PRESET}" = "muse-turbo" ]; then
       DOCKER_ARGS+=(
         -e "MUSE_TURBO_HYBRID_SPEC=1"
@@ -266,6 +275,10 @@ case "${PRESET}" in
     elif [ "${PRESET}" = "muse-throughput" ]; then
       SGLANG_ARGS+=(--speculative-num-draft-tokens 8)
     elif [ "${PRESET}" = "muse-capacity" ]; then
+      CAPACITY_MAX_TOTAL_TOKENS="${MUSE_CAPACITY_MAX_TOTAL_TOKENS:-1048576}"
+      if [ "${IS_32GB_GPU}" = "1" ]; then
+        CAPACITY_MAX_TOTAL_TOKENS="${MUSE_CAPACITY_MAX_TOTAL_TOKENS:-131072}"
+      fi
       DOCKER_ARGS+=(
         -e MUSE_TURBO_HYBRID_NVFP4_KV=1
         -e "MUSE_TURBO_SM120_NVFP4_ATTN=${MUSE_TURBO_SM120_NVFP4_ATTN:-1}"
@@ -275,7 +288,7 @@ case "${PRESET}" in
         --kv-cache-dtype nvfp4
         --speculative-draft-kv-cache-dtype bf16
         --speculative-attention-mode decode
-        --max-total-tokens 1048576
+        --max-total-tokens "${CAPACITY_MAX_TOTAL_TOKENS}"
         --swa-full-tokens-ratio "${MUSE_SWA_FULL_TOKENS_RATIO:-0.25}"
         --speculative-num-draft-tokens 16
       )

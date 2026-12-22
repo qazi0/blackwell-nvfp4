@@ -343,7 +343,7 @@ class SpeculativeAlgorithm(Enum):
                 self.is_dflash()
                 and os.environ.get("MUSE_TURBO_HYBRID_SPEC", "0") == "1"
             ):
-                max_verify = int(os.environ.get("MUSE_TURBO_MAX_VERIFY_TOKENS", "128"))
+                max_verify = int(os.environ.get("MUSE_TURBO_MAX_VERIFY_TOKENS", "512"))
                 return max(int(base_tokens), max_verify)
             return base_tokens
 

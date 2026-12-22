@@ -119,6 +119,14 @@ class _FakeTensor:
     def numel(self) -> int:
         return math.prod(self.shape) if self.shape else 1
 
+    def contiguous(self) -> "_FakeTensor":
+        return self
+
+    def view(self, *shape: Any) -> "_FakeTensor":
+        if len(shape) == 1 and isinstance(shape[0], tuple):
+            shape = shape[0]
+        return _FakeTensor(tuple(int(s) if int(s) >= 0 else 1 for s in shape), self.dtype, self.device, True)
+
     def __getitem__(self, item: Any) -> "_FakeTensor":
         if isinstance(item, slice):
             start, stop, step = item.indices(self.shape[0])
@@ -130,6 +138,7 @@ class _FakeTensor:
 def _make_stub_torch() -> types.ModuleType:
     mod = types.ModuleType("torch")
     mod.bfloat16 = _FakeDtype("bfloat16", 2)
+    mod.float16 = _FakeDtype("float16", 2)
     mod.uint16 = _FakeDtype("uint16", 2)
     mod.int16 = _FakeDtype("int16", 2)
     mod.uint8 = _FakeDtype("uint8", 1)
@@ -951,56 +960,363 @@ def test_p1_shape_aware_wide_n_cap_preserved_under_launcher_and_dockerfile_env()
                     sys.modules.pop(k, None)
 
 
-def test_attn_hooks_custom_mask_resolution_stage0_q64():
-    """Default 16-row SGLang causal masks drop to None on q_len=64 Stage-0 verify; mismatched non-default masks fall back."""
+def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
+    """Exercise registered attn_hooks and TRTLLMHAAttnBackend mask dispatch contracts end to end.
+
+    Covers Astra review findings:
+      - P0 #1: Genuine 3D local tree masks survive end-to-end on both NVFP4 Global and BF16 SWA;
+               flattened 1D Eagle masks and q_len > 64 tree masks fail closed (never turned causal).
+      - P1 #2: Centralized integer-only mask validation rejects float16/bfloat16 and mismatched
+               non-default masks with ValueError before fallback/reentry.
+      - P1 #3: XQA mask slicing rejects bs > mask.shape[0] (preventing OOB GPU reads); eager
+               causal mask lookup grows to fit oversized batches.
+      - P1 #4: All supported Stage-0/DFlash causal widths (16/32/48/64/128/256/512) preallocate;
+               unexpected cache misses during active CUDA graph capture raise RuntimeError.
+      - P1 #5: spec_info.py and muse_hybrid_spec.py share the same 512 default max verify width.
+      - P2 #7: serve.sh muse-capacity uses GPU-specific 32 GB vs 96 GB defaults.
+    """
     with _patched_torch_and_sglang(use_stub_torch=True) as stub_torch:
-        extra_mods = {
+        nvfp4_attn_mod = _load_module_from_path(
+            "blackwell_nvfp4.ops.nvfp4_attn",
+            PYTHON_SRC / "blackwell_nvfp4" / "ops" / "nvfp4_attn.py",
+        )
+        registered: Dict[str, Any] = {}
+
+        class _HookType:
+            AFTER = "AFTER"
+            AROUND = "AROUND"
+
+        class _HookRegistry:
+            @staticmethod
+            def register(target, fn, hook_type):
+                registered[target] = fn
+
+        class _AttentionType:
+            DECODER = "DECODER"
+
+        extra_mods: Dict[str, Any] = {
             "blackwell_nvfp4": types.ModuleType("blackwell_nvfp4"),
             "blackwell_nvfp4.ops": types.ModuleType("blackwell_nvfp4.ops"),
-            "blackwell_nvfp4.ops.nvfp4_attn": types.ModuleType("blackwell_nvfp4.ops.nvfp4_attn"),
+            "blackwell_nvfp4.ops.nvfp4_attn": nvfp4_attn_mod,
             "blackwell_nvfp4.workspace": types.ModuleType("blackwell_nvfp4.workspace"),
             "blackwell_nvfp4.integrations": types.ModuleType("blackwell_nvfp4.integrations"),
             "blackwell_nvfp4.integrations.sglang": types.ModuleType("blackwell_nvfp4.integrations.sglang"),
+            "sglang.srt": types.ModuleType("sglang.srt"),
+            "sglang.srt.plugins": types.ModuleType("sglang.srt.plugins"),
+            "sglang.srt.plugins.hook_registry": types.ModuleType("sglang.srt.plugins.hook_registry"),
+            "sglang.srt.layers": types.ModuleType("sglang.srt.layers"),
+            "sglang.srt.layers.radix_attention": types.ModuleType("sglang.srt.layers.radix_attention"),
+            "sglang.srt.layers.attention": types.ModuleType("sglang.srt.layers.attention"),
+            "sglang.srt.layers.attention.trtllm_mha_backend": types.ModuleType(
+                "sglang.srt.layers.attention.trtllm_mha_backend"
+            ),
         }
-        extra_mods["blackwell_nvfp4.ops.nvfp4_attn"].bf16_swa_attn = lambda *a, **k: None
-        extra_mods["blackwell_nvfp4.ops.nvfp4_attn"].can_run_bf16_swa_attn = lambda *a, **k: True
-        extra_mods["blackwell_nvfp4.ops.nvfp4_attn"].can_run_nvfp4_nope_attn = lambda *a, **k: True
-        extra_mods["blackwell_nvfp4.ops.nvfp4_attn"].nvfp4_nope_attn = lambda *a, **k: None
-        extra_mods["blackwell_nvfp4.ops.nvfp4_attn"].warmup_nvfp4_attn = lambda *a, **k: True
         extra_mods["blackwell_nvfp4.workspace"].is_sm120_device = lambda *a, **k: True
+        extra_mods["sglang.srt.plugins.hook_registry"].HookRegistry = _HookRegistry
+        extra_mods["sglang.srt.plugins.hook_registry"].HookType = _HookType
+        extra_mods["sglang.srt.layers.radix_attention"].AttentionType = _AttentionType
+        extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].KVWriteLoc = types.SimpleNamespace(
+            for_batch=lambda *a, **k: None
+        )
+        extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].is_cp_active = lambda *a, **k: False
+        extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].window_write_locs = lambda *a, **k: None
+
         saved_extra = {k: sys.modules[k] for k in extra_mods if k in sys.modules}
         sys.modules.update(extra_mods)
         try:
+            dispatched: List[Tuple[str, int, Any]] = []
+            kv_stores: List[int] = []
+
+            def _fake_nvfp4(q, kv, bt, sl, *, q_len_per_req, custom_mask=None, **kw):
+                dispatched.append(("NV", q_len_per_req, custom_mask))
+                return stub_torch.zeros(q.shape, dtype=stub_torch.bfloat16, device="cuda:0")
+
+            def _fake_swa(q, kv, bt, sl, *, q_len_per_req, custom_mask=None, **kw):
+                dispatched.append(("SWA", q_len_per_req, custom_mask))
+                return stub_torch.zeros(q.shape, dtype=stub_torch.bfloat16, device="cuda:0")
+
+            nvfp4_attn_mod.nvfp4_nope_attn = _fake_nvfp4
+            nvfp4_attn_mod.bf16_swa_attn = _fake_swa
+            nvfp4_attn_mod.warmup_nvfp4_attn = lambda *a, **k: True
+            nvfp4_attn_mod.can_run_nvfp4_nope_attn = lambda q, k, v, *, q_len_per_req, window_left, sinks, kv_layout: (
+                window_left < 0 and 1 <= q_len_per_req <= 64
+            )
+            nvfp4_attn_mod.can_run_bf16_swa_attn = lambda q, k, v, *, q_len_per_req, window_left, sinks, kv_layout: (
+                window_left >= 0 and 5 <= q_len_per_req <= 64
+            )
+
             ah = _load_module_from_path(
                 "blackwell_nvfp4.integrations.sglang.attn_hooks",
                 PYTHON_SRC / "blackwell_nvfp4" / "integrations" / "sglang" / "attn_hooks.py",
             )
-            default_16 = stub_torch.zeros((49, 16, 2), dtype=stub_torch.int16)
-            cached_64 = stub_torch.zeros((49, 64, 4), dtype=stub_torch.int16)
-            backend = types.SimpleNamespace(
-                _xqa_spec_dec_mask=default_16,
-                _xqa_spec_dec_masks={16: default_16, 64: cached_64},
+            ah.register_attn_hooks()
+            around_fixed = registered[
+                "sglang.srt.layers.attention.trtllm_mha_backend.TRTLLMHAAttnBackend._run_fixed_q_len_decode"
+            ]
+            around_extend = registered[
+                "sglang.srt.layers.attention.trtllm_mha_backend.TRTLLMHAAttnBackend.forward_extend"
+            ]
+
+            default_16 = stub_torch.zeros((49, 16, 2), dtype=stub_torch.uint16, device="cuda:0")
+            default_64 = stub_torch.zeros((49, 64, 4), dtype=stub_torch.uint16, device="cuda:0")
+            default_128 = stub_torch.zeros((49, 128, 8), dtype=stub_torch.uint16, device="cuda:0")
+
+            kv_nv = (
+                stub_torch.zeros((4, 2, 16, 64), dtype=stub_torch.uint8, device="cuda:0"),
+                stub_torch.zeros((4, 2, 16, 64), dtype=stub_torch.uint8, device="cuda:0"),
             )
-            # Default 16-row and 64-row causal masks both map to built-in causal (custom_mask=None).
-            assert ah._resolve_custom_mask(backend, None, bs=1, q_len=64) == (True, None)
-            assert ah._resolve_custom_mask(backend, default_16, bs=1, q_len=64) == (True, None)
-            assert ah._resolve_custom_mask(backend, cached_64, bs=1, q_len=64) == (True, None)
+            sf_nv = (
+                stub_torch.zeros((4, 2, 16, 8), dtype=stub_torch.uint8, device="cuda:0"),
+                stub_torch.zeros((4, 2, 16, 8), dtype=stub_torch.uint8, device="cuda:0"),
+            )
+            kv_swa = (
+                stub_torch.zeros((4, 2, 16, 128), dtype=stub_torch.bfloat16, device="cuda:0"),
+                stub_torch.zeros((4, 2, 16, 128), dtype=stub_torch.bfloat16, device="cuda:0"),
+            )
 
-            # A genuine tree mask of matching shape passes through sliced to bs.
-            tree_64 = stub_torch.zeros((4, 64, 4), dtype=stub_torch.int16)
-            ok, sliced = ah._resolve_custom_mask(backend, tree_64, bs=2, q_len=64)
-            assert ok is True and sliced is not None and sliced.shape == (2, 64, 4)
+            class _FakeBackend:
+                _bw_sm120_nvfp4_attn_ok = True
+                is_xqa_impl = True
+                is_nvfp4_kvcache = True
+                q_data_type = stub_torch.bfloat16
+                runner_ids = None
+                _xqa_spec_dec_mask = default_16
+                _xqa_spec_dec_masks = {16: default_16, 64: default_64, 128: default_128}
+                _sm120_nvfp4_attn_mod = nvfp4_attn_mod
 
-            # An unrelated mismatched mask returns (False, None) so the hook falls back cleanly.
-            bad_tree = stub_torch.zeros((4, 16, 2), dtype=stub_torch.int16)
-            assert ah._resolve_custom_mask(backend, bad_tree, bs=2, q_len=64) == (False, None)
+                def _should_use_fused_fp8_path(self, *a, **k):
+                    return False
+
+                def _get_nvfp4_decode_kv_cache(self, layer):
+                    return kv_nv, sf_nv
+
+                def _get_nvfp4_bmm_scales(self, layer):
+                    return 1.0, 1.0
+
+                def _kv_write_scales(self, layer):
+                    return ()
+
+                def _get_layer_page_table(self, layer, fb):
+                    return stub_torch.zeros((2, 4), dtype=stub_torch.int32, device="cuda:0")
+
+                class _KVLayer:
+                    def store(self, *a, **k):
+                        kv_stores.append(1)
+
+                class _KVLayers:
+                    def layer(self, _lid):
+                        return _FakeBackend._KVLayer()
+
+                kv_layers = _KVLayers()
+
+            backend = _FakeBackend()
+            fallback_calls: List[Tuple[int, Any]] = []
+
+            def _orig_fixed(_self, q, kv, bt, sl, **kw):
+                fallback_calls.append((kw.get("q_len_per_req", 1), kw.get("mask")))
+                return "ORIG_FIXED"
+
+            def _orig_extend(_self, q, k, v, layer, fb, **kw):
+                fallback_calls.append((int(backend.forward_metadata.max_seq_len_q), "EXTEND"))
+                return "ORIG_EXTEND"
+
+            bt = stub_torch.zeros((2, 4), dtype=stub_torch.int32, device="cuda:0")
+            sl2 = stub_torch.zeros((2,), dtype=stub_torch.int32, device="cuda:0")
+
+            # 1) Default 16-row and 64-row causal masks drop cleanly to None at q_len=64 on NV and SWA.
+            q64 = stub_torch.zeros((128, 32, 128), dtype=stub_torch.bfloat16, device="cuda:0")
+            around_fixed(
+                _orig_fixed, backend, q64, kv_nv, bt, sl2,
+                bmm1_scale=1.0, bmm2_scale=1.0, window_left=-1, sinks=None,
+                q_len_per_req=64, kv_cache_sf=sf_nv, mask=default_16,
+            )
+            around_fixed(
+                _orig_fixed, backend, q64, kv_swa, bt, sl2,
+                bmm1_scale=1.0, bmm2_scale=1.0, window_left=2047, sinks=None,
+                q_len_per_req=64, kv_cache_sf=None, mask=default_64,
+            )
+            assert dispatched == [("NV", 64, None), ("SWA", 64, None)]
+            assert fallback_calls == []
+
+            # 2) Genuine 3D local tree masks (bool and uint16) survive on BOTH NVFP4 Global and BF16 SWA.
+            dispatched.clear()
+            tree_bool = stub_torch.zeros((4, 64, 64), dtype=stub_torch.bool, device="cuda:0")
+            tree_u16 = stub_torch.zeros((4, 64, 4), dtype=stub_torch.uint16, device="cuda:0")
+            around_fixed(
+                _orig_fixed, backend, q64, kv_nv, bt, sl2,
+                bmm1_scale=1.0, bmm2_scale=1.0, window_left=-1, sinks=None,
+                q_len_per_req=64, kv_cache_sf=sf_nv, mask=tree_bool,
+            )
+            around_fixed(
+                _orig_fixed, backend, q64, kv_swa, bt, sl2,
+                bmm1_scale=1.0, bmm2_scale=1.0, window_left=2047, sinks=None,
+                q_len_per_req=64, kv_cache_sf=None, mask=tree_u16,
+            )
+            assert dispatched[0][0] == "NV" and dispatched[0][2].shape == (2, 64, 64)
+            assert dispatched[1][0] == "SWA" and dispatched[1][2].shape == (2, 64, 4)
+
+            # 3) Malformed masks (float16, bfloat16, mismatched [2, 16, 2] at q=64) FAIL CLOSED with ValueError
+            #    and NEVER invoke original_fn or reenter native kernels!
+            for bad_mask in (
+                stub_torch.zeros((2, 64, 4), dtype=stub_torch.float16, device="cuda:0"),
+                stub_torch.zeros((2, 64, 4), dtype=stub_torch.bfloat16, device="cuda:0"),
+                stub_torch.zeros((2, 16, 2), dtype=stub_torch.int16, device="cuda:0"),
+                stub_torch.zeros((1, 64, 4), dtype=stub_torch.uint16, device="cuda:0"),
+            ):
+                with pytest.raises(ValueError):
+                    around_fixed(
+                        _orig_fixed, backend, q64, kv_nv, bt, sl2,
+                        bmm1_scale=1.0, bmm2_scale=1.0, window_left=-1, sinks=None,
+                        q_len_per_req=64, kv_cache_sf=sf_nv, mask=bad_mask,
+                    )
+            assert fallback_calls == []
+
+            # 4) _around_forward_extend: valid 3D tree mask survives on Global NVFP4;
+            #    flattened 1D Eagle mask fails closed BEFORE mutating KV cache; q_len=128 tree fails closed!
+            dispatched.clear()
+            kv_stores.clear()
+            q_flat = stub_torch.zeros((128, 32 * 128), dtype=stub_torch.bfloat16, device="cuda:0")
+            q_flat.contiguous = lambda: q_flat
+            q_flat.view = lambda *s: q64
+            layer_global = types.SimpleNamespace(
+                layer_id=0, sliding_window_size=-1, attn_type=_AttentionType.DECODER,
+                tp_q_head_num=32, head_dim=128, scaling=1.0,
+            )
+            fmode = types.SimpleNamespace(is_target_verify=lambda: True, is_draft_extend_v2=lambda: False)
+            backend.forward_metadata = types.SimpleNamespace(
+                max_seq_len_q=64, is_ragged_verify=False,
+                cache_seqlens_int32=sl2, swa_out_cache_loc=None,
+            )
+
+            # 4a) 1D flattened Eagle mask MUST fail closed with ValueError and zero KV store!
+            eagle_1d = stub_torch.zeros((2 * 65 * 64,), dtype=stub_torch.bool, device="cuda:0")
+            fb_1d = types.SimpleNamespace(
+                forward_mode=fmode,
+                spec_info=types.SimpleNamespace(custom_mask=eagle_1d),
+            )
+            with pytest.raises(ValueError):
+                around_extend(_orig_extend, backend, q_flat, q_flat, q_flat, layer_global, fb_1d)
+            assert kv_stores == []
+            assert fallback_calls == []
+
+            # 4b) Valid 3D local tree mask dispatches NV with custom_mask intact!
+            fb_3d = types.SimpleNamespace(
+                forward_mode=fmode,
+                spec_info=types.SimpleNamespace(custom_mask=tree_bool),
+            )
+            q64.view = lambda *s: q_flat
+            around_extend(_orig_extend, backend, q_flat, q_flat, q_flat, layer_global, fb_3d)
+            assert len(kv_stores) == 1
+            assert dispatched[-1][0] == "NV" and dispatched[-1][2].shape == (2, 64, 64)
+
+            # 4c) Custom tree mask at q_len=128 (> 64) fails closed with RuntimeError!
+            backend.forward_metadata.max_seq_len_q = 128
+            with pytest.raises(RuntimeError, match="> 64"):
+                around_extend(_orig_extend, backend, q_flat, q_flat, q_flat, layer_global, fb_3d)
+            assert fallback_calls == []
+
+            # 4d) Exercise TRTLLMHAAttnBackend._get_xqa_causal_mask / _slice_xqa_mask / _resolve_native_custom_mask
+            #     directly via AST-extracted method bodies (verifies P1 #2, #3, #4 runtime guards!).
+            import ast
+
+            trt_ast = ast.parse((OVERLAY_DIR / "trtllm_mha_backend.py").read_text(encoding="utf-8"))
+            trt_cls = next(
+                n for n in trt_ast.body if isinstance(n, ast.ClassDef) and n.name == "TRTLLMHAAttnBackend"
+            )
+            wanted = {
+                "_get_xqa_causal_mask",
+                "_default_xqa_causal_masks",
+                "_is_default_xqa_causal_mask",
+                "_resolve_native_custom_mask",
+                "_slice_xqa_mask",
+            }
+            ns: Dict[str, Any] = {"torch": stub_torch, "Optional": Optional}
+            for node in trt_cls.body:
+                if isinstance(node, ast.FunctionDef) and node.name in wanted:
+                    mod_ast = ast.Module(body=[node], type_ignores=[])
+                    exec(compile(mod_ast, "trtllm_mha_backend.py", "exec"), ns)
+
+            class _MaskHost:
+                is_xqa_impl = True
+                device = "cuda:0"
+                speculative_num_draft_tokens = 16
+                _xqa_spec_dec_mask = default_16
+                _xqa_spec_dec_masks = {16: default_16, 64: default_64, 128: default_128}
+                _xqa_spec_dec_max_bs = 49
+                _sm120_nvfp4_attn_mod = nvfp4_attn_mod
+                _get_xqa_causal_mask = ns["_get_xqa_causal_mask"]
+                _default_xqa_causal_masks = ns["_default_xqa_causal_masks"]
+                _is_default_xqa_causal_mask = ns["_is_default_xqa_causal_mask"]
+                _resolve_native_custom_mask = ns["_resolve_native_custom_mask"]
+                _slice_xqa_mask = ns["_slice_xqa_mask"]
+
+            host = _MaskHost()
+            # P1 #3: Passing a 49-row mask with bs=50 MUST fail closed (no silent truncation!).
+            with pytest.raises(RuntimeError, match="batch capacity"):
+                host._slice_xqa_mask(default_128, bs=50, q_len=128, window_left=-1)
+            # P1 #3: Passing a 49-row mask with bs=49 succeeds and returns exact shape.
+            ok_slice = host._slice_xqa_mask(default_128, bs=49, q_len=128, window_left=-1)
+            assert ok_slice.shape == (49, 128, 8)
+            # P0/P1: Non-default custom tree mask to XQA on SWA (window_left >= 0) MUST fail closed!
+            with pytest.raises(RuntimeError, match="sliding-window"):
+                host._slice_xqa_mask(tree_u16, bs=2, q_len=64, window_left=2047)
+            # P1 #2: Direct native fallback validator rejects float16 and mismatched masks!
+            with pytest.raises(ValueError, match="uint16/int16"):
+                host._resolve_native_custom_mask(
+                    stub_torch.zeros((2, 64, 4), dtype=stub_torch.float16, device="cuda:0"),
+                    bs=2,
+                    q_len=64,
+                )
+            # P1 #4: Cache miss during active CUDA graph capture MUST raise RuntimeError!
+            stub_torch.cuda.is_available = lambda: True
+            stub_torch.cuda.is_current_stream_capturing = lambda: True
+            with pytest.raises(RuntimeError, match="CUDA graph capture"):
+                host._get_xqa_causal_mask(256, min_bs=1)
+            with pytest.raises(RuntimeError, match="CUDA graph capture"):
+                host._get_xqa_causal_mask(128, min_bs=50)
+            # Cache hit during capture succeeds cleanly!
+            assert host._get_xqa_causal_mask(128, min_bs=49) is default_128
         finally:
             sys.modules.pop("blackwell_nvfp4.integrations.sglang.attn_hooks", None)
+            sys.modules.pop("blackwell_nvfp4.ops.nvfp4_attn", None)
             for k in extra_mods:
                 if k in saved_extra:
                     sys.modules[k] = saved_extra[k]
                 else:
                     sys.modules.pop(k, None)
+
+    # 5) Static & structural contract checks on trtllm_mha_backend.py, spec_info.py, muse_hybrid_spec.py,
+    #    nvfp4_attn_ops.cu, and scripts/serve.sh for Astra P0/P1/P2 invariants.
+    trtllm_src = (OVERLAY_DIR / "trtllm_mha_backend.py").read_text(encoding="utf-8")
+    spec_src = (OVERLAY_DIR / "spec_info.py").read_text(encoding="utf-8")
+    hybrid_src = (OVERLAY_DIR / "muse_hybrid_spec.py").read_text(encoding="utf-8")
+    ops_cu = (REPO_ROOT / "csrc" / "bindings" / "nvfp4_attn_ops.cu").read_text(encoding="utf-8")
+    serve_sh = (REPO_ROOT / "scripts" / "serve.sh").read_text(encoding="utf-8")
+
+    # P0 #1: trtllm_mha_backend.py checks spec_info.custom_mask and fails closed; hybrid disables stage1_tree in decode mode.
+    assert "spec_custom_mask = getattr(" in trtllm_src
+    assert "TRTLLMHAAttnBackend decode-mode target_verify does not" in trtllm_src
+    assert 'spec_attn_mode == "decode"' in hybrid_src
+    assert "if self.stage1_tree:" in hybrid_src
+
+    # P1 #2: C++ rejects float16/bfloat16 masks (requires kUInt16 or kShort).
+    assert ops_cu.count("cm.scalar_type() == at::kUInt16 || cm.scalar_type() == at::kShort") == 2
+
+    # P1 #3 & #4: trtllm_mha_backend preallocates (32, 48, 64, 128, 256, 512), checks capture miss, and bounds-checks bs.
+    assert "for _stage0_q in (32, 48, 64, 128, 256, 512):" in trtllm_src
+    assert "XQA causal mask cache miss during CUDA graph capture" in trtllm_src
+    assert "XQA mask batch capacity" in trtllm_src
+    assert "FlashInfer XQA does not support custom tree masks on sliding-window layers" in trtllm_src
+
+    # P1 #5: Unified 512 max verify default across spec_info.py and muse_hybrid_spec.py.
+    assert 'os.environ.get("MUSE_TURBO_MAX_VERIFY_TOKENS", "512")' in spec_src
+    assert 'os.environ.get("MUSE_TURBO_MAX_VERIFY_TOKENS", "512")' in hybrid_src
+
+    # P2 #7: serve.sh muse-capacity GPU-specific 32 GB vs 96 GB defaults.
+    assert 'CAPACITY_MAX_TOTAL_TOKENS="${MUSE_CAPACITY_MAX_TOTAL_TOKENS:-131072}"' in serve_sh
+    assert 'elif [ "${PRESET}" = "muse-capacity" ]; then' in serve_sh
+    assert '--swa-full-tokens-ratio "${MUSE_SWA_FULL_TOKENS_RATIO:-0.25}"' in serve_sh
+    assert "--enable-vision" in serve_sh
 
 
 # ---------------------------------------------------------------------------
@@ -1022,6 +1338,8 @@ def test_attn_hooks_custom_mask_resolution_stage0_q64():
         "scripts/serve.sh",
         "Dockerfile",
         "sglang_overlays/python/trtllm_mha_backend.py",
+        "sglang_overlays/python/muse_hybrid_spec.py",
+        "sglang_overlays/python/spec_info.py",
         "tests/test_contract_guards.py",
     ],
 )

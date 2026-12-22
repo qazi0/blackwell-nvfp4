@@ -27,6 +27,7 @@ from ...ops.nvfp4_attn import (
     can_run_bf16_swa_attn,
     can_run_nvfp4_nope_attn,
     nvfp4_nope_attn,
+    resolve_spec_custom_mask,
     warmup_nvfp4_attn,
 )
 from ...workspace import is_sm120_device
@@ -58,52 +59,38 @@ def _scalar_float(val, default: float = 1.0) -> Optional[float]:
     return None
 
 
+def _default_causal_masks(backend) -> tuple:
+    masks = []
+    default_mask = getattr(backend, "_xqa_spec_dec_mask", None)
+    if default_mask is not None:
+        masks.append(default_mask)
+    default_masks = getattr(backend, "_xqa_spec_dec_masks", None)
+    if isinstance(default_masks, dict):
+        for cached in default_masks.values():
+            if cached is not None:
+                masks.append(cached)
+    return tuple(masks)
+
+
 def _resolve_custom_mask(
     backend,
     mask: Optional[torch.Tensor],
     bs: int,
     q_len: int,
-) -> tuple[bool, Optional[torch.Tensor]]:
-    """Resolve a TRTLLM spec-decode mask for SM120a causal or tree kernels.
+) -> Optional[torch.Tensor]:
+    """Validate and resolve a TRTLLM spec-decode mask for SM120a kernels.
 
-    SGLang's default `_xqa_spec_dec_mask` is a lower-triangular causal mask
-    sized for `speculative_num_draft_tokens` (e.g. 16). When Stage-0 suffix
-    verification widens `q_len_per_req` (e.g. 64), passing that smaller tensor
-    fails shape checks even though our kernels apply exact causal masking
-    natively when `custom_mask=None`.
+    Delegates to `resolve_spec_custom_mask` (single source of truth): default
+    SGLang causal masks drop to `None` (exact built-in causal), valid 3D local
+    tree masks pass through sliced to `bs`, and malformed masks raise
+    `ValueError` immediately (fail closed) instead of falling back.
     """
-    if mask is None:
-        return True, None
-    default_mask = getattr(backend, "_xqa_spec_dec_mask", None)
-    if default_mask is not None and mask is default_mask:
-        return True, None
-    default_masks = getattr(backend, "_xqa_spec_dec_masks", None)
-    if isinstance(default_masks, dict):
-        for cached in default_masks.values():
-            if mask is cached:
-                return True, None
-    if not isinstance(mask, torch.Tensor):
-        return False, None
-    if mask.dtype == torch.bool:
-        if (
-            mask.ndim != 3
-            or mask.shape[0] < bs
-            or mask.shape[1] != q_len
-            or mask.shape[2] != q_len
-        ):
-            return False, None
-        return True, mask[:bs]
-    min_words = (q_len + 15) // 16
-    if (
-        mask.ndim != 3
-        or mask.element_size() != 2
-        or mask.shape[0] < bs
-        or mask.shape[1] != q_len
-        or mask.shape[2] < min_words
-        or mask.shape[2] > 4
-    ):
-        return False, None
-    return True, mask[:bs]
+    return resolve_spec_custom_mask(
+        mask,
+        bs=bs,
+        q_len=q_len,
+        default_causal_masks=_default_causal_masks(backend),
+    )
 
 
 def register_attn_hooks() -> None:
@@ -193,41 +180,38 @@ def register_attn_hooks() -> None:
                     )
                 ):
                     bs = int(seq_lens.shape[0])
-                    mask_ok, mask_slice = _resolve_custom_mask(
-                        self, mask, bs, q_len_per_req
+                    mask_slice = _resolve_custom_mask(self, mask, bs, q_len_per_req)
+                    head_dim = int(query.shape[2])
+                    num_q = int(query.shape[1])
+                    num_kv = int(k_c.shape[1])
+                    _log_once(
+                        f"sglang_nvfp4_attn_dispatch_{head_dim}_{num_q}_{num_kv}_{q_len_per_req}",
+                        "Dispatched torch.ops.blackwell_nvfp4.nvfp4_nope_attn in SGLang "
+                        "(D=%d, H_q=%d, H_kv=%d, GQA=%d, q_len=%d, bs=%d, fp8_tc=%s).",
+                        head_dim,
+                        num_q,
+                        num_kv,
+                        num_q // num_kv,
+                        q_len_per_req,
+                        bs,
+                        use_fp8_tc,
                     )
-                    if mask_ok:
-                        head_dim = int(query.shape[2])
-                        num_q = int(query.shape[1])
-                        num_kv = int(k_c.shape[1])
-                        _log_once(
-                            f"sglang_nvfp4_attn_dispatch_{head_dim}_{num_q}_{num_kv}_{q_len_per_req}",
-                            "Dispatched torch.ops.blackwell_nvfp4.nvfp4_nope_attn in SGLang "
-                            "(D=%d, H_q=%d, H_kv=%d, GQA=%d, q_len=%d, bs=%d, fp8_tc=%s).",
-                            head_dim,
-                            num_q,
-                            num_kv,
-                            num_q // num_kv,
-                            q_len_per_req,
-                            bs,
-                            use_fp8_tc,
-                        )
-                        return nvfp4_nope_attn(
-                            query,
-                            (k_c, v_c),
-                            block_tables,
-                            seq_lens,
-                            kv_cache_sf=kv_cache_sf,
-                            q_len_per_req=q_len_per_req,
-                            kv_layout="HND",
-                            bmm1_scale=b1,
-                            bmm2_scale=b2,
-                            causal=True,
-                            custom_mask=mask_slice,
-                            out=out,
-                            max_seq_len_hint=0,
-                            use_fp8_tc=use_fp8_tc,
-                        )
+                    return nvfp4_nope_attn(
+                        query,
+                        (k_c, v_c),
+                        block_tables,
+                        seq_lens,
+                        kv_cache_sf=kv_cache_sf,
+                        q_len_per_req=q_len_per_req,
+                        kv_layout="HND",
+                        bmm1_scale=b1,
+                        bmm2_scale=b2,
+                        causal=True,
+                        custom_mask=mask_slice,
+                        out=out,
+                        max_seq_len_hint=0,
+                        use_fp8_tc=use_fp8_tc,
+                    )
 
                 if (
                     use_bf16_swa_attn
@@ -243,32 +227,29 @@ def register_attn_hooks() -> None:
                     )
                 ):
                     bs = int(seq_lens.shape[0])
-                    mask_ok, mask_slice = _resolve_custom_mask(
-                        self, mask, bs, q_len_per_req
+                    mask_slice = _resolve_custom_mask(self, mask, bs, q_len_per_req)
+                    _log_once(
+                        f"sglang_bf16_swa_dispatch_{q_len_per_req}_{window_left}",
+                        "Dispatched torch.ops.blackwell_nvfp4.bf16_swa_attn in SGLang "
+                        "(q_len=%d, window_left=%d, bs=%d).",
+                        q_len_per_req,
+                        window_left,
+                        bs,
                     )
-                    if mask_ok:
-                        _log_once(
-                            f"sglang_bf16_swa_dispatch_{q_len_per_req}_{window_left}",
-                            "Dispatched torch.ops.blackwell_nvfp4.bf16_swa_attn in SGLang "
-                            "(q_len=%d, window_left=%d, bs=%d).",
-                            q_len_per_req,
-                            window_left,
-                            bs,
-                        )
-                        return bf16_swa_attn(
-                            query,
-                            (k_c, v_c),
-                            block_tables,
-                            seq_lens,
-                            q_len_per_req=q_len_per_req,
-                            window_left=window_left,
-                            kv_layout="HND",
-                            bmm1_scale=b1,
-                            bmm2_scale=b2,
-                            causal=True,
-                            custom_mask=mask_slice,
-                            out=out,
-                        )
+                    return bf16_swa_attn(
+                        query,
+                        (k_c, v_c),
+                        block_tables,
+                        seq_lens,
+                        q_len_per_req=q_len_per_req,
+                        window_left=window_left,
+                        kv_layout="HND",
+                        bmm1_scale=b1,
+                        bmm2_scale=b2,
+                        causal=True,
+                        custom_mask=mask_slice,
+                        out=out,
+                    )
 
         return original_fn(
             self,
@@ -321,7 +302,16 @@ def register_attn_hooks() -> None:
             spec_custom_mask = getattr(getattr(forward_batch, "spec_info", None), "custom_mask", None)
             if (
                 metadata is not None
-                and spec_custom_mask is None
+                and not getattr(metadata, "is_ragged_verify", False)
+                and q_len > 64
+                and spec_custom_mask is not None
+            ):
+                raise RuntimeError(
+                    f"SM120 NVFP4 verify does not support custom tree masks at q_len={q_len} (> 64); "
+                    "disable Stage-1 tree verification (MUSE_TURBO_STAGE1_TREE=0) or use prefill speculative attention mode."
+                )
+            if (
+                metadata is not None
                 and not getattr(metadata, "is_ragged_verify", False)
                 and 1 <= q_len <= 64
             ):
@@ -358,6 +348,15 @@ def register_attn_hooks() -> None:
                             kv_layout="HND",
                         )
                     ):
+                        seq_lens = metadata.cache_seqlens_int32
+                        bs = int(seq_lens.shape[0])
+                        # Validate custom tree mask BEFORE mutating KV cache so invalid/1D
+                        # Eagle masks fail closed cleanly instead of corrupting attention.
+                        mask_slice = (
+                            _resolve_custom_mask(self, spec_custom_mask, bs, q_len)
+                            if spec_custom_mask is not None
+                            else None
+                        )
                         if save_kv_cache and k is not None:
                             self.kv_layers.layer(layer.layer_id).store(
                                 layer,
@@ -371,8 +370,6 @@ def register_attn_hooks() -> None:
                                 v,
                                 *self._kv_write_scales(layer),
                             )
-                        seq_lens = metadata.cache_seqlens_int32
-                        bs = int(seq_lens.shape[0])
                         page_table = self._get_layer_page_table(layer, forward_batch)
                         head_dim = int(q_3d.shape[2])
                         num_q = int(q_3d.shape[1])
@@ -400,7 +397,7 @@ def register_attn_hooks() -> None:
                             bmm1_scale=b1,
                             bmm2_scale=b2,
                             causal=True,
-                            custom_mask=None,
+                            custom_mask=mask_slice,
                             max_seq_len_hint=0,
                             use_fp8_tc=use_fp8_tc,
                         )

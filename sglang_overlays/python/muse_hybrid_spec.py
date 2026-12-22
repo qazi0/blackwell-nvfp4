@@ -69,6 +69,17 @@ class MuseHybridSpecController:
         self.device = worker.device
         self.stage0_suffix = os.environ.get("MUSE_TURBO_STAGE0_SUFFIX", "1") == "1"
         self.stage1_tree = os.environ.get("MUSE_TURBO_STAGE1_TREE", "1") == "1"
+        spec_attn_mode = getattr(
+            getattr(worker, "server_args", None), "speculative_attention_mode", None
+        )
+        if self.stage1_tree and spec_attn_mode == "decode":
+            logger.warning(
+                "Disabling Stage-1 Eagle tree verification because "
+                "speculative_attention_mode=decode (TRTLLMHAAttnBackend) does not "
+                "support flattened 1D Eagle tree masks on hybrid SWA/NVFP4 layers; "
+                "keeping Stage-0 linear suffix and linear DFlash-2 active."
+            )
+            self.stage1_tree = False
         self.tier_c_k128 = os.environ.get("MUSE_TURBO_TIER_C_K128", "1") == "1"
         self.tree_v = int(
             os.environ.get("MUSE_HYBRID_TREE_V")
@@ -289,19 +300,22 @@ class MuseHybridSpecController:
         primary_runner = target_runner.decode_cuda_graph_runner
         if primary_runner is None:
             return
-        try:
-            self.tree_graph_runner = MuseTreeDecodeCudaGraphRunner(
-                target_runner,
-                verify_width=self.tree_v,
-                capture_bs=[b for b in (1, 2) if b <= self.max_bs],
-            )
-        except Exception as e:
-            logger.warning(
-                "MuseTreeDecodeCudaGraphRunner capture failed; falling back to eager V=%d verify: %s",
-                self.tree_v,
-                e,
-                exc_info=True,
-            )
+        if self.stage1_tree:
+            try:
+                self.tree_graph_runner = MuseTreeDecodeCudaGraphRunner(
+                    target_runner,
+                    verify_width=self.tree_v,
+                    capture_bs=[b for b in (1, 2) if b <= self.max_bs],
+                )
+            except Exception as e:
+                logger.warning(
+                    "MuseTreeDecodeCudaGraphRunner capture failed; falling back to eager V=%d verify: %s",
+                    self.tree_v,
+                    e,
+                    exc_info=True,
+                )
+                self.tree_graph_runner = None
+        else:
             self.tree_graph_runner = None
 
         if os.environ.get("MUSE_TURBO_FAST_VERIFY_PLAN", "1") == "1":
@@ -318,7 +332,7 @@ class MuseHybridSpecController:
             except Exception as e:
                 logger.warning("Primary K=16 sync-free plan hook skipped: %s", e)
 
-        if self.direct_tree_mask and self.tree_builder is not None:
+        if self.stage1_tree and self.direct_tree_mask and self.tree_builder is not None:
             # Pre-compile direct Triton mask packer for Global & SWA so first request pays 0 JIT latency.
             try:
                 sw_sz = getattr(target_runner, "sliding_window_size", None)

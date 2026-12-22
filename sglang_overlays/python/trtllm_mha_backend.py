@@ -546,13 +546,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         self._xqa_spec_dec_mask = None
         self._xqa_spec_dec_masks: dict[int, torch.Tensor] = {}
-        self._xqa_spec_dec_max_bs = model_runner.max_running_requests + 1
+        server_args_obj = getattr(model_runner, "server_args", None)
+        self._xqa_spec_dec_max_bs = max(
+            int(getattr(model_runner, "max_running_requests", 1) or 1) + 1,
+            int(getattr(server_args_obj, "cuda_graph_max_bs", 0) or 0) + 1,
+            int(getattr(model_runner, "graph_max_bs", 0) or 0) + 1,
+            int(getattr(model_runner, "max_bs_padded", 0) or 0) + 1,
+        )
         if self.is_xqa_impl and self.speculative_num_draft_tokens:
-            self._xqa_spec_dec_mask = self._get_xqa_causal_mask(
-                self.speculative_num_draft_tokens
-            )
-            # Pre-allocate Stage-0 suffix causal masks before CUDA graph capture.
-            for _stage0_q in (64, 128):
+            draft_len = int(self.speculative_num_draft_tokens)
+            self._xqa_spec_dec_mask = self._get_xqa_causal_mask(draft_len)
+            # Pre-allocate all supported Stage-0/DFlash causal mask widths before CUDA graph capture.
+            for _stage0_q in (32, 48, 64, 128, 256, 512):
                 self._get_xqa_causal_mask(_stage0_q)
         self._prims_ts = self._init_prims_ts(model_runner)
         self._sm120_nvfp4_attn_mod = None
@@ -1950,31 +1955,149 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             v_cache = canonicalize_stride(v_cache)
         return k_cache, v_cache
 
-    def _get_xqa_causal_mask(self, q_len: int) -> Optional[torch.Tensor]:
+    def _get_xqa_causal_mask(
+        self, q_len: int, *, min_bs: int = 0
+    ) -> Optional[torch.Tensor]:
         if not self.is_xqa_impl or q_len <= 1:
             return None
+        q_len = int(q_len)
+        req_bs = int(min_bs)
         cached = self._xqa_spec_dec_masks.get(q_len)
-        if cached is not None:
+        if cached is not None and cached.shape[0] >= req_bs:
             return cached
-        max_bs = self._xqa_spec_dec_max_bs
+        if (
+            hasattr(torch, "cuda")
+            and callable(getattr(torch.cuda, "is_current_stream_capturing", None))
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError(
+                f"XQA causal mask cache miss during CUDA graph capture for "
+                f"q_len={q_len}, min_bs={req_bs} "
+                f"(cached_bs={cached.shape[0] if cached is not None else 0})."
+            )
+        target_bs = max(int(self._xqa_spec_dec_max_bs), req_bs)
+        self._xqa_spec_dec_max_bs = target_bs
         words_per_row = (q_len + 31) // 32 * 2
         row = torch.arange(q_len, dtype=torch.int32)[:, None]
         word = torch.arange(words_per_row, dtype=torch.int32)[None, :]
         bits = (row + 1 - 16 * word).clamp(0, 16)
         mask = ((1 << bits) - 1).to(torch.uint16)
-        tensor = mask.unsqueeze(0).expand(max_bs, -1, -1).contiguous().to(self.device)
+        tensor = mask.unsqueeze(0).expand(target_bs, -1, -1).contiguous().to(self.device)
         self._xqa_spec_dec_masks[q_len] = tensor
+        if (
+            self.speculative_num_draft_tokens
+            and q_len == int(self.speculative_num_draft_tokens)
+        ):
+            self._xqa_spec_dec_mask = tensor
         return tensor
+
+    def _default_xqa_causal_masks(self) -> tuple:
+        masks = []
+        if self._xqa_spec_dec_mask is not None:
+            masks.append(self._xqa_spec_dec_mask)
+        for cached in self._xqa_spec_dec_masks.values():
+            if cached is not None:
+                masks.append(cached)
+        return tuple(masks)
 
     def _is_default_xqa_causal_mask(self, mask: Optional[torch.Tensor]) -> bool:
         if mask is None:
             return True
-        if self._xqa_spec_dec_mask is not None and mask is self._xqa_spec_dec_mask:
-            return True
-        for cached in self._xqa_spec_dec_masks.values():
+        for cached in self._default_xqa_causal_masks():
             if mask is cached:
                 return True
         return False
+
+    def _resolve_native_custom_mask(
+        self, mask: Optional[torch.Tensor], bs: int, q_len: int
+    ) -> Optional[torch.Tensor]:
+        resolver = (
+            getattr(self._sm120_nvfp4_attn_mod, "resolve_spec_custom_mask", None)
+            if self._sm120_nvfp4_attn_mod is not None
+            else None
+        )
+        if callable(resolver):
+            return resolver(
+                mask,
+                bs=bs,
+                q_len=q_len,
+                default_causal_masks=self._default_xqa_causal_masks(),
+            )
+        if self._is_default_xqa_causal_mask(mask):
+            return None
+        if not isinstance(mask, torch.Tensor) or mask.ndim != 3:
+            raise ValueError(
+                f"custom_mask must be a 3D tensor [>=B, q_len, q_len|words], "
+                f"got {type(mask).__name__}"
+                + (f" shape={tuple(mask.shape)}" if isinstance(mask, torch.Tensor) else "")
+            )
+        if mask.shape[0] < bs or mask.shape[1] != q_len:
+            raise ValueError(
+                f"custom_mask shape {tuple(mask.shape)} incompatible with bs={bs}, q_len={q_len}"
+            )
+        if mask.dtype == torch.bool:
+            if mask.shape[2] != q_len:
+                raise ValueError(
+                    f"bool custom_mask must have shape [>=B, {q_len}, {q_len}], got {tuple(mask.shape)}"
+                )
+            return mask[:bs]
+        allowed_int16 = tuple(
+            dt for name in ("uint16", "int16") if (dt := getattr(torch, name, None)) is not None
+        )
+        if mask.dtype not in allowed_int16:
+            raise ValueError(
+                f"packed custom_mask must be uint16/int16 (or bool), got dtype={mask.dtype}"
+            )
+        min_words = (q_len + 15) // 16
+        if mask.shape[2] < min_words or mask.shape[2] > 4:
+            raise ValueError(
+                f"packed custom_mask words_per_row must be in [{min_words}, 4] for q_len={q_len}, "
+                f"got {mask.shape[2]}"
+            )
+        return mask[:bs]
+
+    def _slice_xqa_mask(
+        self,
+        mask: Optional[torch.Tensor],
+        *,
+        bs: int,
+        q_len: int,
+        window_left: int,
+    ) -> Optional[torch.Tensor]:
+        if mask is None:
+            return None
+        if not isinstance(mask, torch.Tensor) or mask.ndim != 3:
+            raise ValueError(
+                f"XQA mask must be 3D [>=B, q_len, words_per_row], got "
+                f"{tuple(mask.shape) if isinstance(mask, torch.Tensor) else type(mask).__name__}"
+            )
+        if mask.shape[0] < bs:
+            raise RuntimeError(
+                f"XQA mask batch capacity {mask.shape[0]} < required bs={bs} for q_len={q_len}"
+            )
+        if mask.shape[1] != q_len:
+            raise ValueError(
+                f"XQA mask q_len {mask.shape[1]} != required q_len={q_len}"
+            )
+        allowed_int16 = tuple(
+            dt for name in ("uint16", "int16") if (dt := getattr(torch, name, None)) is not None
+        )
+        if mask.dtype not in allowed_int16:
+            raise ValueError(
+                f"XQA mask must be uint16/int16, got dtype={mask.dtype}"
+            )
+        min_words = (q_len + 31) // 32 * 2
+        if mask.shape[2] < min_words:
+            raise ValueError(
+                f"XQA mask words_per_row {mask.shape[2]} < required {min_words} for q_len={q_len}"
+            )
+        if window_left >= 0 and not self._is_default_xqa_causal_mask(mask):
+            raise RuntimeError(
+                "FlashInfer XQA does not support custom tree masks on sliding-window layers; "
+                "use native bf16_swa_attn (q_len <= 64) or prefill speculative attention mode."
+            )
+        return mask[:bs]
 
     def _get_nvfp4_bmm_scales(self, layer: RadixAttention) -> tuple[float, float]:
         assert self.is_nvfp4_kvcache
@@ -2006,11 +2129,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
 
         def run_group(group_query, group_block_tables, group_seq_lens, group_out=None):
+            group_bs = int(group_seq_lens.shape[0])
             kwargs = {}
             if q_len_per_req != 1:
                 kwargs["q_len_per_req"] = q_len_per_req
-            if mask is not None:
-                kwargs["mask"] = mask[: group_seq_lens.shape[0]]
             with self._full_attn_kv_split_scope(
                 window_left=window_left,
                 batch_size=group_query.shape[0] // q_len_per_req,  # as FlashInfer
@@ -2031,10 +2153,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                             kv_layout="HND",
                         )
                     ):
-                        custom_mask_arg = (
-                            None
-                            if self._is_default_xqa_causal_mask(mask)
-                            else mask[: group_seq_lens.shape[0]]
+                        custom_mask_arg = self._resolve_native_custom_mask(
+                            mask, group_bs, q_len_per_req
                         )
                         return self._sm120_nvfp4_attn_mod.nvfp4_nope_attn(
                             group_query,
@@ -2063,6 +2183,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         kv_cache_sf[0].view(torch.uint8),
                         kv_cache_sf[1].view(torch.uint8),
                     )
+                    xqa_mask = self._slice_xqa_mask(
+                        mask,
+                        bs=group_bs,
+                        q_len=q_len_per_req,
+                        window_left=window_left,
+                    )
                     return flashinfer.decode.xqa_batch_decode_with_kv_cache(
                         query=group_query,
                         kv_cache=kv_u8,
@@ -2077,11 +2203,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         sinks=sinks,
                         kv_layout="HND",
                         q_len_per_req=q_len_per_req,
-                        mask=(
-                            mask[: group_seq_lens.shape[0]]
-                            if mask is not None
-                            else None
-                        ),
+                        mask=xqa_mask,
                         kv_cache_sf=sf_u8,
                     )
                 if (
@@ -2103,10 +2225,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         kv_layout="HND",
                     )
                 ):
-                    custom_mask_arg = (
-                        None
-                        if self._is_default_xqa_causal_mask(mask)
-                        else mask[: group_seq_lens.shape[0]]
+                    custom_mask_arg = self._resolve_native_custom_mask(
+                        mask, group_bs, q_len_per_req
                     )
                     return self._sm120_nvfp4_attn_mod.bf16_swa_attn(
                         group_query,
@@ -2122,6 +2242,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         custom_mask=custom_mask_arg,
                         workspace_buffer=self.workspace_buffer[_XQA_SEMAPHORE_BYTES:],
                         out=group_out,
+                    )
+                if mask is not None:
+                    kwargs["mask"] = self._slice_xqa_mask(
+                        mask,
+                        bs=group_bs,
+                        q_len=q_len_per_req,
+                        window_left=window_left,
                     )
                 return flashinfer.decode.trtllm_batch_decode_with_kv_cache(
                     query=group_query,
@@ -2585,11 +2712,41 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
                 )
             else:
-                mask = (
-                    self._get_xqa_causal_mask(self.forward_metadata.max_seq_len_q)
-                    if self.forward_metadata.max_seq_len_q > 1
-                    else None
+                q_len_verify = int(self.forward_metadata.max_seq_len_q)
+                bs_verify = int(self.forward_metadata.cache_seqlens_int32.shape[0])
+                spec_custom_mask = getattr(
+                    getattr(forward_batch, "spec_info", None), "custom_mask", None
                 )
+                if spec_custom_mask is not None:
+                    # Never replace a genuine tree mask with a causal mask. Only 3D
+                    # local tree masks ([>=B, q_len, q_len|words], q_len <= 64) are
+                    # supported on SM120 decode-mode verify; fail closed on 1D Eagle
+                    # masks or wider widths.
+                    if q_len_verify > 64:
+                        raise RuntimeError(
+                            f"TRTLLMHAAttnBackend decode-mode target_verify does not "
+                            f"support custom tree masks for q_len={q_len_verify} (> 64); "
+                            "disable Stage-1 tree verification (MUSE_TURBO_STAGE1_TREE=0) "
+                            "or use prefill speculative attention mode."
+                        )
+                    try:
+                        self._resolve_native_custom_mask(
+                            spec_custom_mask, bs_verify, q_len_verify
+                        )
+                    except ValueError as exc:
+                        raise RuntimeError(
+                            "TRTLLMHAAttnBackend decode-mode target_verify does not "
+                            f"support spec_info.custom_mask ({exc}); disable Stage-1 "
+                            "tree verification (MUSE_TURBO_STAGE1_TREE=0) or use "
+                            "prefill speculative attention mode."
+                        ) from exc
+                    mask = spec_custom_mask
+                else:
+                    mask = (
+                        self._get_xqa_causal_mask(q_len_verify, min_bs=bs_verify)
+                        if q_len_verify > 1
+                        else None
+                    )
                 o = self._run_fixed_q_len_decode(
                     q,
                     kv_cache,
@@ -2602,7 +2759,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     out=native_out,
                     out_dtype=(None if uses_trtllm_gen_fp4_extend else self.q_data_type),
                     kv_cache_sf=kv_cache_block_scales,
-                    q_len_per_req=self.forward_metadata.max_seq_len_q,
+                    q_len_per_req=q_len_verify,
                     mask=mask,
                 )
         elif self.use_fmha_v2 and not cp_active:

@@ -256,6 +256,67 @@ def warmup_nvfp4_attn(device: Optional[Union[torch.device, str, int]] = None) ->
     return True
 
 
+def _allowed_packed_mask_dtypes() -> Tuple[torch.dtype, ...]:
+    dtypes = []
+    for name in ("uint16", "int16"):
+        dt = getattr(torch, name, None)
+        if dt is not None:
+            dtypes.append(dt)
+    return tuple(dtypes)
+
+
+def resolve_spec_custom_mask(
+    mask: Optional[torch.Tensor],
+    *,
+    bs: int,
+    q_len: int,
+    default_causal_masks: Tuple[Any, ...] = (),
+) -> Optional[torch.Tensor]:
+    """Validate and resolve a speculative custom mask for SM120a attention kernels.
+
+    Returns ``None`` when ``mask`` is absent or is one of SGLang's default
+    lower-triangular causal masks (allowing our kernels to apply exact causal
+    masking natively without reading mask memory).
+
+    For any non-default custom mask, validates strictly and raises ``ValueError``
+    on malformed dtypes (such as ``float16``/``bfloat16``), non-3D shapes (such
+    as flattened 1D Eagle masks), insufficient batch rows, or width mismatches so
+    invalid masks fail closed instead of falling back or corrupting attention.
+    """
+    if mask is None:
+        return None
+    for cached in default_causal_masks:
+        if cached is not None and mask is cached:
+            return None
+    if not isinstance(mask, torch.Tensor):
+        raise ValueError(f"custom_mask must be a torch.Tensor, got {type(mask).__name__}")
+    if mask.ndim != 3:
+        raise ValueError(
+            f"custom_mask must be 3D [>=B, q_len, q_len|words], got shape {tuple(mask.shape)}"
+        )
+    if mask.shape[0] < bs or mask.shape[1] != q_len:
+        raise ValueError(
+            f"custom_mask shape {tuple(mask.shape)} incompatible with bs={bs}, q_len={q_len}"
+        )
+    if mask.dtype == torch.bool:
+        if mask.shape[2] != q_len:
+            raise ValueError(
+                f"bool custom_mask must have shape [>=B, {q_len}, {q_len}], got {tuple(mask.shape)}"
+            )
+        return mask[:bs]
+    if mask.dtype not in _allowed_packed_mask_dtypes():
+        raise ValueError(
+            f"packed custom_mask must be uint16/int16 (or bool), got dtype={mask.dtype}"
+        )
+    min_words = (q_len + 15) // 16
+    if mask.shape[2] < min_words or mask.shape[2] > 4:
+        raise ValueError(
+            f"packed custom_mask words_per_row must be in [{min_words}, 4] for q_len={q_len}, "
+            f"got {mask.shape[2]}"
+        )
+    return mask[:bs]
+
+
 def pack_bool_tree_mask_to_u16(local_mask: torch.Tensor) -> torch.Tensor:
     """Convert a [B, q_len, q_len] bool mask into XQA-compatible [B, q_len, words] uint16 bitmask."""
     if local_mask.ndim != 3 or local_mask.shape[1] != local_mask.shape[2]:
@@ -362,10 +423,13 @@ def nvfp4_nope_attn(
 
     mask_u16: Optional[torch.Tensor] = None
     if custom_mask is not None:
-        if custom_mask.dtype == torch.bool:
-            mask_u16 = pack_bool_tree_mask_to_u16(custom_mask)
-        else:
-            mask_u16 = custom_mask if custom_mask.is_contiguous() else custom_mask.contiguous()
+        bs = int(seq_lens.shape[0])
+        validated = resolve_spec_custom_mask(custom_mask, bs=bs, q_len=int(q_len_per_req))
+        if validated is not None:
+            if validated.dtype == torch.bool:
+                mask_u16 = pack_bool_tree_mask_to_u16(validated)
+            else:
+                mask_u16 = validated if validated.is_contiguous() else validated.contiguous()
 
     ws = workspace_buffer if workspace_buffer is not None else get_nvfp4_attn_workspace(q_c.device)
     if out is None:
@@ -473,10 +537,13 @@ def bf16_swa_attn(
 
     mask_u16: Optional[torch.Tensor] = None
     if custom_mask is not None:
-        if custom_mask.dtype == torch.bool:
-            mask_u16 = pack_bool_tree_mask_to_u16(custom_mask)
-        else:
-            mask_u16 = custom_mask if custom_mask.is_contiguous() else custom_mask.contiguous()
+        bs = int(seq_lens.shape[0])
+        validated = resolve_spec_custom_mask(custom_mask, bs=bs, q_len=int(q_len_per_req))
+        if validated is not None:
+            if validated.dtype == torch.bool:
+                mask_u16 = pack_bool_tree_mask_to_u16(validated)
+            else:
+                mask_u16 = validated if validated.is_contiguous() else validated.contiguous()
 
     ws = workspace_buffer if workspace_buffer is not None else get_nvfp4_attn_workspace(q_c.device)
     if out is None:

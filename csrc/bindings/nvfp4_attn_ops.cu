@@ -225,9 +225,11 @@ void nvfp4_nope_attn_cuda(
     const at::Tensor& cm = *custom_mask;
     check_same_cuda_device(cm, dev_idx, "custom_mask");
     const int64_t min_mask_words = (q_len + 15) / 16;
+    const bool is_u16_or_i16 =
+        cm.scalar_type() == at::kUInt16 || cm.scalar_type() == at::kShort;
     TORCH_CHECK(cm.is_contiguous() && cm.dim() == 3 &&
-                    cm.element_size() == 2 && cm.size(0) >= batch_size && cm.size(1) == q_len,
-                "custom_mask must be contiguous 16-bit [>=B, q_len, words_per_row]");
+                    is_u16_or_i16 && cm.size(0) >= batch_size && cm.size(1) == q_len,
+                "custom_mask must be contiguous 16-bit integer [>=B, q_len, words_per_row]");
     TORCH_CHECK(cm.size(2) >= min_mask_words && cm.size(2) <= 4,
                 "custom_mask words_per_row must be in [", min_mask_words, ", 4] for q_len=", q_len,
                 ", got ", cm.size(2));
@@ -382,9 +384,11 @@ void bf16_swa_attn_cuda(
     const at::Tensor& cm = *custom_mask;
     check_same_cuda_device(cm, dev_idx, "custom_mask");
     const int64_t min_mask_words = (q_len + 15) / 16;
+    const bool is_u16_or_i16 =
+        cm.scalar_type() == at::kUInt16 || cm.scalar_type() == at::kShort;
     TORCH_CHECK(cm.is_contiguous() && cm.dim() == 3 &&
-                    cm.element_size() == 2 && cm.size(0) >= batch_size && cm.size(1) == q_len,
-                "custom_mask must be contiguous 16-bit [>=B, q_len, words_per_row]");
+                    is_u16_or_i16 && cm.size(0) >= batch_size && cm.size(1) == q_len,
+                "custom_mask must be contiguous 16-bit integer [>=B, q_len, words_per_row]");
     TORCH_CHECK(cm.size(2) >= min_mask_words && cm.size(2) <= 4,
                 "custom_mask words_per_row must be in [", min_mask_words, ", 4] for q_len=", q_len,
                 ", got ", cm.size(2));
