@@ -976,6 +976,7 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
       - P2 #7: serve.sh muse-capacity uses GPU-specific 32 GB vs 96 GB defaults.
     """
     with _patched_torch_and_sglang(use_stub_torch=True) as stub_torch:
+        saved_nvfp4_mod = sys.modules.get("blackwell_nvfp4.ops.nvfp4_attn")
         nvfp4_attn_mod = _load_module_from_path(
             "blackwell_nvfp4.ops.nvfp4_attn",
             PYTHON_SRC / "blackwell_nvfp4" / "ops" / "nvfp4_attn.py",
@@ -1021,7 +1022,6 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
         extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].is_cp_active = lambda *a, **k: False
         extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].window_write_locs = lambda *a, **k: None
 
-        saved_nvfp4_mod = sys.modules.get("blackwell_nvfp4.ops.nvfp4_attn")
         saved_extra = {k: sys.modules[k] for k in extra_mods if k in sys.modules}
         sys.modules.update(extra_mods)
         try:

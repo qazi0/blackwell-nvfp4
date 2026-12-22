@@ -2562,16 +2562,29 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     "tree verification (MUSE_TURBO_STAGE1_TREE=0) or use "
                     "prefill speculative attention mode."
                 ) from exc
+            attention_sink_check = kwargs.get("sinks", None)
             if layer.sliding_window_size >= 0 and (
                 not self.is_xqa_impl
                 or not self._sm120_bf16_swa_attn
                 or self._sm120_nvfp4_attn_mod is None
                 or q_len_check < 5
+                or attention_sink_check is not None
             ):
                 raise RuntimeError(
                     "TRTLLMHAAttnBackend decode-mode SWA verify does not support "
                     f"custom tree masks for q_len={q_len_check}; use native "
-                    "bf16_swa_attn (q_len in [5, 64]) or prefill speculative attention mode."
+                    "bf16_swa_attn (q_len in [5, 64], sinks=None) or prefill speculative attention mode."
+                )
+            if layer.sliding_window_size < 0 and (
+                not self.is_xqa_impl
+                or self._sm120_nvfp4_attn_mod is None
+                or attention_sink_check is not None
+            ):
+                self._slice_xqa_mask(
+                    spec_custom_mask,
+                    bs=bs_check,
+                    q_len=q_len_check,
+                    window_left=layer.sliding_window_size,
                 )
 
         # The fused path writes rank-local K/V directly to cache. CP needs
