@@ -10,6 +10,7 @@ variables:
   - `BLACKWELL_NVFP4_W4A16=1` (W4A16 Swap-AB small-M linear & postnorm path)
   - `BLACKWELL_NVFP4_DROP_MARLIN=1` (skip Marlin repacking on fully covered W4A16 layers)
   - `BLACKWELL_NVFP4_HYBRID_SPEC=1` (register `MUSE_HYBRID` speculative algorithm)
+  - `BLACKWELL_NVFP4_SGLANG_SUFFIX=1` (256K C++20 suffix + zero-regression miss bypass on NGRAM)
 """
 
 from __future__ import annotations
@@ -44,16 +45,23 @@ def register() -> None:
 
     # Defer SM120 GPU capability checks to worker-side weight loading so
     # load_plugins() in the parent HTTP server never initializes CUDA pre-fork.
+    from .attn_hooks import register_attn_hooks
     from .linear_hooks import register_linear_hooks
     from .mlp_hooks import register_mlp_hooks
 
     register_linear_hooks()
     register_mlp_hooks()
+    register_attn_hooks()
 
     if _env_flag("BLACKWELL_NVFP4_HYBRID_SPEC", "1"):
         from .hybrid_spec import register_hybrid_spec_algorithm
 
         register_hybrid_spec_algorithm()
+
+    if _env_flag("BLACKWELL_NVFP4_SGLANG_SUFFIX", "1"):
+        from .suffix_hooks import register_suffix_hooks
+
+        register_suffix_hooks()
 
     _REGISTERED = True
     logger.info("[blackwell-nvfp4] Registered SGLang SM120a plugin hooks.")

@@ -240,6 +240,38 @@ def register_all_fake_impls() -> None:
         torch._check(tokens_cpu.device.type == "cpu", lambda: "tokens_cpu must be on CPU")
         torch._check(not tokens_cpu.is_floating_point(), lambda: "tokens_cpu must be integer tensor")
 
+    def _fake_suffix_store_seed_shadow(
+        store_id: int, req_key: int, shadow_tokens_cpu: torch.Tensor
+    ) -> None:
+        torch._check(
+            shadow_tokens_cpu.device.type == "cpu",
+            lambda: "shadow_tokens_cpu must be on CPU",
+        )
+        torch._check(
+            not shadow_tokens_cpu.is_floating_point(),
+            lambda: "shadow_tokens_cpu must be integer tensor",
+        )
+
+    def _fake_suffix_store_configure_markers(
+        store_id: int,
+        json_open_flat_cpu: torch.Tensor,
+        json_open_lens_cpu: torch.Tensor,
+        divider_flat_cpu: torch.Tensor,
+        divider_lens_cpu: torch.Tensor,
+        newline_ids_cpu: torch.Tensor,
+        newline_pairs_cpu: torch.Tensor,
+    ) -> None:
+        for t in (
+            json_open_flat_cpu,
+            json_open_lens_cpu,
+            divider_flat_cpu,
+            divider_lens_cpu,
+            newline_ids_cpu,
+            newline_pairs_cpu,
+        ):
+            torch._check(t.device.type == "cpu", lambda: "marker tensors must be on CPU")
+            torch._check(not t.is_floating_point(), lambda: "marker tensors must be integer")
+
     def _fake_suffix_store_append(store_id: int, req_key: int, tokens_cpu: torch.Tensor) -> None:
         torch._check(tokens_cpu.device.type == "cpu", lambda: "tokens_cpu must be on CPU")
         torch._check(not tokens_cpu.is_floating_point(), lambda: "tokens_cpu must be integer tensor")
@@ -406,6 +438,8 @@ def register_all_fake_impls() -> None:
         ("w4a16_gemm_postnorm_res", _fake_w4a16_gemm_postnorm_res),
         ("extract_dflash_tree", _fake_extract_dflash_tree),
         ("suffix_store_seed", _fake_suffix_store_seed),
+        ("suffix_store_seed_shadow", _fake_suffix_store_seed_shadow),
+        ("suffix_store_configure_markers", _fake_suffix_store_configure_markers),
         ("suffix_store_append", _fake_suffix_store_append),
         ("suffix_store_match_batch", _fake_suffix_store_match_batch),
         ("suffix_store_sync_and_match_batch", _fake_suffix_store_sync_and_match_batch),

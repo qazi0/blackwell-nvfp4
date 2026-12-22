@@ -1,0 +1,143 @@
+{
+  "timestamp": "2026-12-22T15:17:11Z",
+  "phase": "phase6_post_audit_clean_wheel_aot_certification",
+  "gpu_index": 1,
+  "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "power_limit_w": 600.0,
+  "wheel_filename": "blackwell_nvfp4-0.2.0-cp311-abi3-linux_x86_64.whl",
+  "wheel_size_bytes": 1288912,
+  "wheel_sha256": "6bca470d4b7a06e3b664a3cb06608e7b20ee1fa7025e95fcca023779c3b719fb",
+  "license": "MITNC-1.0",
+  "mitnc_in_metadata": true,
+  "mitnc_in_license": true,
+  "zip_entries": 30,
+  "macos_meta_entries": 0,
+  "so_entries": [
+    "blackwell_nvfp4/_C.abi3.so"
+  ],
+  "csrc_mounted": false,
+  "csrc_dir_env": "/nonexistent",
+  "aot_op_count": 38,
+  "fake_op_count": 31,
+  "composite_op_count": 7,
+  "aot_ops": [
+    "bf16_swa_attn",
+    "bf16_to_fp4_quant",
+    "extract_dflash_tree",
+    "fused_gate_up_swiglu_fp4",
+    "fused_rmsnorm_fp4_quant",
+    "has_cuda_kernels",
+    "init_carveouts",
+    "init_nvfp4_attn_carveouts",
+    "nvfp4_nope_attn",
+    "quant_bf16_to_fp8_1x128",
+    "suffix_store_append",
+    "suffix_store_configure_markers",
+    "suffix_store_create",
+    "suffix_store_destroy",
+    "suffix_store_erase",
+    "suffix_store_match_batch",
+    "suffix_store_record_outcome",
+    "suffix_store_seed",
+    "suffix_store_seed_shadow",
+    "suffix_store_sync_and_match_batch",
+    "w4a16_gate_up_swiglu",
+    "w4a16_gate_up_swiglu_linear",
+    "w4a16_gemm",
+    "w4a16_gemm_postnorm_res",
+    "w4a16_gemm_rmsnorm",
+    "w4a16_linear",
+    "w4a16_linear_postnorm_res",
+    "w4a16_linear_rmsnorm",
+    "w4a16_rmsnorm_gemm",
+    "w4a16_rmsnorm_linear",
+    "w4a4_gemm",
+    "w4a4_gemm_postnorm_res",
+    "w4a4_gemm_res",
+    "w4a4_linear",
+    "w4a4_mlp_postnorm",
+    "w4a4_mlp_prenorm",
+    "w4a8_gemm_1x128",
+    "w4a8_linear"
+  ],
+  "composite_ops": [
+    "has_cuda_kernels",
+    "init_carveouts",
+    "init_nvfp4_attn_carveouts",
+    "suffix_store_create",
+    "suffix_store_destroy",
+    "suffix_store_erase",
+    "suffix_store_record_outcome"
+  ],
+  "gate1_sglang_py312": {
+    "image": "lmsysorg/sglang:dev-cu13-muse-glimmer-15",
+    "python": "3.12.16",
+    "torch": "2.15.0+cu134",
+    "cuda": "13.4",
+    "c_so_path": "/opt/sglang/lib/python3.12/site-packages/blackwell_nvfp4/_C.abi3.so",
+    "zero_source_gpu": {
+      "csrc_mounted": false,
+      "csrc_dir_env": "/nonexistent",
+      "suites": [
+        "tests/test_opcheck.py",
+        "tests/test_cuda_graphs.py",
+        "tests/test_numerical_parity.py",
+        "tests/test_suffix_matcher.py",
+        "tests/test_nvfp4_nope_attn.py"
+      ],
+      "passed": 250,
+      "failed": 0,
+      "skipped": 0,
+      "duration_s": 15.06
+    },
+    "contract_and_validator_suites": {
+      "csrc_dir_env": "/nonexistent",
+      "suites": [
+        "tests/test_contract_guards.py",
+        "tests/test_benchmark_validators.py"
+      ],
+      "passed": 57,
+      "failed": 0,
+      "skipped": 0,
+      "duration_s": 3.67
+    },
+    "total_passed": 307,
+    "total_failed": 0,
+    "total_skipped": 0,
+    "total_duration_s": 18.73
+  },
+  "gate2_vllm_py314": {
+    "image": "vllm/vllm-openai:muse-glimmer-15-x86_64-cu130",
+    "same_wheel_zero_rebuild": true,
+    "python": "3.14.11",
+    "torch": "2.14.0+cu130",
+    "cuda": "13.0",
+    "vllm": "0.36.0rc1.dev265+g07131eeac",
+    "c_so_path": "/usr/local/lib/python3.14/dist-packages/blackwell_nvfp4/_C.abi3.so",
+    "csrc_mounted": false,
+    "csrc_dir_env": "/nonexistent",
+    "vllm_ops_verified": [
+      "vllm_w4a4_linear",
+      "vllm_w4a4_prequant_linear",
+      "vllm_w4a16_linear"
+    ],
+    "smoke_checks": {
+      "frontend_neutral_vllm_rs": true,
+      "encoder_skip_helper": true,
+      "nvfp4_nope_attn_sm120": true,
+      "suffix_shadow_and_typed_keys": true,
+      "triton_anchor_cursor_reduced_k_zero_oob": true
+    },
+    "suites": [
+      "tests/test_vllm_compile_thresholds.py"
+    ],
+    "passed": 4,
+    "failed": 0,
+    "skipped": 0,
+    "duration_s": 24.56
+  },
+  "combined_passed": 311,
+  "combined_failed": 0,
+  "combined_skipped": 0,
+  "zero_source_combined_passed": 254
+}

@@ -702,13 +702,13 @@ class Qwen2ForCausalLM(nn.Module):
             filter_pp_weights,
         )
 
-        # 1. PP layer filter — drop layers outside this rank's range.
+        # 1. PP layer filter: drop layers outside this rank's range.
         if hasattr(self.model, "start_layer"):
             weights = filter_pp_weights(
                 weights, self.model.start_layer, self.model.end_layer
             )
 
-        # 2. Tied embeddings — skip lm_head from walker; we copy from
+        # 2. Tied embeddings: skip lm_head from walker; we copy from
         #    embed_tokens after loading completes.
         skip_prefixes = []
         if self.config.tie_word_embeddings:

@@ -1,0 +1,185 @@
+{
+  "timestamp": "2026-12-21T19:46:46Z",
+  "host": "745faa3cfa18",
+  "cpu": "x86_64",
+  "wheel_sha256": "0dfb581e0f791bd60da20a0b4ebbcee5ba44db44f0345bc3ec921150dd27a98b",
+  "c_so_path": "/opt/sglang/lib/python3.12/site-packages/blackwell_nvfp4/_C.abi3.so",
+  "csrc_dir_env": "/nonexistent",
+  "csrc_mounted": false,
+  "aot_op_count": 28,
+  "aot_ops": [
+    "bf16_to_fp4_quant",
+    "extract_dflash_tree",
+    "fused_gate_up_swiglu_fp4",
+    "fused_rmsnorm_fp4_quant",
+    "nvfp4_nope_attn",
+    "quant_bf16_to_fp8_1x128",
+    "suffix_store_append",
+    "suffix_store_match_batch",
+    "suffix_store_seed",
+    "suffix_store_sync_and_match_batch",
+    "w4a16_gate_up_swiglu",
+    "w4a16_gate_up_swiglu_linear",
+    "w4a16_gemm",
+    "w4a16_gemm_postnorm_res",
+    "w4a16_gemm_rmsnorm",
+    "w4a16_linear",
+    "w4a16_linear_postnorm_res",
+    "w4a16_linear_rmsnorm",
+    "w4a16_rmsnorm_gemm",
+    "w4a16_rmsnorm_linear",
+    "w4a4_gemm",
+    "w4a4_gemm_postnorm_res",
+    "w4a4_gemm_res",
+    "w4a4_linear",
+    "w4a4_mlp_postnorm",
+    "w4a4_mlp_prenorm",
+    "w4a8_gemm_1x128",
+    "w4a8_linear"
+  ],
+  "clean_wheel_pytest": {
+    "suites": [
+      "tests/test_opcheck.py",
+      "tests/test_cuda_graphs.py",
+      "tests/test_numerical_parity.py",
+      "tests/test_suffix_matcher.py",
+      "tests/test_nvfp4_nope_attn.py"
+    ],
+    "passed": 105,
+    "failed": 0,
+    "duration_s": 15.81
+  },
+  "suffix_benchmarks": {
+    "64k": {
+      "torch": {
+        "resolved_backend": "torch",
+        "prompt_len": 65536,
+        "seed_cold_ms": 1.782,
+        "seed_med_ms": 0.592,
+        "seed_min_ms": 0.567,
+        "sync_and_match_us_per_step": 5.475
+      },
+      "ctypes": {
+        "resolved_backend": "ctypes",
+        "prompt_len": 65536,
+        "seed_cold_ms": 0.713,
+        "seed_med_ms": 0.644,
+        "seed_min_ms": 0.625,
+        "sync_and_match_us_per_step": 14.973
+      },
+      "python": {
+        "resolved_backend": "python",
+        "prompt_len": 65536,
+        "seed_cold_ms": 124.338,
+        "seed_med_ms": 112.584,
+        "seed_min_ms": 26.477,
+        "sync_and_match_us_per_step": 11.487
+      },
+      "speedups": {
+        "torch_vs_py_seed_med_x": 190.18,
+        "torch_vs_py_step_x": 2.1,
+        "ctypes_vs_py_step_x": 0.77
+      }
+    },
+    "256k": {
+      "torch": {
+        "resolved_backend": "torch",
+        "prompt_len": 262144,
+        "seed_cold_ms": 7.66,
+        "seed_med_ms": 2.902,
+        "seed_min_ms": 2.754,
+        "sync_and_match_us_per_step": 5.402
+      },
+      "ctypes": {
+        "resolved_backend": "ctypes",
+        "prompt_len": 262144,
+        "seed_cold_ms": 2.999,
+        "seed_med_ms": 2.94,
+        "seed_min_ms": 2.732,
+        "sync_and_match_us_per_step": 14.909
+      },
+      "python": {
+        "resolved_backend": "python",
+        "prompt_len": 262144,
+        "seed_cold_ms": 342.136,
+        "seed_med_ms": 356.028,
+        "seed_min_ms": 342.136,
+        "sync_and_match_us_per_step": 10.366
+      },
+      "speedups": {
+        "torch_vs_py_seed_med_x": 122.68,
+        "torch_vs_py_step_x": 1.92,
+        "ctypes_vs_py_step_x": 0.7
+      }
+    }
+  },
+  "cuda_graph_hit_rates": {
+    "armA_t4b0_full_session": {
+      "init": "MuseHybridSpecController initialized: stage0=True suffix_backend=torch stage1_tree=True tier_c_k128=True V=64 long_k16=True@16384 direct_mask=True mega_K=512 max_bs=2 tau=0.65 spine=0.20 sampling_lm_head=ParallelLMHead(shape=(416, 404224),dtype=torch.int32) draft_lm_head=NoneType profile=False",
+      "sync_free_verify_wrappers": [
+        "MuseHybridSpecController primary K=16 sync-free verify wrappers hooked: 40"
+      ],
+      "stage0_linear_cg": "MuseHybridSpecController Stage-0 linear CUDA graphs ready: captured_K=[64, 128]",
+      "steps": {
+        "tier_e": 7,
+        "tier_d": 27,
+        "tier_c": 7,
+        "tier_a": 37,
+        "tier_b": 193,
+        "stage1": 966,
+        "fallback": 213
+      },
+      "linear_cg_hits": {
+        "64": 37,
+        "128": 7
+      },
+      "linear_eager_hits": {
+        "256": 27,
+        "512": 7
+      },
+      "k64_cg_hit_rate": 1.0,
+      "k128_cg_hit_rate": 1.0,
+      "v64_tree_steps": 1159
+    },
+    "armB_t4b1_lf_session": {
+      "init": "MuseHybridSpecController initialized: stage0=True suffix_backend=torch stage1_tree=True tier_c_k128=True V=64 long_k16=True@16384 direct_mask=True mega_K=512 max_bs=2 tau=0.65 spine=0.20 sampling_lm_head=ParallelLMHead(shape=(416, 404224),dtype=torch.int32) draft_lm_head=NoneType profile=False",
+      "sync_free_verify_wrappers": [
+        "MuseHybridSpecController primary K=16 sync-free verify wrappers hooked: 40"
+      ],
+      "stage0_linear_cg": "MuseHybridSpecController Stage-0 linear CUDA graphs ready: captured_K=[64, 128]",
+      "steps": {
+        "tier_e": 4,
+        "tier_d": 27,
+        "tier_c": 4,
+        "tier_a": 24,
+        "tier_b": 164,
+        "stage1": 977,
+        "fallback": 0
+      },
+      "linear_cg_hits": {
+        "64": 24,
+        "128": 4
+      },
+      "linear_eager_hits": {
+        "256": 27,
+        "512": 4
+      },
+      "k64_cg_hit_rate": 1.0,
+      "k128_cg_hit_rate": 1.0,
+      "v64_tree_steps": 1141
+    },
+    "armC_capacity_quality_gate_session": {
+      "init": "MuseHybridSpecController initialized: stage0=True suffix_backend=torch stage1_tree=False tier_c_k128=False V=64 long_k16=True@16384 direct_mask=True mega_K=64 max_bs=2 tau=0.65 spine=0.20 sampling_lm_head=ParallelLMHead(shape=(416, 404224),dtype=torch.int32) draft_lm_head=NoneType profile=False",
+      "sync_free_verify_wrappers": [
+        "MuseHybridSpecController primary K=16 sync-free verify wrappers hooked: 0"
+      ],
+      "stage0_linear_cg": "MuseHybridSpecController Stage-0 linear CUDA graphs ready: captured_K=[64]",
+      "steps": {},
+      "linear_cg_hits": {},
+      "linear_eager_hits": {},
+      "k64_cg_hit_rate": null,
+      "k128_cg_hit_rate": null,
+      "v64_tree_steps": 0
+    }
+  }
+}

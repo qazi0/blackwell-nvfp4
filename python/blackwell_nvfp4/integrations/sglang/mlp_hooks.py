@@ -15,11 +15,12 @@ from ...ops.w4a4 import (
     w4a4_mlp_prenorm,
 )
 from ...ops.w4a16 import can_run_w4a16_postnorm_res, w4a16_linear_postnorm_res
-from ...workspace import is_sm120_device
+from ...workspace import T4A_MAX_M, is_sm120_device
 
 logger = logging.getLogger(__name__)
 _SM120_DEV_CACHE: dict[int, bool] = {}
 _LOGGED_EVENTS: set[str] = set()
+_W4A4_MAX_M: int = T4A_MAX_M
 
 
 def _is_sm120_cached(device: torch.device) -> bool:
@@ -49,11 +50,16 @@ def _flag(name: str, legacy: str = "", default: str = "1") -> bool:
 
 
 def _can_run_sglang_prenorm_mlp(mlp: torch.nn.Module, x: torch.Tensor) -> bool:
+    cached = getattr(mlp, "_bw_prenorm_mlp_ok", None)
+    if cached is not None:
+        return bool(cached) and x.dtype == torch.bfloat16 and int(x.shape[1]) == mlp._bw_prenorm_h
     gu = getattr(mlp, "gate_up_proj", None)
     dn = getattr(mlp, "down_proj", None)
     if gu is None or dn is None:
+        mlp._bw_prenorm_mlp_ok = False
         return False
     if getattr(dn, "tp_size", 1) != 1:
+        mlp._bw_prenorm_mlp_ok = False
         return False
     if not (
         hasattr(gu, "weight_scale_interleaved")
@@ -67,12 +73,33 @@ def _can_run_sglang_prenorm_mlp(mlp: torch.nn.Module, x: torch.Tensor) -> bool:
         and getattr(gu, "weights_padding_cols", 0) == 0
         and getattr(dn, "weights_padding_cols", 0) == 0
     ):
+        mlp._bw_prenorm_mlp_ok = False
         return False
-    return can_run_w4a4_mlp_prenorm(x, gu.weight, dn.weight)
+    ok = can_run_w4a4_mlp_prenorm(
+        x,
+        gu.weight,
+        dn.weight,
+        gu_sf=gu.weight_scale_interleaved,
+        dn_sf=dn.weight_scale_interleaved,
+        max_m=_W4A4_MAX_M,
+    )
+    if ok:
+        mlp._bw_prenorm_mlp_ok = True
+        mlp._bw_prenorm_h = int(x.shape[1])
+    elif x.dtype == torch.bfloat16 and x.is_cuda and 1 <= int(x.shape[0]) <= _W4A4_MAX_M:
+        mlp._bw_prenorm_mlp_ok = False
+    return ok
 
 
 def _around_prenorm_mlp_forward(original_fn, self, x: torch.Tensor, *args, **kwargs):
-    if isinstance(x, torch.Tensor) and _is_sm120_cached(x.device) and _can_run_sglang_prenorm_mlp(self, x):
+    # Fast-path exit for M > _W4A4_MAX_M (prefill / encoder batches) before any attribute lookups.
+    if (
+        isinstance(x, torch.Tensor)
+        and x.ndim == 2
+        and 1 <= int(x.shape[0]) <= _W4A4_MAX_M
+        and _is_sm120_cached(x.device)
+        and _can_run_sglang_prenorm_mlp(self, x)
+    ):
         gu = self.gate_up_proj
         dn = self.down_proj
         _log_once(
@@ -115,7 +142,14 @@ def _can_run_postnorm_ffn(layer: torch.nn.Module, x: torch.Tensor) -> bool:
         and getattr(dn, "bias", None) is None
     ):
         return False
-    return can_run_w4a4_mlp_postnorm(x, gu.weight, dn.weight)
+    return can_run_w4a4_mlp_postnorm(
+        x,
+        gu.weight,
+        dn.weight,
+        gu_sf=gu.weight_scale_interleaved,
+        dn_sf=dn.weight_scale_interleaved,
+        max_m=_W4A4_MAX_M,
+    )
 
 
 def _attn_supports_pre_o_proj(attn_mod: torch.nn.Module) -> bool:
@@ -217,8 +251,18 @@ def _around_muse_decoder_layer_forward(
 
 def register_mlp_hooks() -> None:
     """Attach `HookRegistry` AROUND hooks onto dense Qwen2, Qwen2Moe, Llama, and Muse MLPs."""
+    global _W4A4_MAX_M
     if not _flag("BLACKWELL_NVFP4_MLP", "SM120_NVFP4_MLP", "1"):
         return
+    _W4A4_MAX_M = min(
+        T4A_MAX_M,
+        int(
+            os.environ.get(
+                "BLACKWELL_NVFP4_MAX_M",
+                os.environ.get("SM120_NVFP4_MAX_M", os.environ.get("MUSE_TURBO_T4A_MAX_M", "128")),
+            )
+        ),
+    )
 
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 

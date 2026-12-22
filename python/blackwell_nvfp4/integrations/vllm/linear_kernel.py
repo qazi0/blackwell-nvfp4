@@ -3,13 +3,14 @@
 Consumes vLLM's exact in-memory NVFP4 weight & 128x4 swizzled blockscale layout
 (`layer.weight`, `layer.weight_scale`, `layer.alpha`, `layer.input_global_scale_inv`)
 with zero weight repacking and clean fallback to vLLM's CUTLASS / Marlin kernels
-for M > 64 or unaligned shapes.
+for M > layer_max_m (128 for N <= 8192, 64 for N > 8192) or unaligned shapes.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import sys
 from typing import Optional
 
 import torch
@@ -17,7 +18,7 @@ import torch
 from ...ops.w4a4 import can_run_w4a4_linear, w4a4_linear
 from ...ops.w4a8 import can_run_w4a8_linear, w4a8_linear
 from ...ops.w4a16 import can_run_w4a16_linear, w4a16_linear
-from ...workspace import warmup
+from ...workspace import T4A_MAX_K, T4A_MAX_M, get_t4a_scratch, warmup
 
 
 def _get_vllm_logger(name: str):
@@ -32,6 +33,11 @@ def _get_vllm_logger(name: str):
 logger = _get_vllm_logger("vllm.plugins.blackwell_nvfp4.linear_kernel")
 _LOGGED_EVENTS: set[str] = set()
 _VLLM_CUSTOM_OP_REGISTERED = False
+_VLLM_W4A16_CUSTOM_OP_REGISTERED = False
+
+
+def _env_flag(name: str, default: str = "1") -> bool:
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _log_once(tag: str, msg: str, *args) -> None:
@@ -40,10 +46,100 @@ def _log_once(tag: str, msg: str, *args) -> None:
         logger.info("[blackwell-nvfp4] " + msg, *args)
 
 
+def _is_non_generative_encoder_model() -> tuple[bool, Optional[str]]:
+    """Detect non-generative / pooling / bidirectional encoder models (e.g. NemotronForDecision)
+    where forward passes run single-step full-prompt batches (M > 64) with zero autoregressive
+    decode, so hooking small-M decode kernels adds no decode benefit.
+    """
+    if not _env_flag("BLACKWELL_NVFP4_VLLM_SKIP_ENCODERS", "1"):
+        return False, None
+    try:
+        from vllm.config import get_current_vllm_config
+
+        vllm_cfg = get_current_vllm_config()
+        model_cfg = getattr(vllm_cfg, "model_config", None)
+        if model_cfg is None:
+            return False, None
+        runner_type = getattr(model_cfg, "runner_type", None) or getattr(model_cfg, "runner", None)
+        if isinstance(runner_type, str) and runner_type.lower() not in ("", "auto", "generate"):
+            return True, f"non-generative runner_type={runner_type}"
+        if getattr(model_cfg, "pooler_config", None) is not None:
+            return True, "pooling model (pooler_config is set)"
+        hf_cfg = getattr(model_cfg, "hf_config", None)
+        if hf_cfg is not None and getattr(hf_cfg, "is_causal", True) is False:
+            return True, "non-causal encoder model (is_causal=False)"
+        archs = list(getattr(model_cfg, "architectures", None) or ())
+        arch_single = getattr(model_cfg, "architecture", None)
+        if arch_single:
+            archs.append(str(arch_single))
+        for arch in archs:
+            if (
+                "ForDecision" in arch
+                or "ForSequenceClassification" in arch
+                or "ForEmbedding" in arch
+            ):
+                return True, f"encoder/decision architecture={arch}"
+    except Exception:
+        return False, None
+    return False, None
+
+
+def _can_run_w4a4_prequant(
+    x_fp4: torch.Tensor,
+    x_sf: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_sf: torch.Tensor,
+    *,
+    max_m: int = 64,
+    bias: Optional[torch.Tensor] = None,
+) -> bool:
+    """Validate eligibility for direct SM120a W4A4 GEMM on pre-quantized FP4 activations."""
+    if bias is not None:
+        return False
+    if (
+        not isinstance(x_fp4, torch.Tensor)
+        or x_fp4.ndim != 2
+        or x_fp4.element_size() != 1
+        or not x_fp4.is_cuda
+    ):
+        return False
+    if not isinstance(x_sf, torch.Tensor) or x_sf.element_size() != 1 or not x_sf.is_cuda:
+        return False
+    if (
+        not isinstance(w_fp4, torch.Tensor)
+        or w_fp4.ndim != 2
+        or w_fp4.element_size() != 1
+        or not w_fp4.is_cuda
+        or not w_fp4.is_contiguous()
+    ):
+        return False
+    if (
+        not isinstance(w_sf, torch.Tensor)
+        or w_sf.element_size() != 1
+        or not w_sf.is_cuda
+        or not w_sf.is_contiguous()
+    ):
+        return False
+    limit_m = min(T4A_MAX_M, int(max_m))
+    m = int(x_fp4.shape[0])
+    k = int(x_fp4.shape[1]) * 2
+    n = int(w_fp4.shape[0])
+    if m < 1 or m > limit_m or k <= 0 or k > T4A_MAX_K or (k % 256) != 0:
+        return False
+    if n <= 0 or (n % 64) != 0 or int(w_fp4.shape[1]) != k // 2:
+        return False
+    if x_sf.numel() < 128 * (k // 16):
+        return False
+    if w_sf.numel() < ((n + 127) // 128) * 128 * (k // 16):
+        return False
+    return True
+
+
 def _ensure_vllm_dispatch_op() -> None:
-    """Register an opaque custom_op so vLLM V1 torch.compile (SymInt M) dispatches
-    blackwell_nvfp4 for M <= max_m and CUTLASS for M > max_m at runtime without
-    specializing out the SM120a path during symbolic compilation.
+    """Register opaque custom_ops so vLLM V1 torch.compile (SymInt M) and eager
+    Breakable CUDA graphs dispatch blackwell_nvfp4 for M <= max_m (both BF16 and
+    pre-quantized QuantizedActivation inputs) and stock FlashInfer/CUTLASS for
+    M > max_m or unsupported shapes without specializing out the SM120a path.
     """
     global _VLLM_CUSTOM_OP_REGISTERED
     if _VLLM_CUSTOM_OP_REGISTERED:
@@ -51,6 +147,53 @@ def _ensure_vllm_dispatch_op() -> None:
 
     from vllm._custom_ops import cutlass_scaled_fp4_mm, scaled_fp4_quant
     from vllm.model_executor.layers.quantization.utils.nvfp4_utils import slice_nvfp4_output
+
+    try:
+        from vllm.utils.flashinfer import flashinfer_scaled_fp4_mm
+    except ImportError:
+        flashinfer_scaled_fp4_mm = None
+
+    def _fallback_fp4_mm(
+        data: torch.Tensor,
+        weight: torch.Tensor,
+        scale: torch.Tensor,
+        weight_scale: torch.Tensor,
+        alpha: torch.Tensor,
+        out_dtype: torch.dtype,
+        output_size: int,
+        use_flashinfer_fallback: bool,
+        bias: Optional[torch.Tensor] = None,
+        bias_epilogue: bool = False,
+    ) -> torch.Tensor:
+        if use_flashinfer_fallback and flashinfer_scaled_fp4_mm is not None:
+            out = flashinfer_scaled_fp4_mm(
+                data,
+                weight,
+                scale,
+                weight_scale,
+                alpha,
+                out_dtype,
+                backend="cutlass",
+            )
+            out = slice_nvfp4_output(out, output_size)
+            if bias is not None:
+                out = out + bias
+            return out
+
+        fuse_bias = bias is not None and bias_epilogue and int(weight.shape[0]) == int(output_size)
+        out = cutlass_scaled_fp4_mm(
+            data,
+            weight,
+            scale,
+            weight_scale,
+            alpha,
+            out_dtype,
+            bias=bias if fuse_bias else None,
+        )
+        out = slice_nvfp4_output(out, output_size)
+        if bias is not None and not fuse_bias:
+            out = out + bias
+        return out
 
     @torch.library.custom_op("blackwell_nvfp4::vllm_w4a4_linear", mutates_args=())
     def _vllm_w4a4_linear(
@@ -63,16 +206,19 @@ def _ensure_vllm_dispatch_op() -> None:
         max_m: int,
         bias: Optional[torch.Tensor] = None,
         bias_epilogue: bool = False,
+        use_flashinfer_fallback: bool = False,
     ) -> torch.Tensor:
+        m_val = int(x_2d.shape[0])
         if (
-            bias is None
+            m_val <= max_m
+            and bias is None
             and int(weight.shape[0]) == int(output_size)
-            and can_run_w4a4_linear(x_2d, weight, max_m=max_m, bias=None)
+            and can_run_w4a4_linear(x_2d, weight, w_sf=weight_scale, max_m=max_m, bias=None)
         ):
             _log_once(
-                "vllm_w4a4_dispatch",
+                f"vllm_w4a4_dispatch_m{m_val}",
                 "Dispatched torch.ops.blackwell_nvfp4.w4a4_linear in vLLM (M=%d, K=%d, N=%d).",
-                int(x_2d.shape[0]),
+                m_val,
                 int(x_2d.shape[1]),
                 int(weight.shape[0]),
             )
@@ -84,20 +230,18 @@ def _ensure_vllm_dispatch_op() -> None:
             is_sf_swizzled_layout=True,
             padded_n=int(weight.shape[1]) * 2,
         )
-        fuse_bias = bias is not None and bias_epilogue and int(weight.shape[0]) == int(output_size)
-        out = cutlass_scaled_fp4_mm(
+        return _fallback_fp4_mm(
             data,
             weight,
             scale,
             weight_scale,
             alpha,
             x_2d.dtype,
-            bias=bias if fuse_bias else None,
+            output_size,
+            use_flashinfer_fallback,
+            bias=bias,
+            bias_epilogue=bias_epilogue,
         )
-        out = slice_nvfp4_output(out, output_size)
-        if bias is not None and not fuse_bias:
-            out = out + bias
-        return out
 
     @_vllm_w4a4_linear.register_fake
     def _fake_vllm_w4a4_linear(
@@ -110,19 +254,171 @@ def _ensure_vllm_dispatch_op() -> None:
         max_m: int,
         bias: Optional[torch.Tensor] = None,
         bias_epilogue: bool = False,
+        use_flashinfer_fallback: bool = False,
     ) -> torch.Tensor:
         return x_2d.new_empty((x_2d.shape[0], output_size), dtype=x_2d.dtype)
 
+    @torch.library.custom_op("blackwell_nvfp4::vllm_w4a4_prequant_linear", mutates_args=())
+    def _vllm_w4a4_prequant_linear(
+        x_fp4: torch.Tensor,
+        x_sf: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        alpha: torch.Tensor,
+        output_size: int,
+        max_m: int,
+        bias: Optional[torch.Tensor] = None,
+        bias_epilogue: bool = False,
+        use_flashinfer_fallback: bool = False,
+    ) -> torch.Tensor:
+        m_val = int(x_fp4.shape[0])
+        if (
+            m_val <= max_m
+            and bias is None
+            and int(weight.shape[0]) == int(output_size)
+            and _can_run_w4a4_prequant(x_fp4, x_sf, weight, weight_scale, max_m=max_m, bias=None)
+        ):
+            k_val = int(x_fp4.shape[1]) * 2
+            n_val = int(weight.shape[0])
+            _log_once(
+                f"vllm_w4a4_prequant_dispatch_m{m_val}",
+                "Dispatched torch.ops.blackwell_nvfp4.w4a4_gemm (prequant) in vLLM (M=%d, K=%d, N=%d).",
+                m_val,
+                k_val,
+                n_val,
+            )
+            act_fp4 = x_fp4 if x_fp4.is_contiguous() else x_fp4.contiguous()
+            act_sf = x_sf if x_sf.is_contiguous() else x_sf.contiguous()
+            _, _, _, _, partials = get_t4a_scratch(act_fp4.device)
+            out = torch.empty((m_val, n_val), dtype=torch.bfloat16, device=act_fp4.device)
+            torch.ops.blackwell_nvfp4.w4a4_gemm(act_fp4, act_sf, weight, weight_scale, alpha, partials, out)
+            return out
+
+        return _fallback_fp4_mm(
+            x_fp4,
+            weight,
+            x_sf,
+            weight_scale,
+            alpha,
+            torch.bfloat16,
+            output_size,
+            use_flashinfer_fallback,
+            bias=bias,
+            bias_epilogue=bias_epilogue,
+        )
+
+    @_vllm_w4a4_prequant_linear.register_fake
+    def _fake_vllm_w4a4_prequant_linear(
+        x_fp4: torch.Tensor,
+        x_sf: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        alpha: torch.Tensor,
+        output_size: int,
+        max_m: int,
+        bias: Optional[torch.Tensor] = None,
+        bias_epilogue: bool = False,
+        use_flashinfer_fallback: bool = False,
+    ) -> torch.Tensor:
+        return x_fp4.new_empty((x_fp4.shape[0], output_size), dtype=torch.bfloat16)
+
     _VLLM_CUSTOM_OP_REGISTERED = True
+
+
+def _ensure_vllm_w4a16_dispatch_op() -> None:
+    """Register an opaque custom_op so vLLM V1 torch.compile (SymInt M) dispatches
+    blackwell_nvfp4 W4A16 for M <= max_m and Marlin for M > max_m at runtime without
+    specializing out the SM120a path during symbolic compilation.
+    """
+    global _VLLM_W4A16_CUSTOM_OP_REGISTERED
+    if _VLLM_W4A16_CUSTOM_OP_REGISTERED:
+        return
+
+    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+        apply_fp4_marlin_linear,
+    )
+
+    @torch.library.custom_op("blackwell_nvfp4::vllm_w4a16_linear", mutates_args=())
+    def _vllm_w4a16_linear(
+        x_2d: torch.Tensor,
+        raw_w: torch.Tensor,
+        raw_ws: torch.Tensor,
+        raw_wgs: torch.Tensor,
+        marlin_w: torch.Tensor,
+        marlin_ws: torch.Tensor,
+        marlin_wgs: torch.Tensor,
+        size_n: int,
+        size_k: int,
+        max_m: int,
+        use_w4a8: bool,
+        w4a8_min_m: int,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if bias is None:
+            m_val = int(x_2d.shape[0])
+            if m_val <= max_m and can_run_w4a16_linear(x_2d, raw_w, raw_ws, max_m=max_m):
+                _log_once(
+                    f"vllm_w4a16_dispatch_m{m_val}",
+                    "Dispatched torch.ops.blackwell_nvfp4.w4a16_linear in vLLM (M=%d, K=%d, N=%d).",
+                    m_val,
+                    int(x_2d.shape[1]),
+                    int(raw_w.shape[0]),
+                )
+                return w4a16_linear(x_2d, raw_w, raw_ws, raw_wgs)
+            if use_w4a8 and m_val >= w4a8_min_m and can_run_w4a8_linear(x_2d, raw_w, raw_ws, min_m=w4a8_min_m):
+                _log_once(
+                    f"vllm_w4a8_dispatch_m{m_val}" if m_val <= 256 else "vllm_w4a8_dispatch_large",
+                    "Dispatched torch.ops.blackwell_nvfp4.w4a8_linear in vLLM (M=%d, K=%d, N=%d).",
+                    m_val,
+                    int(x_2d.shape[1]),
+                    int(raw_w.shape[0]),
+                )
+                return w4a8_linear(x_2d, raw_w, raw_ws, raw_wgs)
+
+        return apply_fp4_marlin_linear(
+            input=x_2d,
+            weight=marlin_w,
+            weight_scale=marlin_ws,
+            weight_global_scale=marlin_wgs,
+            workspace=None,
+            size_n=size_n,
+            size_k=size_k,
+            bias=bias,
+        )
+
+    @_vllm_w4a16_linear.register_fake
+    def _fake_vllm_w4a16_linear(
+        x_2d: torch.Tensor,
+        raw_w: torch.Tensor,
+        raw_ws: torch.Tensor,
+        raw_wgs: torch.Tensor,
+        marlin_w: torch.Tensor,
+        marlin_ws: torch.Tensor,
+        marlin_wgs: torch.Tensor,
+        size_n: int,
+        size_k: int,
+        max_m: int,
+        use_w4a8: bool,
+        w4a8_min_m: int,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return x_2d.new_empty((x_2d.shape[0], size_n), dtype=x_2d.dtype)
+
+    _VLLM_W4A16_CUSTOM_OP_REGISTERED = True
 
 
 def _build_kernel_classes():
     from vllm.model_executor.kernels.linear.nvfp4.base import (
         NvFp4LinearKernel,
         NvFp4LinearLayerConfig,
+        QuantizedActivation,
+        as_quantized_activation,
     )
     from vllm.model_executor.kernels.linear.nvfp4.cutlass import (
         CutlassNvFp4LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.nvfp4.marlin import (
+        MarlinNvFp4LinearKernel,
     )
     from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
         nvfp4_weight_padding_bytes,
@@ -133,12 +429,45 @@ def _build_kernel_classes():
     )
     from vllm.platforms import current_platform
 
-    class BlackwellNvFp4W4A4LinearKernel(CutlassNvFp4LinearKernel):
-        """SM120a Swap-AB + Split-K W4A4 NVFP4 linear kernel with CUTLASS fallback."""
+    try:
+        from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
+            FlashInferCutlassNvFp4LinearKernel,
+        )
+    except ImportError:
+        FlashInferCutlassNvFp4LinearKernel = None  # type: ignore[assignment]
+
+    _use_flashinfer_base = False
+    _w4a4_base_cls = CutlassNvFp4LinearKernel
+    if FlashInferCutlassNvFp4LinearKernel is not None:
+        try:
+            fi_ok, _ = FlashInferCutlassNvFp4LinearKernel.is_supported(120)
+            if fi_ok:
+                _w4a4_base_cls = FlashInferCutlassNvFp4LinearKernel
+                _use_flashinfer_base = True
+        except Exception:
+            pass
+
+    class BlackwellNvFp4W4A4LinearKernel(_w4a4_base_cls):  # type: ignore[valid-type,misc]
+        """SM120a Swap-AB + Split-K W4A4 NVFP4 linear kernel with stock FlashInfer/CUTLASS fallback."""
 
         def __init__(self, config: NvFp4LinearLayerConfig) -> None:
             super().__init__(config)
-            self._max_m = int(os.environ.get("BLACKWELL_NVFP4_MAX_M", "64"))
+            env_max_m = os.environ.get("BLACKWELL_NVFP4_MAX_M")
+            if env_max_m is not None:
+                self._explicit_max_m: Optional[int] = min(T4A_MAX_M, int(env_max_m))
+                self._max_m = self._explicit_max_m
+            else:
+                self._explicit_max_m = None
+                self._max_m = 64
+            self._use_flashinfer_fallback = _use_flashinfer_base
+
+        def _resolve_layer_max_m(self, output_size: int) -> int:
+            if self._explicit_max_m is not None:
+                return self._explicit_max_m
+            # Silicon-verified Go/No-Go on SM120a (600 W): narrow N <= 8192 (down_proj, o_proj)
+            # strictly beats FlashInfer CUTLASS 1.25x-1.86x at M=65..128 (cos=1.0, max_err=0.0),
+            # while wide N > 8192 (qkv, unfused gate_up) stays at M <= 64 to avoid regressions.
+            return 128 if int(output_size) <= 8192 else 64
 
         def input_quant_key(self) -> QuantKey:
             return kNvfp4Dynamic
@@ -152,7 +481,21 @@ def _build_kernel_classes():
                 compute_capability = cc.to_int() if cc is not None else -1
             if compute_capability != 120:
                 return False, "blackwell-nvfp4 W4A4 requires SM120a (cc=120)"
-            return CutlassNvFp4LinearKernel.is_supported(compute_capability)
+            return _w4a4_base_cls.is_supported(compute_capability)
+
+        @classmethod
+        def can_implement(
+            cls, config: NvFp4LinearLayerConfig
+        ) -> tuple[bool, Optional[str]]:
+            skip, reason = _is_non_generative_encoder_model()
+            if skip:
+                _log_once(
+                    "vllm_w4a4_skip_encoder",
+                    "Skipping BlackwellNvFp4W4A4LinearKernel on %s; deferring to stock vLLM.",
+                    reason,
+                )
+                return False, f"blackwell-nvfp4 skipped: {reason}"
+            return _w4a4_base_cls.can_implement(config)
 
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
             _ensure_vllm_dispatch_op()
@@ -161,9 +504,10 @@ def _build_kernel_classes():
                 warmup(layer.weight.device, include_w4a4=True, include_w4a16=False)
                 _log_once(
                     "vllm_w4a4_ready",
-                    "vLLM BlackwellNvFp4W4A4LinearKernel armed on %s (shape=%s).",
+                    "vLLM BlackwellNvFp4W4A4LinearKernel armed on %s (shape=%s, fallback=%s).",
                     layer.weight.device,
                     tuple(layer.weight.shape),
+                    "flashinfer_cutlass" if self._use_flashinfer_fallback else "cutlass",
                 )
 
         def apply_weights(
@@ -173,37 +517,58 @@ def _build_kernel_classes():
             bias: Optional[torch.Tensor] = None,
         ) -> torch.Tensor:
             if (
-                isinstance(x, torch.Tensor)
-                and x.dtype == torch.bfloat16
-                and hasattr(layer, "input_global_scale_inv")
-                and hasattr(layer, "alpha")
+                hasattr(layer, "alpha")
                 and nvfp4_weight_padding_bytes(layer) == 0
-            ):
-                orig_shape = x.shape
-                x_2d = x.reshape(-1, x.shape[-1])
-                output_size = int(layer.output_size_per_partition)
-                out = torch.ops.blackwell_nvfp4.vllm_w4a4_linear(
-                    x_2d,
-                    layer.weight,
-                    layer.weight_scale,
-                    layer.alpha,
-                    layer.input_global_scale_inv,
-                    output_size,
-                    self._max_m,
-                    bias,
-                    bool(getattr(self, "bias_epilogue", False)),
+                and (
+                    (
+                        isinstance(x, torch.Tensor)
+                        and x.dtype == torch.bfloat16
+                        and hasattr(layer, "input_global_scale_inv")
+                    )
+                    or not isinstance(x, torch.Tensor)
                 )
-                return out.view(*orig_shape[:-1], output_size)
+            ):
+                # Always run prepare_input() in the FX graph (matching FlashInferCutlassNvFp4LinearKernel)
+                # so vLLM Inductor FusedAddRMSNormNvfp4Quant and SiluMulNvfp4Quant passes match and
+                # input quantization is bit-identical to stock vLLM across all M.
+                qa = self.prepare_input(layer, x)
+                if qa.orig_dtype == torch.bfloat16:
+                    x_fp4 = qa.data.reshape(-1, qa.data.shape[-1])
+                    output_size = int(layer.output_size_per_partition)
+                    layer_max_m = self._resolve_layer_max_m(output_size)
+                    out = torch.ops.blackwell_nvfp4.vllm_w4a4_prequant_linear(
+                        x_fp4,
+                        qa.scale,
+                        layer.weight,
+                        layer.weight_scale,
+                        layer.alpha,
+                        output_size,
+                        layer_max_m,
+                        bias,
+                        bool(getattr(self, "bias_epilogue", False)),
+                        self._use_flashinfer_fallback,
+                    )
+                    return out.view(*qa.orig_shape[:-1], output_size)
+                return super().apply_weights(layer, qa, bias=bias)
             return super().apply_weights(layer, x, bias=bias)
 
-    class BlackwellNvFp4W4A16LinearKernel(NvFp4LinearKernel):
-        """SM120a W4A16 (small-M) + W4A8 (high-M) kernel over raw NVFP4 weights."""
+    class BlackwellNvFp4W4A16LinearKernel(MarlinNvFp4LinearKernel):
+        """SM120a W4A16 (small-M) + optional W4A8 (high-M) kernel with Marlin fallback."""
 
         def __init__(self, config: NvFp4LinearLayerConfig) -> None:
             super().__init__(config)
-            self._use_w4a8 = os.environ.get("BLACKWELL_NVFP4_W4A8", "1") == "1"
+            self._max_m = min(
+                64,
+                int(
+                    os.environ.get(
+                        "BLACKWELL_NVFP4_W4A16_MAX_M",
+                        os.environ.get("MUSE_TURBO_T4C_MAX_M", "64"),
+                    )
+                ),
+            )
+            self._use_w4a8 = _env_flag("BLACKWELL_NVFP4_W4A8", "0")
             self._w4a8_min_m = int(os.environ.get("BLACKWELL_NVFP4_W4A8_MIN_M", "48"))
-            self._fallback_kernel = None
+            self._include_lm_head = _env_flag("BLACKWELL_NVFP4_INCLUDE_LM_HEAD", "0")
 
         @classmethod
         def is_supported(
@@ -214,7 +579,7 @@ def _build_kernel_classes():
                 compute_capability = cc.to_int() if cc is not None else -1
             if compute_capability != 120:
                 return False, "blackwell-nvfp4 W4A16 requires SM120a (cc=120)"
-            return True, None
+            return MarlinNvFp4LinearKernel.is_supported(compute_capability)
 
         @classmethod
         def can_implement(
@@ -222,30 +587,54 @@ def _build_kernel_classes():
         ) -> tuple[bool, Optional[str]]:
             if config.act_dtype is not None and config.act_dtype != torch.bfloat16:
                 return False, "blackwell-nvfp4 W4A16/W4A8 requires bfloat16 activations"
-            return True, None
+            skip, reason = _is_non_generative_encoder_model()
+            if skip:
+                _log_once(
+                    "vllm_w4a16_skip_encoder",
+                    "Skipping BlackwellNvFp4W4A16LinearKernel on %s; deferring to stock Marlin.",
+                    reason,
+                )
+                return False, f"blackwell-nvfp4 W4A16 skipped: {reason}"
+            return MarlinNvFp4LinearKernel.can_implement(config)
 
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-            layer._bw_raw_w = layer.weight.data.clone().contiguous()
-            layer._bw_raw_ws = layer.weight_scale.data.clone().contiguous()
+            _ensure_vllm_w4a16_dispatch_op()
+            n_part = int(getattr(layer, "output_size_per_partition", 0))
+            k_part = int(getattr(layer, "input_size_per_partition", 0))
             wgs = getattr(layer, "weight_global_scale", getattr(layer, "weight_scale_2", None))
-            if wgs is not None:
-                layer._bw_raw_wgs = wgs.data.max().reshape(1).to(torch.float32).clone().contiguous()
-            if layer.weight.is_cuda:
+            eligible = (
+                wgs is not None
+                and layer.weight.is_cuda
+                and (n_part % 64) == 0
+                and (k_part % 128) == 0
+                and (self._include_lm_head or n_part < 100000)
+                and tuple(layer.weight.shape) == (n_part, k_part // 2)
+                and tuple(layer.weight_scale.shape) == (n_part, k_part // 16)
+                and (wgs.numel() == 1 or int(torch.unique(wgs.data).numel()) == 1)
+            )
+            if eligible:
+                raw_w = layer.weight.data.clone().contiguous()
+                raw_ws = layer.weight_scale.data.view(torch.uint8).clone().contiguous()
+                raw_wgs = wgs.data.max().reshape(1).to(torch.float32).clone().contiguous()
+                layer.register_buffer("_bw_raw_w", raw_w, persistent=False)
+                layer.register_buffer("_bw_raw_ws", raw_ws, persistent=False)
+                layer.register_buffer("_bw_raw_wgs", raw_wgs, persistent=False)
+                # Cap wide unfused gate_up_proj (24576 <= N < 100000) to M<=8 where T4C v3 wins;
+                # Marlin beats unfused T4C v3 at M>=16 on wide N.
+                layer._bw_w4a16_max_m = min(8, self._max_m) if 24576 <= n_part < 100000 else self._max_m
                 warmup(
                     layer.weight.device,
                     include_w4a4=False,
                     include_w4a8=self._use_w4a8,
                     include_w4a16=True,
                 )
-            try:
-                from vllm.model_executor.kernels.linear.nvfp4.marlin import (
-                    MarlinNvFp4LinearKernel,
+                _log_once(
+                    "vllm_w4a16_ready",
+                    "vLLM BlackwellNvFp4W4A16LinearKernel armed on %s (shape=%s).",
+                    layer.weight.device,
+                    tuple(raw_w.shape),
                 )
-
-                self._fallback_kernel = MarlinNvFp4LinearKernel(self.config)
-                self._fallback_kernel.process_weights_after_loading(layer)
-            except Exception:
-                self._fallback_kernel = None
+            super().process_weights_after_loading(layer)
 
         def apply_weights(
             self,
@@ -253,43 +642,106 @@ def _build_kernel_classes():
             x: torch.Tensor,
             bias: Optional[torch.Tensor] = None,
         ) -> torch.Tensor:
-            if isinstance(x, torch.Tensor) and x.dtype == torch.bfloat16 and hasattr(layer, "_bw_raw_wgs"):
+            if (
+                isinstance(x, torch.Tensor)
+                and x.dtype == torch.bfloat16
+                and hasattr(layer, "_bw_raw_w")
+                and hasattr(layer, "_bw_raw_ws")
+                and hasattr(layer, "_bw_raw_wgs")
+                and hasattr(layer, "weight_global_scale")
+            ):
                 orig_shape = x.shape
                 x_2d = x.reshape(-1, x.shape[-1])
-                if can_run_w4a16_linear(x_2d, layer._bw_raw_w, layer._bw_raw_ws):
-                    out = w4a16_linear(x_2d, layer._bw_raw_w, layer._bw_raw_ws, layer._bw_raw_wgs)
-                    if bias is not None:
-                        out = out + bias
-                    return out.view(*orig_shape[:-1], layer.output_size_per_partition)
-                if self._use_w4a8 and can_run_w4a8_linear(
-                    x_2d, layer._bw_raw_w, layer._bw_raw_ws, min_m=self._w4a8_min_m
-                ):
-                    out = w4a8_linear(x_2d, layer._bw_raw_w, layer._bw_raw_ws, layer._bw_raw_wgs)
-                    if bias is not None:
-                        out = out + bias
-                    return out.view(*orig_shape[:-1], layer.output_size_per_partition)
-            if self._fallback_kernel is not None:
-                return self._fallback_kernel.apply_weights(layer, x, bias=bias)
-            raise RuntimeError(
-                "blackwell-nvfp4 W4A16 received unsupported shape/M and Marlin fallback is unavailable."
-            )
+                size_n = int(layer.output_size_per_partition)
+                size_k = int(layer.input_size_per_partition)
+                out = torch.ops.blackwell_nvfp4.vllm_w4a16_linear(
+                    x_2d,
+                    layer._bw_raw_w,
+                    layer._bw_raw_ws,
+                    layer._bw_raw_wgs,
+                    layer.weight,
+                    layer.weight_scale,
+                    layer.weight_global_scale,
+                    size_n,
+                    size_k,
+                    int(getattr(layer, "_bw_w4a16_max_m", self._max_m)),
+                    self._use_w4a8,
+                    self._w4a8_min_m,
+                    bias,
+                )
+                return out.view(*orig_shape[:-1], size_n)
+            return super().apply_weights(layer, x, bias=bias)
 
     return BlackwellNvFp4W4A4LinearKernel, BlackwellNvFp4W4A16LinearKernel
 
 
 def register_sm120_linear_kernels() -> None:
-    """Prepend SM120a NVFP4 linear kernel into vLLM's CUDA NVFP4 kernel priority table."""
+    """Prepend SM120a NVFP4 W4A4 and W4A16 linear kernels into vLLM's CUDA kernel dispatch."""
     try:
         from vllm.model_executor.kernels import linear as linear_mod
+        from vllm.model_executor.kernels.linear.nvfp4.base import (
+            NvFp4LinearLayerConfig,
+        )
         from vllm.platforms import PlatformEnum
     except ImportError:
         logger.debug("[blackwell-nvfp4] vLLM linear kernel registry not found; skipping auto-insert.")
         return
 
-    w4a4_cls, _w4a16_cls = _build_kernel_classes()
+    w4a4_cls, w4a16_cls = _build_kernel_classes()
     possible = getattr(linear_mod, "_POSSIBLE_NVFP4_KERNELS", None)
     if isinstance(possible, dict):
         cuda_list = list(possible.get(PlatformEnum.CUDA, ()))
         if w4a4_cls not in cuda_list:
             possible[PlatformEnum.CUDA] = [w4a4_cls] + cuda_list
             logger.info("[blackwell-nvfp4] Prepended BlackwellNvFp4W4A4LinearKernel to vLLM CUDA NVFP4 kernels.")
+
+    orig_init = getattr(linear_mod, "init_nvfp4_linear_kernel", None)
+    if (
+        orig_init is not None
+        and not getattr(orig_init, "_bw_nvfp4_w4a16_wrapped", False)
+        and _env_flag("BLACKWELL_NVFP4_W4A16", "1")
+    ):
+        def _wrapped_init_nvfp4_linear_kernel(
+            use_a16: bool = False,
+            act_dtype: Optional[torch.dtype] = None,
+        ):
+            if use_a16 and _env_flag("BLACKWELL_NVFP4_W4A16", "1"):
+                oracle = getattr(linear_mod, "LinearKernelOracle", None)
+                if oracle is not None and oracle.maybe_skip_for_requantization_source():
+                    return orig_init(use_a16=use_a16, act_dtype=act_dtype)
+                try:
+                    from vllm import envs as vllm_envs
+
+                    if getattr(vllm_envs, "VLLM_BATCH_INVARIANT", False):
+                        return orig_init(use_a16=use_a16, act_dtype=act_dtype)
+                except Exception:
+                    pass
+                try:
+                    get_lb = getattr(linear_mod, "_get_linear_backend", None)
+                    if get_lb is not None and get_lb(quantization="nvfp4_w4a16") != "auto":
+                        return orig_init(use_a16=use_a16, act_dtype=act_dtype)
+                except Exception:
+                    pass
+                cfg = NvFp4LinearLayerConfig(act_dtype=act_dtype)
+                ok, _ = w4a16_cls.is_supported()
+                if ok:
+                    ok, _ = w4a16_cls.can_implement(cfg)
+                if ok:
+                    return w4a16_cls(cfg)
+            return orig_init(use_a16=use_a16, act_dtype=act_dtype)
+
+        _wrapped_init_nvfp4_linear_kernel._bw_nvfp4_w4a16_wrapped = True  # type: ignore[attr-defined]
+        linear_mod.init_nvfp4_linear_kernel = _wrapped_init_nvfp4_linear_kernel
+
+        # Rebind any vLLM modules that already imported init_nvfp4_linear_kernel by value.
+        for mod_name in (
+            "vllm.model_executor.layers.quantization.modelopt",
+            "vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4",
+            "vllm.model_executor.layers.quantization.online.nvfp4",
+            "vllm.model_executor.layers.quantization.quark.schemes.quark_nvfp4",
+        ):
+            mod = sys.modules.get(mod_name)
+            if mod is not None and getattr(mod, "init_nvfp4_linear_kernel", None) is orig_init:
+                setattr(mod, "init_nvfp4_linear_kernel", _wrapped_init_nvfp4_linear_kernel)
+
+        logger.info("[blackwell-nvfp4] Hooked vLLM init_nvfp4_linear_kernel for SM120a W4A16_NVFP4.")

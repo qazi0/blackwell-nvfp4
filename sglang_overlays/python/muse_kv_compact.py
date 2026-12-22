@@ -97,15 +97,87 @@ class TargetKVCompactor:
     def __init__(self, kv_pool) -> None:
         self.kv_pool = kv_pool
         self._pool_groups: List[Tuple[str, torch.Tensor, int, int, object, List[torch.Tensor]]] = []
+        self._unsupported_reason: Optional[str] = None
         self._triton_supported = False
         self._init_groups()
 
-    def _inspect_subpool(self, name: str, subpool) -> bool:
-        k_bufs = getattr(subpool, "k_buffer", None)
-        v_bufs = getattr(subpool, "v_buffer", None)
-        if not k_bufs or not v_bufs or not isinstance(k_bufs, list):
-            return False
-        bufs: List[torch.Tensor] = list(k_bufs) + list(v_bufs)
+    def _validate_split_scale_subpool(
+        self, name: str, subpool, k_bufs: List[torch.Tensor], v_bufs: List[torch.Tensor]
+    ) -> Optional[List[torch.Tensor]]:
+        """Validate split-scale / quantized KV subpool buffers.
+
+        Returns per-slot scale buffers (k_scale_buffer + v_scale_buffer) when they
+        can be compacted 1:1 alongside K/V, returns None for unquantized / scalar-scale
+        pools, or sets `self._unsupported_reason` when a swizzled or incompatible
+        quantized scale layout would risk pairing compacted K/V with stale scales.
+        """
+        native_k = getattr(subpool, "native_k_scale_buffer", None)
+        native_v = getattr(subpool, "native_v_scale_buffer", None)
+        if native_k is not None or native_v is not None:
+            self._unsupported_reason = (
+                f"TargetKVCompactor cannot compact split-scale KV pool ({name}) with "
+                "swizzled native_k_scale_buffer/native_v_scale_buffer; refusing to "
+                "pair compacted K/V slots with stale FP4 block scales."
+            )
+            return None
+
+        k_scales = getattr(subpool, "k_scale_buffer", None)
+        v_scales = getattr(subpool, "v_scale_buffer", None)
+        has_k_scales = k_scales is not None
+        has_v_scales = v_scales is not None
+        if has_k_scales != has_v_scales:
+            self._unsupported_reason = (
+                f"TargetKVCompactor found mismatched split-scale buffers on ({name}): "
+                f"k_scale_buffer={has_k_scales}, v_scale_buffer={has_v_scales}."
+            )
+            return None
+
+        if has_k_scales:
+            if (
+                not isinstance(k_scales, (list, tuple))
+                or not isinstance(v_scales, (list, tuple))
+                or len(k_scales) != len(k_bufs)
+                or len(v_scales) != len(v_bufs)
+                or len(k_scales) == 0
+            ):
+                self._unsupported_reason = (
+                    f"TargetKVCompactor requires per-layer list/tuple k_scale_buffer/"
+                    f"v_scale_buffer matching k_buffer/v_buffer on ({name})."
+                )
+                return None
+            num_slots = int(k_bufs[0].shape[0])
+            scale_bufs = list(k_scales) + list(v_scales)
+            for sb in scale_bufs:
+                if (
+                    not isinstance(sb, torch.Tensor)
+                    or sb.ndim < 2
+                    or int(sb.shape[0]) != num_slots
+                    or not sb[0].is_contiguous()
+                ):
+                    self._unsupported_reason = (
+                        f"TargetKVCompactor requires 1:1 per-slot [num_slots={num_slots}, ...] "
+                        f"k_scale_buffer/v_scale_buffer on ({name}); refusing to compact "
+                        "incompatible split-scale NVFP4 KV layout."
+                    )
+                    return None
+            return scale_bufs
+
+        # Reject quantized/split-scale KV pools whose scale storage is unknown
+        # (e.g. a custom FP4 quant_method without per-slot k_scale_buffer/v_scale_buffer).
+        is_quant_kv = bool(getattr(subpool, "is_quantized_kv_cache", False))
+        quant_method = getattr(subpool, "quant_method", None)
+        quant_name = type(quant_method).__name__ if quant_method is not None else ""
+        if is_quant_kv or (quant_method is not None and quant_name != "UnquantizedKVCacheMethod"):
+            self._unsupported_reason = (
+                f"TargetKVCompactor detected quantized KV subpool ({name}, "
+                f"quant_method={quant_name or 'unknown'}) without supported per-slot "
+                "k_scale_buffer/v_scale_buffer; refusing to risk stale block scales."
+            )
+            return None
+
+        return None
+
+    def _register_buffer_group(self, name: str, bufs: List[torch.Tensor]) -> bool:
         ref = bufs[0]
         if ref.ndim < 2 or not ref.is_cuda:
             return False
@@ -130,14 +202,46 @@ class TargetKVCompactor:
         self._pool_groups.append((name, ptrs, int(row_stride), int(row_elems), tl_dtype, bufs))
         return True
 
+    def _inspect_subpool(self, name: str, subpool) -> bool:
+        k_bufs = getattr(subpool, "k_buffer", None)
+        v_bufs = getattr(subpool, "v_buffer", None)
+        k_list = list(k_bufs) if isinstance(k_bufs, (list, tuple)) else []
+        v_list = list(v_bufs) if isinstance(v_bufs, (list, tuple)) else []
+        scale_bufs = self._validate_split_scale_subpool(name, subpool, k_list, v_list)
+        if self._unsupported_reason is not None:
+            return False
+        if not k_list or not v_list:
+            return False
+        ok_kv = self._register_buffer_group(name, k_list + v_list)
+        if not ok_kv:
+            return False
+        if scale_bufs is not None:
+            ok_scales = self._register_buffer_group(name, scale_bufs)
+            if not ok_scales:
+                return False
+        return True
+
     def _init_groups(self) -> None:
         pool = self.kv_pool
         if hasattr(pool, "full_kv_pool") and hasattr(pool, "swa_kv_pool"):
             ok_full = self._inspect_subpool("full", pool.full_kv_pool)
             ok_swa = self._inspect_subpool("swa", pool.swa_kv_pool)
-            self._triton_supported = ok_full and ok_swa
+            self._triton_supported = (
+                self._unsupported_reason is None and ok_full and ok_swa
+            )
         else:
-            self._triton_supported = self._inspect_subpool("full", pool)
+            ok_full = self._inspect_subpool("full", pool)
+            self._triton_supported = self._unsupported_reason is None and ok_full
+
+    @staticmethod
+    def _subpool_all_buffers(subpool) -> List[torch.Tensor]:
+        bufs = list(subpool.k_buffer) + list(subpool.v_buffer)
+        k_scales = getattr(subpool, "k_scale_buffer", None)
+        v_scales = getattr(subpool, "v_scale_buffer", None)
+        if k_scales is not None and v_scales is not None:
+            bufs.extend(list(k_scales))
+            bufs.extend(list(v_scales))
+        return bufs
 
     def _compact_fallback_out_of_place(
         self,
@@ -147,6 +251,8 @@ class TargetKVCompactor:
         verify_width: int,
     ) -> None:
         """100% WAR-race-free PyTorch out-of-place gather + scatter fallback."""
+        if self._unsupported_reason is not None:
+            raise RuntimeError(self._unsupported_reason)
         bs, max_depth = accept_index.shape
         device = out_cache_loc.device
         k = torch.arange(max_depth, device=device)[None, :]
@@ -167,7 +273,7 @@ class TargetKVCompactor:
 
         pool = self.kv_pool
         if hasattr(pool, "full_kv_pool") and hasattr(pool, "swa_kv_pool"):
-            for buf in list(pool.full_kv_pool.k_buffer) + list(pool.full_kv_pool.v_buffer):
+            for buf in self._subpool_all_buffers(pool.full_kv_pool):
                 tmp = buf[src_full].clone()
                 buf[tgt_full] = tmp
             src_swa = pool.translate_loc_from_full_to_swa(src_full).long()
@@ -176,11 +282,11 @@ class TargetKVCompactor:
             if bool(swa_ok.any()):
                 s_s = src_swa[swa_ok]
                 t_s = tgt_swa[swa_ok]
-                for buf in list(pool.swa_kv_pool.k_buffer) + list(pool.swa_kv_pool.v_buffer):
+                for buf in self._subpool_all_buffers(pool.swa_kv_pool):
                     tmp = buf[s_s].clone()
                     buf[t_s] = tmp
         else:
-            for buf in list(pool.k_buffer) + list(pool.v_buffer):
+            for buf in self._subpool_all_buffers(pool):
                 tmp = buf[src_full].clone()
                 buf[tgt_full] = tmp
 
@@ -197,6 +303,8 @@ class TargetKVCompactor:
         if is_linear_chain:
             # Linear causal verify writes accepted tokens in contiguous positions already.
             return
+        if self._unsupported_reason is not None:
+            raise RuntimeError(self._unsupported_reason)
         bs, max_depth = int(accept_index.shape[0]), int(accept_index.shape[1])
         if bs == 0 or max_depth <= 1:
             return

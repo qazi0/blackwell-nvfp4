@@ -1,8 +1,8 @@
 # blackwell-nvfp4
 
-![blackwell-nvfp4 Hero Benchmarks](assets/hero_benchmark.png)
+![blackwell-nvfp4 Benchmarks](assets/hero_benchmark.png)
 
-SM120a dense NVFP4 (`W4A4` / `W4A8` / `W4A16`) PTX kernels and hybrid speculative decoding for `1x` NVIDIA RTX PRO 6000 Blackwell (`96 GB`, `188 SMs`) and `1x` NVIDIA GeForce RTX 5090 (`32 GB`, `170 SMs`), shipped as a standalone `cp311-abi3` wheel with zero-overlay SGLang and vLLM plugins. MoE layers delegate to FlashInfer `b12x` / `sm12x_nvfp4`, which already saturate `78%-96%` of GDDR7 bandwidth on `sm_120a`.
+SM120a dense NVFP4 (`W4A4` / `W4A8` / `W4A16`, including `M = 65..128` speculative/batched Swap-AB), generalized PTX 9.1 NVFP4 Split-KV FlashAttention (`D=128` / `D=256`, `GQA 1..16`), and universal 256K format-aware shadow-view suffix + hybrid speculative decoding for `1x` NVIDIA RTX PRO 6000 Blackwell (`96 GB`, `188 SMs`) and `1x` NVIDIA GeForce RTX 5090 (`32 GB`, `170 SMs`), shipped as a standalone `cp311-abi3` wheel with zero-overlay SGLang and vLLM plugins. MoE layers delegate to FlashInfer `b12x` / `sm12x_nvfp4`, which already saturate `78%-96%` of GDDR7 bandwidth on `sm_120a`.
 
 ## Quick Install And Usage
 
@@ -10,57 +10,121 @@ Requires `sm_120a` Blackwell hardware (`TP=1`), PyTorch `>= 2.10`, and CUDA `>= 
 
 ```bash
 # 1. Build and install standalone cp311-abi3 wheel (zero SGLang/TVM-FFI build deps)
-pip install --no-build-isolation --no-deps .
+pip wheel --no-build-isolation --no-deps -w dist .
+pip install --no-deps dist/blackwell_nvfp4-*.whl
 blackwell-nvfp4 check
 
-# 2. Direct PyTorch custom ops (CUDA-graph and torch.compile safe)
-python3 -c "import torch, blackwell_nvfp4; print(blackwell_nvfp4.warmup(), torch.ops.blackwell_nvfp4.has_cuda_kernels())"
+# 2. Zero-overlay Stock SGLang plugin (auto-discovered via sglang.srt.plugins)
+#    Add --speculative-algorithm NGRAM for 256K native suffix editing, or --kv-cache-dtype nvfp4 for 3.2x-3.5x KV capacity
+BLACKWELL_NVFP4_ENABLE=1 python3 -m sglang.launch_server \
+  --model-path nvidia/Qwen3-32B-NVFP4 --fp4-gemm-backend flashinfer_cutedsl
 
-# 3. Zero-overlay Stock SGLang plugin (auto-discovered via sglang.srt.plugins)
-BLACKWELL_NVFP4_ENABLE=1 python3 -m sglang.launch_server --model-path nvidia/Qwen3-32B-NVFP4
+# 3. Zero-overlay Stock vLLM plugin (auto-discovered via vllm.general_plugins, keeps vllm-rs Rust frontend)
+BLACKWELL_NVFP4_ENABLE=1 vllm serve AxionML/Qwen3.5-9B-NVFP4
+#    Or enable calibrated GPU suffix speculative decoding (zero draft model):
+BLACKWELL_NVFP4_ENABLE=1 vllm serve nvidia/Qwen3-32B-NVFP4 \
+  --speculative-config '{"method":"blackwell_suffix","num_speculative_tokens":63}'
 
-# 4. Zero-overlay Stock vLLM plugin (auto-discovered via vllm.general_plugins)
-BLACKWELL_NVFP4_ENABLE=1 vllm serve nvidia/Qwen3-32B-NVFP4 --quantization blackwell_nvfp4
-
-# 5. Full hybrid speculative stack (C++ suffix lookup + DFlash-2 tree + SM120a PTX)
+# 4. Full Muse-Glimmer-1.5 hybrid speculative stack (pass --wheel so the container installs native shadow ops)
 ./scripts/serve.sh start \
   --preset muse-turbo \
+  --wheel dist/blackwell_nvfp4-*.whl \
   --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
   --draft-model meta-models/Muse-Glimmer-1.5-30B-NVFP4-Assistant \
   --gpu 0 --port 8000
 
-# Recompute all published numbers and regenerate the hero chart from raw JSONs
+# Recompute all published numbers and regenerate the benchmark charts from raw JSONs
 python3 scripts/verify_tables.py
 python3 scripts/render_hero_chart.py
 ```
 
-The single `cp311-abi3` wheel built on Python `3.12` + PyTorch `2.15/cu134` loads and dispatches directly inside stock `vllm/vllm-openai` on Python `3.14` + PyTorch `2.14/cu130` without rebuilding, delivering a `+29.9%` zero-overlay `Qwen3-32B-NVFP4` decode speedup (`49.5` vs `38.1 tok/s`).
+The post-audit Phase 6 `MITNC-1.0` `cp311-abi3` clean-wheel receipt (`benchmarks/results/phase6_clean_wheel_aot_receipt.json`, wheel SHA `6bca470d4b7a...`, `1,288,912 B`, `0` macOS metadata entries, `csrc/` unmounted, `BLACKWELL_NVFP4_CSRC_DIR=/nonexistent`) certifies `38` AOT operators (`31` `@torch.library.register_fake` + `7` `CompositeImplicitAutograd`, plus `3` vLLM plugin ops) with `311/311` tests passing (`0` failed, `0` skipped) on SM120a (`py3.12` SGLang: `250/250` zero-source GPU pytest in `15.06s` + `57/57` contract-guard and validator tests in `3.67s`; `py3.14` vLLM on the exact same wheel with zero rebuild: `4/4` zero-source compile-threshold tests in `24.56s` + `5/5` live SM120a smoke checks including reduced-K Triton `_bw_anchor_cursor_kernel` zero-OOB verification). The earlier Phase 3 baseline receipt (`benchmarks/results/phase3_suffix_and_graph_receipt.json`, wheel SHA `0dfb581e0f79...`, `csrc/` unmounted) records `105/105` SM120a GPU tests passing in `15.81s` across `28` AOT operators.
 
-## Five-Engine Benchmarks (`1x` RTX PRO 6000 Blackwell)
+## Five-Engine Benchmarks (`Muse-Glimmer-1.5`, `1x` RTX PRO 6000 Blackwell)
 
-All five public engines running `Muse-Glimmer-1.5-30B` + `DFlash-2` (`temperature = 0.0`, identical prompts, `reasoning_effort = low` on code tasks, server-reported `usage` tokens, full saved text receipts in `benchmarks/results/`).
+All five public engines running `Muse-Glimmer-1.5-30B` + `DFlash-2` (`600 W`, `temperature = 0.0`, identical prompts, `reasoning_effort = low` on code tasks, server-reported `usage` tokens, raw JSON receipts in `benchmarks/results/`). Panel L weighted decode uses the consistent first-token-excluded denominator `sum(completion_tokens - 1) / sum(decode_s)` recomputed from per-run records across every engine.
 
-| Engine | Agentic Code Editing (200+ Line Rewrite) | Four-Task Edit Panel (Mean / Median) | New Code Generation (Single-File Mean / Median) | Full-Codebase Context (233K Tokens) | Verification Gate (EOS / AST / Echo) |
+| Engine | Full-File Rewrite / Fast-Apply (`p1` Verbatim Edit) | Four-Task Mixed Coding Panel L (Weighted / Median / Mean) | New Code Generation Panel F (Mean / Median) | Full-Codebase Context (233K Tokens) | Verification Gate (Panel L EOS / AST; Panel F EOS / AST / Echo) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **`blackwell-nvfp4`** | **`2,861.8 tok/s`** | **`1,129.7`** / **`648.4`** | **`460.8`** / `454.1` | **`200.4 tok/s`** (`33.7s` TTFT) | `p1` EOS+AST PASS; `4/4` F EOS+AST, `0` echo |
-| `Meta muse-inference` (`0.1.0rc7`) | `893.5 tok/s` (`3.2x` slower) | `603.5` / `605.6` | `459.2` / `458.6` | `127.6 tok/s` (`40.2s` TTFT) | `p1` EOS+AST PASS; `4/4` F EOS+AST, `0` echo |
-| `vLLM` (`0.36.0rc1`) | `825.0 tok/s` (`3.5x` slower) | `548.4` / `534.1` | `449.0` / **`460.6`** | `51.5 tok/s` (`37.3s` TTFT) | `p1` EOS+AST PASS; `4/4` F EOS+AST, `0` echo |
-| `Stock SGLang` (`cutlass`) | `800.9 tok/s` (`3.6x` slower) | `536.5` / `539.2` | `394.1` / `375.7` | `198.9 tok/s` (`36.1s` TTFT) | `p1` EOS+AST PASS; `4/4` F EOS+AST, `0` echo |
-| `llama.cpp` (`Q4_K` + `draft-dflash2`) | `609.9 tok/s` (`4.7x` slower) | `443.1` / `459.9` | `337.9` / `328.5` | `159.5 tok/s` (`73.4s` TTFT) | `p1` EOS+AST PASS; `4/4` F EOS+AST, `0` echo |
+| **`blackwell-nvfp4` (`muse-turbo`, default `T4B=1`)** | **`2,654.6 tok/s`** | **`580.6`** / `586.4` / **`1,041.3`** | `451.9` / **`466.1`** | See `T4B=0` row (`233K` receipts run `t4b=0`) | L: `3/4` EOS, `4/4` AST (`p1` PASS); F: `4/4` EOS+AST, `0` echo |
+| **`blackwell-nvfp4` (`muse-turbo`, exact-BF16 `T4B=0`)** | `1,359.0 tok/s` | `485.2` / `495.8` / `664.0` | **`472.4`** / **`466.1`** | **`230.0 tok/s`** (`NVFP4 KV`, `-27.5 GiB`, `t4b=0`) / **`211.7 tok/s`** (`35.9s` TTFT, `BF16 KV`, `t4b=0`) | L: `3/4` EOS, `3/4` AST (`p1` PASS); F: `4/4` EOS+AST, `0` echo |
+| `Meta muse-inference` (`0.1.0rc7`) | `893.5 tok/s` (`2.97x` slower) | `502.6` / **`605.6`** / `603.5` | `459.2` / `458.6` | `127.6 tok/s` (`40.2s` TTFT) | L: `3/4` EOS, `4/4` AST (`p1` PASS); F: `4/4` EOS+AST, `0` echo |
+| `vLLM` (`0.36.0rc1`) | `825.0 tok/s` (`3.22x` slower) | `463.6` / `534.1` / `548.4` | `449.0` / `460.6` | `51.5 tok/s` (`37.3s` TTFT) | L: `3/4` EOS, `2/4` AST (`p1` PASS); F: `4/4` EOS+AST, `0` echo |
+| `Stock SGLang` (Default `cutlass`) | `800.9 tok/s` (`3.31x` slower) | `444.1` / `539.2` / `536.5` | `394.1` / `375.7` | `198.9 tok/s` (`36.1s` TTFT) | L: `3/4` EOS, `3/4` AST (`p1` PASS); F: `4/4` EOS+AST, `0` echo |
+| `Stock SGLang` (Tuned: `cutedsl` + `K31` + overlap plan) | `787.8 tok/s` (`3.37x` slower) | `427.7` / `516.1` / `519.3` | `393.5` / `368.9` | `184.1 tok/s` (`35.9s` TTFT) | L: `3/4` EOS, `4/4` AST (`p1` PASS); F: `4/4` EOS+AST, `0` echo |
+| `llama.cpp` (`Q4_K` + `draft-dflash2`) | `609.9 tok/s` (`4.35x` slower) | `381.7` / `459.9` / `443.1` | `337.9` / `328.5` | `159.5 tok/s` (`73.4s` TTFT) | L: `3/4` EOS, `3/4` AST (`p1` PASS); F: `4/4` EOS+AST, `0` echo |
 
-`blackwell-nvfp4` leads full-file editing by `3.2x-4.7x`, sits within `0.4%-2.6%` of `Meta muse-inference` and `vLLM` on single-file fresh code (`1.17x-1.36x` ahead of Stock SGLang and `llama.cpp`), and matches Stock SGLang within `0.7%` at `233K` while leading `llama.cpp`, Meta, and `vLLM` by `1.26x-3.89x`. Disqualified prompt-echo runs (`A_fresh_4k` and `S_sampling_temp07`) are excluded from all headlines and charts.
+*Default vs Tuned Stock SGLang, Cache Telemetry, And Scope Disclosures: Summary chart bars compare against Default Stock SGLang (`198.9 tok/s` at `233K`, `+15.63%` vs Default, `+24.96%` vs Tuned `184.1 tok/s`); the Tuned Stock SGLang row above tests documented lossless flags (`--fp4-gemm-backend flashinfer_cutedsl` + `SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION=1` + `SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1`), trimming `-0.27 ms/rnd` (`+1.4%`, `19.07 -> 18.80 ms/rnd`). On Panel L, `p1`-`p3` reach EOS on all 5 engines while `p4_fresh_systems` hits the `1,800`-token length cap on all 5 engines (`3/4` EOS everywhere). Default `muse-turbo` (`T4B=1`, `20.10 ms/rnd` on Panel F) delivers peak editing speed (`2,654.6 tok/s` `p1`, `580.6` Panel L weighted, `4/4` AST); `T4B=0` (`20.25 ms/rnd`) keeps prefill in exact BF16 (`472.4 tok/s` Panel F mean) and is the mode used in both `233K` receipts (`t4b=0`). `233K` uses synthetic repeated-module prompts (`--disable-radix-cache` / `--no-enable-prefix-caching` configured; across the `516` stored zero cache fields in agentic/suffix/legacy receipts, `278` explicitly reported `cached_tokens == 0`, `10` stored `0` without reporting-status metadata, and `228` were explicitly marked `cached_tokens_reported=False`, while legacy hybrid L/F runs omit per-request cache fields and `llama.cpp` `233K` reports `145` cached system-prompt tokens). Disqualified prompt-echo runs (`A_fresh_4k`, `S_sampling_temp07`, `phase3_combined_t4b0_224k_edit_600w.json` with `echo_detected=true`, and stock `agentic_diffs/qwen3-32b-nvfp4_vllm.json` `udiff_multi_4k` with `echo_detected=true`) are excluded from passing quality claims.*
 
 ### Concurrent Batch Wall Time (`Muse-Glimmer-1.5`, `max_tokens = 256`)
 
-Multi-stream comparisons report total batch wall time (`wall_s`, lower is better) so staggered chunked-prefill engines and synchronous-prefill engines are compared apples-to-apples.
+Multi-stream comparisons report total batch wall time (`wall_s`, lower is better) and end-to-end throughput (`agg_e2e_tps`) with zero prefix caching (`max_cached_tok = 0` verified across all clean `llama.cpp` batch receipts). On the same prefill-first SGLang schedule at `600 W` `c=16 @ 3.8K`, `blackwell-nvfp4` (`K=16`) reaches `2,494.4 tok/s` decode-phase aggregate vs `1,795.7 tok/s` Default Stock SGLang (`1.39x`); vLLM interleaves chunked prefill (`TTFT 3.04s` vs `4.42s`), so cross-engine comparisons use total batch wall time (`6.48s` vs `7.41s` SGLang `1.144x`, `7.64s` vLLM `1.18x`, `8.38s` TRT-EdgeLLM `1.294x`, `16.25s` Meta `2.51x`).
 
-| Power And Batch Cell | `blackwell-nvfp4` (`K=8`) | Stock SGLang | `vLLM 0.36` | `TRT-Edge 0.12` | Meta `muse-inference` | `llama.cpp` | End-To-End Wall Speedup |
+| Power And Batch Cell | `blackwell-nvfp4` (`K=8`) | Stock SGLang | `vLLM 0.36` | `TRT-Edge 0.12` | Meta `muse-inference` | `llama.cpp` (Zero-Cache) | End-To-End Wall Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `300 W`, `c=4` @ `3.8K` | **`3.05s`** (`335.2 e2e`) | `3.33s` | `3.20s` | `4.73s` | `4.80s` | `9.39s` | `1.05x` `vLLM`, `1.57x` Meta, `3.08x` `llama.cpp` |
-| `300 W`, `c=16` @ `3.8K` | **`8.52s`** (`480.5 e2e`) | `9.84s` | `10.66s` | `10.66s` | `19.17s` | `23.22s` | `1.15x` SGLang, `1.25x` `vLLM`, `2.25x` Meta |
-| `300 W`, `c=16` @ `29.2K` | **`56.69s`** (`72.2 e2e`) | - | `62.34s` | HTTP 413 | `74.96s` | `90.84s` | `1.10x` `vLLM`, `1.32x` Meta, `1.60x` `llama.cpp` |
-| `600 W`, `c=16` @ `3.8K` | **`6.48s`** (`632.5 e2e`) | `7.41s` | `7.64s` | `8.38s` | `16.25s` | `24.42s` | `1.14x` SGLang, `1.18x` `vLLM`, `2.51x` Meta |
-| `600 W`, `c=16` @ `29.2K` | **`42.23s`** (`97.0 e2e`) | - | `46.65s` | HTTP 413 | `57.31s` | - | `1.10x` `vLLM`, `1.36x` Meta |
+| `300 W`, `c=4` @ `3.8K` | **`3.05s`** (`335.2 e2e`) | `3.33s` | `3.20s` | `4.73s` | `4.80s` | `11.60s` | `1.05x` `vLLM`, `1.57x` Meta, `3.80x` `llama.cpp` |
+| `300 W`, `c=16` @ `3.8K` | **`8.52s`** (`480.5 e2e`) | `9.84s` | `10.66s` | `10.66s` | `19.17s` | `29.15s` | `1.154x` SGLang, `1.25x` `vLLM`, `3.42x` `llama.cpp` |
+| `300 W`, `c=16` @ `29.2K` | **`56.69s`** (`72.2 e2e`) | - | `62.34s` | HTTP 413 | `74.96s` | `158.09s` | `1.10x` `vLLM`, `1.32x` Meta, `2.79x` `llama.cpp` |
+| `600 W`, `c=16` @ `3.8K` | **`6.48s`** (`632.5 e2e`) | `7.41s` | `7.64s` | `8.38s` | `16.25s` | `25.31s` | `1.144x` SGLang, `1.18x` `vLLM`, `3.91x` `llama.cpp` |
+| `600 W`, `c=16` @ `29.2K` | **`42.23s`** (`97.0 e2e`) | - | `46.65s` | HTTP 413 | `57.31s` | - | `1.105x` `vLLM`, `1.357x` Meta |
+
+## Synthetic Multi-Format Coding Diffs (`json_edit_file`, `SEARCH/REPLACE`, `unified_diff`)
+
+![Synthetic Multi-Format JSON Edit Benchmarks](assets/json_edit_benchmark.png)
+
+Synthetic copy-heavy coding diff benchmarks (`benchmarks/bench_agentic_diffs.py`, one multi-file Python telemetry router placed at the start of `~4K`, `~33.2K`, `~34.8K`, or `~73.0K` observed prompt tokens; `600 W`, `--disable-radix-cache` / `--no-enable-prefix-caching`, raw JSONs in `benchmarks/results/agentic_diffs/`) evaluate format-aware shadow-view indexing (`json_escaped`, `diff_space`, `diff_minus`, `diff_plus`) seeded asynchronously during prefill via Rust `PreTrainedTokenizerFast`, paired with tokenizer-derived sibling-string / block-divider `edit_anchor_pos` Step-0 jumps (zero hard-coded tool field names, tested on unseen Anthropic `old_str`/`new_str` and Codex `*** Begin Patch` / `*** Update File:`) and cursor-tracked next-line re-acquisition with miss backoff (`BLACKWELL_NVFP4_SUFFIX_SHADOW=1/0`). Across three fast byte-level BPE tokenizers (`Qwen3 151K`, `Llama-3 128K`, `SmolLM2 49K`, local receipt `phase6_suffix_microbench_receipt.json`), shadow arenas lift compiled C++20 exact next-token match rate on `src/telemetry_router.py` from `50.3%-53.5%` to `93.1%-96.6%` (`json_edit_file`) and `55.0%-58.7%` to `86.3%-87.2%` (`unified_diff`).
+
+| Model And Engine (Observed Context) | Arm (`SH=0` Raw vs `SH=1` Shadow) | `json_edit_file` (`w`, `tok/s`) | `search_replace` (`w`, `tok/s`) | `codex_apply_patch` / `udiff` (`tok/s`) | `fresh_control` (`w`, `tok/s`) | Strict Validity, SHA Parity, And Single-Run TTFT Delta |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `Muse-Glimmer-1.5` (`4K` + `33.2K`) | `Stock SGLang` / `Meta` / `vLLM` | `632.1 / 661.7 / 498.2` | `637.2 / 620.6 / 512.8` | `codex`: `511.5 / 513.6 / 355.0` | `434.2 / 443.4 / 437.2` | Strict valid: `7/7` (`json 3/3`, `sr 3/3`, `codex 1/1`, `7/7` wtd `621.8 / 622.4 / 487.6`); `udiff_multi` `0/2` strict `git apply` (model hunk-count off-by-1..3) |
+| `Muse-Glimmer-1.5` (`4K` + `33.2K`) | **`BW Raw (SH=0)` / `BW Shadow (SH=1)`** | `826.0` / **`1,483.7`** | `1,747.0` / `1,537.7` | `codex`: `499.2` / **`701.5`** (`7/7` wtd `1,367.4` vs `621.8` Stock = `2.20x`; 9-task `850.2` vs `520.3`) | `498.7` / `485.8` | Strict valid **`7/7`** (`json 3/3`, `sr 3/3`, `codex 1/1`); **`2.35x` Stock / `2.98x` vLLM / `1.796x` Raw** on JSON; unseen `old_str/new_str` `1,686.7`; `3/3` JSON `output_sha256` vs Raw & `content_sha256` vs Stock; JSON mean TTFT `+56.7 ms` vs Raw |
+| `nvidia/Qwen3-32B-NVFP4` (SGLang `34.8K`) | `AR` / `NGRAM` / `Raw` / **`Shadow`** | `55.8 / 80.1 / 128.8` / **`534.0`** | `56.2 / 79.8 / 485.7` / `412.3` | `unified_diff`: `0/3` valid (excluded) | `63.9 / 96.7 / 73.6` / `73.5` | JSON `2/3` valid (`9.57x` AR / `6.67x` NGRAM / `4.15x` Raw; valid 2-task pair `620.4` vs `82.9` NGRAM = `7.48x`; unseen `old_str/new_str` `500.9` exact SHA); SR `2/3` valid; fresh `1.15x` vs Stock AR (below Stock NGRAM `96.7`); JSON mean TTFT `+1.3 ms` vs Raw |
+| `nvidia/Qwen3-32B-NVFP4` (vLLM `34.8K`) | `AR` / `Suffix` / `Raw` / **`Shadow`** | `53.6 / 99.4 / 103.4` / `281.6` (`0/3` valid) | `53.6 / 345.9 / 418.2` / `419.0` (`1/3` valid) | `unified_diff`: `0/3` valid (excluded; stock echo) | `59.7 / 102.1 / 123.4` / **`123.5`** | Caveat: Shadow completes only `1/9` valid edits vs Stock Suffix `3/9` (`0.537` vs `0.868` valid edits/min, `-38.1%`); `vllm-rs` active; fresh `2.07x` vs Stock AR / `+21.0%` vs MRV2; JSON mean TTFT `+40.9 ms` vs Raw |
+| `AxionML/Qwen3.5-9B-NVFP4` (SGLang `73.0K`) | `AR` / `Raw` / **`Shadow`** (`NGRAM` `0/9` excl.) | `166.4 / 403.8` / **`1,827.8`** | `154.2 / 1,140.3` / `1,032.8` (`0/3` valid) | `unified_diff`: `0/3` valid (excluded) | `199.4 / 241.4` / `237.4` | JSON `2/3` valid (`10.98x` AR / `4.53x` Raw; valid 2-task pair `1,908.4` vs `381.5` Raw = `5.00x`; unseen `old_str/new_str` `1,675.3` valid + exact SHA); SR `0/3` valid; Stock NGRAM (`324.6` wtd, `359.7` fresh) omitted from comparisons due to `0/9` valid edits (`2,084-3,958` zero-char loops); fresh `1.19x` vs Stock AR; JSON mean TTFT `+90.9 ms` vs Raw |
+| `AxionML/Qwen3.5-9B-NVFP4` (vLLM `73.0K`) | `AR` / `Suffix` / `Raw` / **`Shadow`** | `144.7 / 361.4 / 368.5` / **`910.8`** | `149.0 / 1,027.5 / 1,082.2` / `1,078.2` (`1/3` valid) | `unified_diff`: `0/3` valid across all 4 arms (strict revalidation) | `185.4 / 225.2 / 223.2` / `224.8` | **JSON `3/3` strict valid** across speculative arms (**`2.52x` MRV2 / `2.47x` Raw**; mutually valid AR task `json_str_replace_64k` `956.1` vs `143.1` AR = **`6.68x`**, AR failed `2/3` JSON); strict total `4/9` on Suffix/Raw/Shadow (`2/9` AR); **`11/11` bit-exact `output_sha256` vs Raw**; `vllm-rs` verified `4/4`; fresh `1.21x` vs Stock AR; JSON mean TTFT `+76.5 ms` vs Raw |
+
+*Synthetic Diff Validity & TTFT Disclosures: Strict `git apply` validation rejects `udiff_multi_4k` and `udiff_multi_32k` on Muse Shadow/Stock/Meta/vLLM due to off-by-1..3 hunk line counts emitted by the model (`62` declared vs `63` emitted; `21/25` vs `24/28`), so shared Muse strict validity is `7/7` (`json_edit_file 3/3`, `search_replace 3/3`, `codex_apply_patch 1/1`), not `9/9`. On Qwen3-32B and Qwen3.5-9B (`enable_thinking=False`), strict hunk-count and `git apply` revalidation gives `0/3` valid `unified_diff` outputs across ALL Qwen arms (`SGLang` and `vLLM`, reducing `Qwen3.5-9B vLLM` strict totals to `4/9` on Suffix/Raw/Shadow and `2/9` on AR; `Qwen3.5-9B SGLang` `search_replace` is also `0/3` valid), with failure modes including invalid JSON escapes, missing original text, empty hunks, malformed patches, hunk-count mismatches, and truncation. Measured single-run Shadow-minus-Raw JSON mean TTFT deltas across all 3 JSON tasks range from `+1.3 ms` (`+0.03%` on `Qwen3-32B SGLang`) to `+90.9 ms` (`+4.99%`, `1.823s -> 1.914s` on `Qwen3.5-9B SGLang`; `+6.0 ms` and `+42.6 ms` on the 2-task filtered SGLang valid pairs); single runs do not establish zero causal overhead.*
+
+## Universal 256K Suffix Editing Across Dense Models (Zero Draft Model, Zero Overlays)
+
+Suffix decoding builds on prior open-source suffix/ngram speculation in ArcticInference, stock vLLM MRV2's GPU `SuffixSpeculator`, and stock SGLang's `cpp_ngram` worker. `blackwell-nvfp4` pairs a 256K native suffix matcher (`suffix_hooks.py`, lifting SGLang's 1,024-token `NGRAM_EXTEND_PROMPT_WINDOW` with a 1-token CUDA-graphed miss bypass) and match-length-calibrated Beta priors on vLLM's native GPU `SuffixSpeculator` (`suffix_proposer.py`, fixing cold-start Laplace `0.50^k` decay) with SM120a `W4A4` verify kernels (`600 W`, `--disable-radix-cache` / `--no-enable-prefix-caching`, raw JSONs in `benchmarks/results/universal_suffix/`).
+
+| Model And Engine | `p1` File Edit (`AR / Stock Suffix / Ours`) | Panel L Mean (`AR / Stock / Ours`) | Fresh Code `F_w` vs Stock AR (`AR / Stock / Ours`) | Long-Context Edit (Observed Prompt Tokens: `AR / Stock / Ours`) | Speedup, Truncation, And Parity Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `AxionML/Qwen3.5-9B-NVFP4` (vLLM) | `173.9 / 2,327.6` / **`3,103.4`** | `177.8 / 1,083.4` / **`1,328.0`** | `180.5 / 280.7` / **`292.4`** | `62.5K`: `144.8 / 959.7` / **`1,401.6`** | **`17.84x` AR / `+33.3%` MRV2** (`p1`); **`+46.0%` MRV2** (`62.5K`); bit-exact SHA, EOS + fixes PASS |
+| `nvidia/Qwen3-32B-NVFP4` (vLLM) | `59.4 / 932.7` / **`1,255.2`** | `59.6 / 467.4` / **`544.7`** | `59.8 / 104.9` / **`111.2`** | `29.6K`: `52.0 / 448.7*` / **`643.2`** | **`21.12x` AR / `+34.6%` MRV2** (`p1` exact SHA); `29.6K` BW matches AR SHA + fixes (`stock_suffix` failed `fix2_ok`, unequal SHA) |
+| `nvidia/Qwen3.8-27B-NVFP4` (vLLM) | `63.1 / 1,075.4` / **`1,120.7`** | `63.3 / 437.3` / **`463.1`** | `63.5 / 86.2` / **`96.6`** | `62.5K`: `54.1 / 697.5` / **`719.2`** | **`17.75x` AR / `+4.2%` MRV2** (`p1`); `+12.1%` MRV2 (`F_w`); bit-exact SHA, EOS + fixes PASS |
+| `nvidia/Gemma-4-31B-IT-NVFP4` (vLLM) | `41.2 / 697.7` / **`1,054.8`** (1,800-cap) | `41.4 / 322.4` / **`430.7`** | `41.7 / 64.0` / **`65.7`** | `67.8K`: `38.5 / 461.8` / **`809.4`** (1,800-cap) | **`25.58x` AR / `+51.2%` MRV2** (`p1`), **`21.05x` AR** (`67.8K`); **capped throughput only** (all 6 vLLM outputs hit 1,800-tok cap mid-file at `total_dropped`, identical SHA = identical truncation) |
+| `AxionML/Qwen3.5-9B-NVFP4` (SGLang) | `195.2 / 333.7` / **`2,538.2`** | `197.6 / 437.4` / **`1,027.8`** | `199.0 / 194.5` / **`212.5`** | `62.5K`: `155.0 / 132.2` / **`1,933.1`**; `221.2K`: `100.1 / 86.4` / **`1,256.5`** | **`13.00x` AR / `7.61x` NGRAM** (`p1`); **`12.55x` AR / `14.55x` NGRAM** (`221.2K`); bit-exact SHA, EOS + fixes PASS |
+| `nvidia/Qwen3-32B-NVFP4` (SGLang) | `63.1 / 191.2` / **`1,181.3`** | `63.5 / 245.9` / **`485.3`** | `63.8 / 90.5` / `72.6` (`1.14x` AR) | `29.6K` matched `K=32`: `54.8` NGRAM / **`595.1`** (**`10.86x`**, exact SHA + `fix1+fix2`); `K=64`: `53.7* / 40.0*` / `670.6` (`16.74x` NGRAM) | **`18.73x` AR / `6.18x` NGRAM** (`p1` exact SHA); `K=64` `29.6K` stock arms failed `fix2_ok` (unequal SHA `0924674a` vs `aa2223f2`); `F_w` beats Stock AR (`1.14x`), trails Stock NGRAM (`90.5`) |
+| `nvidia/Qwen3.8-27B-NVFP4` (SGLang) | `72.0 / 138.0` / **`990.7`** | `72.5 / 169.7` / **`400.8`** | `72.8 / 71.0` / **`78.2`** | `62.5K`: `60.4 / 51.5` / **`751.4`** | **`13.75x` AR / `7.18x` NGRAM** (`p1`); **`12.43x` AR / `14.60x` NGRAM** (`62.5K`); bit-exact SHA, EOS + fixes PASS |
+| `nvidia/Gemma-4-31B-IT-NVFP4` (SGLang) | `40.3 / 89.9` / **`717.6`** (1,800-cap) | `40.6 / 117.2` / **`283.3`** | `41.1 / 51.8` / `45.5` (`1.106x` AR) | `67.8K`: `30.0 / 17.8` / **`267.4`** (1,800-cap) | **`17.79x` AR / `7.99x` NGRAM** (`p1`), **`8.91x` AR / `15.05x` NGRAM** (`67.8K`); **capped throughput only** (all 6 SGLang outputs hit 1,800-tok cap mid-file at `total_dropped`, identical SHA = identical truncation) |
+
+## Universal PTX 9.1 NVFP4 Split-KV FlashAttention (Zero-Overlay SGLang Plugin)
+
+![Long-Context NVFP4 KV And Suffix Benchmarks](assets/long_context_benchmark.png)
+
+Generalized exact-BF16-dequant NVFP4 Split-KV attention (`csrc/kernels/sm120_nvfp4_nope_attn.cuh`, `integrations/sglang/attn_hooks.py`) supports both RoPE and NoPE full-attention models across `head_dim in {128, 256}` and `GQA in 1..16` (`0 B` static SMEM on `> 48 KiB` dynamic-SMEM kernels; `31.0 KiB` / `31,744 B` static shared union on `D=128` decode plus reduction shared arrays; `0` compile-time `ptxas` spills observed on `nvcc 13.4` `sm_120a`), compared directly against Stock BF16, Auto FP8, and FlashInfer XQA (`600 W`, `--disable-radix-cache`, `cached = 0`, raw JSONs in `benchmarks/results/universal_nvfp4_attn/`).
+
+| Model And Setup | KV Cache Capacity (`max_total_num_tokens`) | Short Context (`c=1` / `c=4` Agg) | Long Context (`c=1`) | 3-Needle NIAH Gate | Cold-L2 Microbench (`q=1` / `q=16`) |
+| --- | ---: | ---: | ---: | --- | --- |
+| `nvidia/Qwen3-32B-NVFP4` (`D=128, GQA=8`, YaRN `131K`) | BF16 `247,744` -> FP8 `495,552` -> **NVFP4 `856,832` (`3.46x` BF16)** | `7.6K`: BF16 `57.2 / 156.7`, FP8 `57.9 / 169.7`, XQA `57.8 / 186.3` -> Attn-Only `59.2 / 183.8` -> **Full `63.5 / 196.6`** (`+11.0% / +25.5%`) | `124K`: BF16 `26.6`, FP8 `35.9`, XQA `42.9` -> Attn-Only `44.1` -> **Full `46.4 tok/s`** (**`+74.4%` BF16, `+29.3%` FP8, `+8.3%` XQA**) | `3/3` PASS @ `124,165` tok (all arms) | `112.6 us` (`1,340.5 GB/s`, `3.22x` FI BF16) / `270.3 us` (`1.41x` XQA) |
+| `nvidia/Qwen3.8-27B-NVFP4` (`D=256, GQA=6`, native `262K`) | BF16 `517,824` -> **NVFP4 `1,655,872` (`3.20x` BF16)** | `4K`: BF16 `68.9 / 227.4`, XQA `68.4 / 233.9` -> Attn-Only `69.1 / 234.5` -> **Full `73.2 / 243.2`** (`+6.3% / +7.0%`) | `64K`: BF16 `58.3`, XQA `65.5` -> **Full `69.5`**; `128K`: BF16 `50.2`, XQA `62.4` -> Attn-Only `62.9` -> **Full `66.1 tok/s`** (**`+31.6%` BF16, `+5.8%` XQA**) | `3/3` PASS @ `128,085` tok (all arms) | `116.7 us` (`1,293.5 GB/s`, `3.14x` FI BF16) / `309.2 us` (`1.185x` FI) |
+
+## Zero-Overlay Multi-Model Dense NVFP4 Matrix (`1x` RTX PRO 6000 Blackwell)
+
+Standalone `cp311-abi3` wheel installed directly into stock `vllm/vllm-openai` (`0.36.0rc1`, `FlashInferCutlassNvFp4LinearKernel`, `vllm-rs` Rust frontend preserved via `_mark_frontend_neutral()`) and stock `lmsysorg/sglang` (`--fp4-gemm-backend flashinfer_cutedsl`) with zero source overlays (`600 W`, `cached = 0`, `pl_ok = True`, `0` degenerate, raw JSONs in `benchmarks/results/dense_model_matrix/`).
+
+| Model | vLLM `c=1` (`Stock -> Plugin`) | vLLM `c=4` / `c=8` / `c=16` | SGLang `c=1` (`Stock -> Plugin`) | SGLang `c=4` / `c=8` / `c=16` | Dispatched Ops, `vllm-rs` TTFT, And Parity Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `AxionML/Qwen3.5-9B-NVFP4` | `175.3 -> 196.1` (**+11.9%**) | **+13.5%** / **+9.3%** / **+8.0%** | `198.4 -> 201.9` (**+1.8%**) | **+1.9%** / **+2.0%** / **+2.3%** | `w4a4_gemm_prequant`, `w4a4_linear`, `w4a4_mlp_prenorm`; `vllm-rs` TTFT vs Stock vLLM `42.2 -> 39.0 ms` (**`-7.6%`**; old Python-frontend plugin was `64.7 ms`) |
+| `nvidia/Qwen3-14B-NVFP4` | `121.4 -> 128.6` (**+6.0%**) | **+5.8%** / **+4.6%** / **+3.6%** | `129.4 -> 131.7` (**+1.8%**) | **+1.8%** / **+1.6%** / **+1.9%** | `prepare_input` fusion (`qwen3-14b-nvfp4_vllm_p5c.json`, `valid=True`): TTFT `-17.2%`, `3.43x` lower `p99_kl` (`0.269`), `mean_kl 0.021` |
+| `nvidia/Qwen3.8-27B-NVFP4` | `61.7 -> 65.1` (**+5.6%**) | **+3.4%** / **+3.8%** / **+2.9%** | `72.6 -> 73.9` (**+1.8%**) | **+1.0%** / **+0.4%** / **+1.1%** | `w4a4_gemm_prequant`, `w4a4_linear`, `w4a4_mlp_prenorm`; `2/4` exact SHA vLLM, `KL 0.0008-0.017`; **caveat (`comparison.valid=False`)**: EOS `4/4 -> 3/4` on both vLLM and SGLang |
+| `nvidia/Qwen3-32B-NVFP4` | `61.3 -> 63.7` (**+3.9%**) | **+3.3%** / **+5.0%** / **+3.5%** | `64.0 -> 65.2` (**+2.0%**) | **+1.8%** / **+2.4%** / **+0.8%** | `w4a4_linear`, `w4a4_mlp_prenorm` (`N=51200` gate-up); `vllm-rs` TTFT vs Stock vLLM `39.5 -> 43.5 ms` (**`+10.1%`**; old Python-frontend plugin was `55.4 ms`) |
+| `nvidia/Qwen3.6-27B-NVFP4` (`W4A16+FP8`) | `61.6 -> 62.7` (**+1.7%**) | **+1.4%** / **+1.1%** / **+0.4%** | `70.6 -> 71.4` (**+1.1%**) | **+0.8%** / **+1.6%** / **+0.6%** | `w4a16_linear`; SGLang (`qwen3.6-27b-nvfp4_sglang_p5c.json`, `valid=True`) `top1 = 1.000` (`256/256`), `KL 0.0008`; **vLLM caveat (`comparison.valid=False`)**: EOS `2/4 -> 1/4` |
+| `nvidia/Gemma-4-31B-IT-NVFP4` | `41.7 -> 42.3` (**+1.4%**) | **+1.5%** / **+1.0%** / **+0.6%** | `41.1 -> 41.3` (**+0.5%**) | **+0.4%** / **+0.3%** / **+2.2%** | `w4a4_linear`; `4/4` EOS, `1/4-2/4` exact SHA, `KL 0.0059-0.019` |
+| `nvidia/Mistral-Medium-3.5-128B-NVFP4` | `15.9 -> 16.1` (**+1.1%**) | **+1.1%** / **+1.7%** / **+1.4%** | Upstream OOM | Upstream OOM | `89 GB` (`367` FP8 + `249` NVFP4) on `1x 96 GB`: vLLM PASS (`91.2 GiB`, `2/4` SHA); SGLang misclassifies `MIXED_PRECISION` as FP8 and OOMs in BF16 `unquant.py` |
+| `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` | `47.6 -> 55.2 req/s` (skipped) | `79.8 -> 88.9` (`c=4`) | `151.6 -> 166.6` (`c=16`) | `M > 64` fast-path | `/v1/systemone` non-causal encoder (`is_causal=False`, `M=155 > 64`, `choice 3/3`): intentionally skipped on vLLM for zero overhead (`*_p5c.json`) |
 
 ## Kernel Bandwidth And Latency
 
@@ -68,56 +132,58 @@ All GPU microbenchmarks flush L2 with a `256 MiB` read-only reduction against me
 
 | Component | Hardware And Shape | Measured Performance | Reference Comparison | Precision And Parity |
 | --- | --- | --- | --- | --- |
-| `W4A4` Fused MLP (`sm120_nvfp4_swapab.cuh`) | RTX PRO 6000 (`188 SMs`), `Muse-Glimmer` (`H=6656, I=19968`) | `157.7 us` (`1,422.2 GB/s = 94.5%`) @ `M=1`; `159.7 us` (`1,404.0 GB/s`) @ `M=16` | `1.80x` CUTLASS, `1.26x` CuTe-DSL | Bit-exact `down_proj` (`cos = 1.000000`, `max = 0.0`) |
-| `W4A4` Fused MLP (`sm120_nvfp4_swapab.cuh`) | RTX PRO 6000, `Qwen3-32B` (`H=5120, I=25600`) / `Qwen3.8-27B` (`I=17408`) | `155.6 us` (`1,421.3 GB/s = 94.5%`) / `107.5 us` (`1,399.2 GB/s = 93.0%`) @ `M=1` | `1.69x-1.70x` CUTLASS, `1.18x-1.34x` CuTe-DSL | Bit-exact `down_proj` (`cos = 1.000000`, `max = 0.0`) |
+| `W4A4` Fused MLP (`sm120_nvfp4_swapab.cuh`) | RTX PRO 6000 (`188 SMs`), `Muse-Glimmer` (`H=6656, I=19968`) | `157.7 us` (`1,422.2 GB/s = 94.5%`) @ `M=1`; `159.7 us` (`1,404.0 GB/s`) @ `M=16` | `1.80x` CUTLASS, `1.263x` CuTe-DSL | Bit-exact `down_proj` (`cos = 1.000000`, `max = 0.0`) |
+| `W4A4` Fused MLP (`sm120_nvfp4_swapab.cuh`) | RTX PRO 6000, `Qwen3-32B` (`H=5120, I=25600`) / `Qwen3.8-27B` (`I=17408`) | `155.6 us` (`1,421.3 GB/s = 94.5%`) / `107.5 us` (`1,399.2 GB/s = 93.0%`) @ `M=1` | `1.686x-1.704x` CUTLASS, `1.18x-1.34x` CuTe-DSL | Bit-exact `down_proj` (`cos = 1.000000`, `max = 0.0`) |
+| `W4A4` `M = 65..128` (`sm120_nvfp4_swapab.cuh`) | RTX PRO 6000 (`M=96, 128`), 4 models fused MLP & narrow `N <= 8192` linears | `M=128` MLP: `184.3 us` Muse, `185.3 us` Qwen3-32B, `137.2 us` Qwen3.8-27B, `102.4 us` Qwen3.5-9B (`0` compile-time `ptxas` spills) | Fused MLP `1.187x-1.607x` CuTe-DSL / `1.140x-1.530x` CUTLASS (`M=96, 128`); narrow vLLM `1.25x-1.73x` CUTLASS (wide `N > 8192` stays `max_m = 64`); live Muse `M=128` batched (`4,035` vs `3,838` baseline prompt tokens, `+5.1%`): `K=16 c=8` per-stream `154.95 -> 172.97` (`+11.6%`, agg e2e `508.65 -> 508.86`, `+0.04%`), `K=8 c=16` per-stream `142.43 -> 155.13` (`+8.9%`, agg e2e `632.50 -> 624.22`, `-1.31%`) | Bit-exact linears (`cos = 1.000000`, `max = 0.0`); MLP min cos `0.99760` (`M=80/96/128`) / `0.99761` (`M=96/128`) (`w4a4_m128_microbench_600w.json`) |
 | `W4A4` Fused MLP (`sm120_nvfp4_swapab.cuh`) | RTX 5090 (`170 SMs`), `Muse-Glimmer` (`H=6656, I=19968`) | `150.5 us` (`1,489.9 GB/s = 93.7%`) @ `M=1`; `154.6 us` (`1,450.5 GB/s = 91.2%`) @ `M=16` | Runtime `get_sm_count()` Split-K (`170 SMs`) | `cos = 0.99949` vs FlashInfer |
-| `W4A16` Swap-AB (`sm120_w4a16_swapab.cuh`) | RTX PRO 6000, `lm_head [202048, 6656]` & fused `o_proj+norm+res [6656, 4096]` | `510.0 us` (`1,484.2 GB/s = 98.6%`) @ `M=1`; `18.4-22.5 us` fused `o_proj` (`M=1..32`) | `1.90x-2.46x` vs unfused Marlin `o_proj` (`35.8-55.3 us`) | Exact BF16 dequant (`cos = 0.999996`, `0` extra VRAM) |
-| `W4A8` Dynamic `1x128` (`sm120_w4a8_gemm.cuh`) | RTX PRO 6000, `o_proj` (`M=48..128`) & `lm_head` (`M=64..1024`) | `30.7-36.9 us` `o_proj`; `899.2-9,697.3 us` `lm_head` (`496 TFLOPS` peak @ `M=1024` `600 W`) | `1.22x-1.39x` Marlin `o_proj`, `1.17x-1.69x` `lm_head`; default `f8f6f4` beats opt-in `mxf8f6f4` by `1.00x-1.06x` (dequant bound) | `cos = 0.99942`, `lm_head KL = 2.3e-4..6.0e-4` |
-| Suffix Matcher & `K=64/128` Graphs (`suffix_matcher.cpp`, `muse_tree_graph_runner.py`) | 16K-64K prompts, 21-bit vocab (`<= 2,097,151`) | `0.081 us` pure C++ (ARM64) / `1.83 us` C-ABI (x86_64) / `4.15 us` pinned `torch.ops` (x86_64); `1.04-4.04 ms` 64K seed | `3.2x-6.4x` vs Python matcher; `100%` `K=64` (`28/28`) & `K=128` (`7/7`) CUDA graph hits | Bit-exact vs Python reference; `0` host syncs in replay |
+| `W4A16` Swap-AB (`sm120_w4a16_swapab.cuh`) | RTX PRO 6000, `lm_head [202048, 6656]` & fused `o_proj+norm+res [6656, 4096]` | `509.9 us` (`1,484.2 GB/s = 98.6%`) @ `M=1`; `18.4-22.5 us` fused `o_proj` (`M=1..32`) | `1.90x-2.455x` vs unfused Marlin `o_proj` (`35.8-55.3 us`) | Exact BF16 dequant (`cos = 0.999996`, `0` extra VRAM) |
+| `W4A8` Dynamic `1x128` (`sm120_w4a8_gemm.cuh`) | RTX PRO 6000 (`300 W`), `o_proj` (`M=48..128`) & `lm_head` (`M=64..1024`) | `30.7-36.9 us` `o_proj`; `899.2-9,697.3 us` `lm_head` (`284.0 TFLOPS` @ `M=1024`, `345.9` max) | `1.222x-1.387x` Marlin `o_proj`, `1.17x-1.69x` `lm_head`; default `f8f6f4` beats opt-in `mxf8f6f4` | `cos = 0.99942`, `lm_head KL = 2.3e-4..6.0e-4` |
+| `NVFP4` Split-KV Attention (`sm120_nvfp4_nope_attn.cuh`) | RTX PRO 6000 (`131K`/`233K`, `D=128/256`, `GQA=4..16`) | `61.4-116.7 us` @ `q=1` (`1,093-1,341 GB/s`); `0 B` static SMEM on `> 48 KiB` dynamic-SMEM kernels (`31.0 KiB` / `31,744 B` on `D=128` decode) | `2.80x-3.22x` FI BF16 (`q=1`); `1.035x-1.10x` XQA (`q=1`), `0.846x-1.564x` (`q=16..64`) | `cos >= 0.999997`, `max_err <= 1.5e-5` (`microbench_cold_l2_600w.json`) |
+| Native Suffix Matcher (`suffix_matcher.cpp`) | x86_64 GPU host (`phase3_suffix_and_graph_receipt.json`) & Apple M5 Pro (`phase6_suffix_microbench_receipt.json`), 64K-256K prompts, 21-bit vocab (`<= 2,097,151`) | x86_64 `torch.ops`: `0.592 ms` 64K / `2.902 ms` 256K seed, `5.40-5.48 us/step`; M5 Pro C-ABI: `0.584 ms` 64K / `2.085 ms` 256K seed, `0.847 us/step` raw, `2.896 us/step` (`4x16K` shadow+markers, `0.738 ms` index) | x86_64 `190.2x` (64K) / `122.7x` (256K) seed, `1.92x-2.10x` step vs Python; `100%` `K=64/128` CG hits; 3-tokenizer BPE next-token recovery `50.3-53.5% -> 93.1-96.6%` JSON & `55.0-58.7% -> 86.3-87.2%` udiff | Bit-exact vs Python reference; generation-isolated async shadow seeding (`40` sync-free verify wrappers) |
 
-## Multi-Model, Consumer RTX 5090, And Power/Quality Parity
+## Consumer RTX 5090, Power Determinism, And Verification Gates
 
 | Target Or Gate | Hardware And Setup | Measured Result | Baseline Comparison | Verification Receipt |
 | --- | --- | --- | --- | --- |
-| `Qwen3-32B-NVFP4` (Zero-Overlay vLLM) | `1x` RTX PRO 6000, stock `vllm 0.36` (Py `3.14`, PyTorch `2.14/cu130`) | `49.5 tok/s` (`48.7-49.5`, EOS PASS) | `+29.9%` vs stock vLLM CUTLASS (`38.1 tok/s`) | Single `cp311-abi3` wheel; `torch.compile(dynamic=True)` bit-exact |
-| `Qwen3-32B-NVFP4` (SGLang) | `1x` RTX PRO 6000 (`600 W`, `4K` / `30K`) | `65.9 tok/s` (`c=1 4K`), `56.7` (`30K`), `189.8 e2e` (`c=4`) | `+8.9%` vs `vLLM` (`60.5`), `+7.3%` vs SGLang CUTLASS (`61.4`) at `c=1 4K` | `12/12` `c=1` & `8/8` `c=8` first-token match (`KL = 2.6e-5 / 6.0e-6`) |
-| `Qwen3.8-27B-NVFP4` + MTP | `1x` RTX PRO 6000 (`300 W` / `600 W`, `4K` / `30K`) | `146.6 tok/s` (`4K 300 W`), `124.0-129.4` (`30K`), `3.33s` wall (`c=4 600 W`) | `1.88x-2.09x` vs `vLLM` at `30K` (`61.9-65.9 tok/s`) | `12/12` `c=1` & `8/8` `c=8` first-token match (`KL = 1.0e-5 / 1.4e-5`) |
+| `Qwen3.8-27B-NVFP4` + MTP | `1x` RTX PRO 6000 (`300 W` / `600 W`, `4K` / `30K`) | `146.6 tok/s` (`4K 300 W`), `124.0-129.4` (`30K`), `3.33s` wall (`c=4 600 W`) | `1.88x-2.09x` vs `vLLM` at `30K` (`61.9-65.9 tok/s`) | `12/12` `c=1` & `8/8` `c=8` first-token match (`median KL = 1.0e-5 / 1.4e-5`) |
 | `Muse-Glimmer-1.5` On RTX 5090 | `1x` RTX 5090 (`32 GB`, `170 SMs`, `T4B=0` default) | `1,781.3 tok/s` `p1` (`1,816.1` `T4B=1`); `720.4` mean Panel L | `2.14x-2.18x` vs Stock SGLang `p1` (`833.4 tok/s`) | `rtx5090_muse_turbo_clean.json`, `/v1/responses` PASS (`leaked_atem=False`) |
-| `300 W` Max-Q Deterministic Parity | `1x` RTX PRO 6000 (`300 W` vs `600 W`, `muse-turbo`) | `2,599.5 tok/s` `p1` (`1,017.6` mean Panel L), `193.7 tok/s` @ `233K` | `4/4` bit-identical SHA256 on `B_edit_panel` and `4/4` on `L_edit_panel_low` | `hybrid_spec/turbo_v32_k512_300w.json` |
-| Long-Context Recall And Tool Calling | `1x` RTX PRO 6000, `Muse-Glimmer-1.5` (`230K` context) | `3/3` needles (`229,947` tok in `48.33s`); `/v1/responses` PASS | `12/12` `c=1` & `8/8` `c=8` first-token match (`KL = 2.5e-5 / 2.3e-5`) | `full_stack_300w_k16_quality_230k.json`, `logit_parity_summary.json` |
-
-*Note: On non-speculative `Qwen3-32B`, `vLLM` remains faster at `c=8..64` due to SGLang's attention backend; `blackwell-nvfp4` leads `c=1..4`.*
+| `300 W` Max-Q Deterministic Parity | `1x` RTX PRO 6000 (`300 W` vs `600 W`, `muse-turbo`) | `2,599.5 tok/s` `p1` (`1,017.6` mean Panel L), `193.7 tok/s` @ `233K` | `4/4` bit-identical SHA-256 on `B_edit_panel` and `4/4` on `L_edit_panel_low` | `hybrid_spec/turbo_v32_k512_300w.json` |
+| `235.8K` Quality Gate (`muse-capacity`) | `1x` RTX PRO 6000, `Muse-Glimmer-1.5` (`NVFP4 KV`) | `3/3` NIAH @ `235,821` tok (`39.2s`), `/v1/responses` tool calling + live Python exec PASS (`all_passed=True`) | Separate `224K` edit (`phase3_combined_t4b0_224k_edit_600w.json`) flagged `echo_detected=true` and is quarantined | `phase3_combined_capacity_quality_gate.json` |
+| Post-Audit Phase 6 Wheel AOT Gate | `1x` RTX PRO 6000 (`600 W`, `csrc/` unmounted, `CSRC_DIR=/nonexistent`, `MITNC-1.0`) | `311/311` pytest PASS (`250/250` SGLang `py3.12` zero-source in `15.06s` + `57/57` guards/validators + `4/4` vLLM `py3.14` in `24.56s`; `38` AOT ops, wheel `6bca470d4b7a...`) | Exact same `cp311-abi3` wheel (`1,288,912 B`, `0` macOS meta) verified across `py3.12+cu134` and `py3.14+cu130` with zero rebuild; `5/5` vLLM smoke checks PASS (incl. reduced-K Triton zero-OOB) | `phase6_clean_wheel_aot_receipt.json` |
+| Local Phase 3 Wheel AOT Gate | `1x` RTX PRO 6000 (`csrc/` unmounted, `CSRC_DIR=/nonexistent`) | `105/105` pytest PASS in `15.81s` (`28` AOT ops, wheel `0dfb581e0f79...`) | Earlier Phase 3 baseline wheel receipt (superseded by post-audit `38`-op `MITNC-1.0` Phase 6 wheel above) | `phase3_suffix_and_graph_receipt.json` |
+| Upstream SGLang Bug Fix (`PR #60269`) | External upstream PR `sgl-project/sglang#60269` | Fixes SWA custom-mask buffer aliasing (`5.715 -> 0.000` max abs error) | Verified in external upstream PR CI / SWA test runs (not stored as a local JSON receipt) | External PR `sgl-project/sglang#60269` |
 
 ## Operator Reference (`torch.ops.blackwell_nvfp4.*`) And Constraints
 
-All 27 core operators (plus `vllm_w4a4_linear` when `blackwell_nvfp4.integrations.vllm` is loaded) carry `@torch.library.register_fake` implementations and pass `torch.library.opcheck` (`28/28` pytest on `sm_120a`).
+`31` core operators (plus `3` vLLM plugin operators when `blackwell_nvfp4.integrations.vllm` is loaded) carry `@torch.library.register_fake` implementations; the remaining `7` core operators (`has_cuda_kernels`, `init_carveouts`, `init_nvfp4_attn_carveouts`, and `suffix_store_{create,destroy,erase,record_outcome}`) use `CompositeImplicitAutograd` (`38` core operators total, with `17` distinct operators exercised by `tests/test_opcheck.py`).
 
 | Operator Group (Count) | Registered Op Names | Source Files | Precision And Shape Constraints |
 | --- | --- | --- | --- |
-| Lifecycle (2) | `has_cuda_kernels`, `init_carveouts` | `csrc/bindings/register_ops.cpp`, `csrc/common/sm120_common.cuh` | Call `blackwell_nvfp4.warmup()` once before CUDA graph capture (`sm_120a`). |
-| `W4A4` Low-Level (6) | `fused_rmsnorm_fp4_quant`, `bf16_to_fp4_quant`, `fused_gate_up_swiglu_fp4`, `w4a4_gemm`, `w4a4_gemm_res`, `w4a4_gemm_postnorm_res` | `csrc/kernels/sm120_nvfp4_swapab.cuh`, `csrc/bindings/w4a4_ops.cu` | `1 <= M <= 64`, `N % 64 == 0`, `K % 256 == 0`, `H <= 8192`; ModelOpt 128x4 swizzled scales. |
+| Lifecycle (3) | `has_cuda_kernels`, `init_carveouts`, `init_nvfp4_attn_carveouts` | `csrc/bindings/register_ops.cpp`, `csrc/bindings/nvfp4_attn_ops.cu` | Call `blackwell_nvfp4.warmup()` once before CUDA graph capture (`sm_120a`); uses `CompositeImplicitAutograd`. |
+| `W4A4` Low-Level (6) | `fused_rmsnorm_fp4_quant`, `bf16_to_fp4_quant`, `fused_gate_up_swiglu_fp4`, `w4a4_gemm`, `w4a4_gemm_res`, `w4a4_gemm_postnorm_res` | `csrc/kernels/sm120_nvfp4_swapab.cuh`, `csrc/bindings/w4a4_ops.cu` | `1 <= M <= 128` (`max_m = 128` default on fused MLP & narrow `N <= 8192`, `64` on wide `N > 8192`), `N % 64 == 0`, `K % 256 == 0`, `H <= 8192`; ModelOpt 128x4 swizzled scales (`padded_N = ((N + 127) // 128) * 128`). |
 | `W4A8` Low-Level (2) | `quant_bf16_to_fp8_1x128`, `w4a8_gemm_1x128` | `csrc/kernels/sm120_w4a8_gemm.cuh`, `csrc/bindings/w4a8_ops.cu` | `K % 128 == 0`, `N % 64 == 0`; raw row-major NVFP4 weights; `use_mxf8=False` default. |
-| `W4A16` Low-Level (2) | `w4a16_gemm`, `w4a16_gemm_postnorm_res` | `csrc/kernels/sm120_w4a16_swapab.cuh`, `csrc/bindings/w4a16_ops.cu` | `1 <= M <= 32`, `N % 64 == 0`, `K % 128 == 0`, `N <= 8192` for postnorm; raw row-major NVFP4 weights. |
+| `W4A16` Low-Level (5) | `w4a16_gemm`, `w4a16_gemm_postnorm_res`, `w4a16_rmsnorm_gemm`, `w4a16_gemm_rmsnorm`, `w4a16_gate_up_swiglu` | `csrc/kernels/sm120_w4a16_swapab.cuh`, `csrc/bindings/w4a16_ops.cu` | `1 <= M <= 64`, `N % 64 == 0`, `K % 128 == 0`, `N <= 8192` for postnorm; raw row-major NVFP4 weights. |
+| Attention (2) | `nvfp4_nope_attn`, `bf16_swa_attn` | `csrc/kernels/sm120_nvfp4_nope_attn.cuh`, `csrc/bindings/nvfp4_attn_ops.cu` | Exact BF16 dequant Split-KV attention (`D in {128, 256}`, `GQA in 1..16`, RoPE and NoPE); stream-keyed workspace pool. |
 | Speculative Tree (1) | `extract_dflash_tree` | `csrc/kernels/sm120_dflash_tree.cuh`, `csrc/bindings/spec_tree_ops.cu` | 1-CTA GPU best-first tree extraction (`float`, `bf16`, `fp16`), zero runtime `load_inline`. |
-| Suffix Store (8) | `suffix_store_{create,destroy,erase,seed,append,record_outcome,match_batch,sync_and_match_batch}` | `csrc/cpu/suffix_matcher.{hpp,cpp}` | CPU pinned int64/int32 tensors; 21-bit packed 3-grams (`vocab <= 2,097,151`). |
-| Functional Composites (6 + 1 vLLM) | `w4a4_linear`, `w4a4_mlp_prenorm`, `w4a4_mlp_postnorm`, `w4a8_linear`, `w4a16_linear`, `w4a16_linear_postnorm_res`, `vllm_w4a4_linear` | `python/blackwell_nvfp4/ops/*.py`, `integrations/vllm/linear_kernel.py` | Pre-allocated static workspace pools (`workspace.py`); `torch.compile(dynamic=True)` safe. |
+| Suffix Store (10) | `suffix_store_{create,destroy,erase,seed,seed_shadow,configure_markers,append,record_outcome,match_batch,sync_and_match_batch}` | `csrc/cpu/suffix_matcher.{hpp,cpp}`, `python/blackwell_nvfp4/ops/suffix_shadow.py` | CPU pinned int64/int32 tensors; 21-bit packed 3-grams (`vocab <= 2,097,151`); generation-isolated `-1`-delimited shadow arenas + general anchor/cursor jumps (`4` lifecycle/control ops use `CompositeImplicitAutograd`). |
+| Functional Composites (9 + 3 vLLM) | `w4a4_{linear,mlp_prenorm,mlp_postnorm}`, `w4a8_linear`, `w4a16_{linear,rmsnorm_linear,linear_postnorm_res,linear_rmsnorm,gate_up_swiglu_linear}`, `vllm_w4a4_{linear,prequant_linear}`, `vllm_w4a16_linear` | `python/blackwell_nvfp4/ops/*.py`, `integrations/vllm/linear_kernel.py` | Stream-keyed pre-allocated workspace pools (`workspace.py`); `torch.compile(dynamic=True)` safe. |
 
 ## Repository Layout
 
 ```text
 blackwell-nvfp4/
-├── pyproject.toml, CMakeLists.txt, cmake/    # scikit-build-core + CMake/Ninja cp311-abi3 build (sm_120a, C++20/CUDA20)
+├── pyproject.toml, CMakeLists.txt, cmake/    # scikit-build-core + CMake/Ninja cp311-abi3 build (sm_120a)
 ├── csrc/
 │   ├── common/, kernels/, bindings/          # Standalone SM120a CUDA/PTX kernels and PyTorch op bindings
-│   └── cpu/suffix_matcher.{hpp,cpp}          # Native C++ suffix matcher
+│   └── cpu/suffix_matcher.{hpp,cpp}          # Native suffix matcher
 ├── python/blackwell_nvfp4/                   # Package API, FakeTensor impls, CLI, SGLang and vLLM plugins
-├── sglang_overlays/python/                   # Full SGLang hybrid speculative stack
+├── sglang_overlays/python/                   # Full SGLang hybrid speculative and NVFP4 KV stack
 ├── scripts/                                  # serve.sh, verify_tables.py, render_hero_chart.py
-├── benchmarks/                               # Benchmark runners and 68 raw JSON receipts in results/
-├── tests/                                    # opcheck, CUDA graph, numerical parity, and suffix tests
+├── benchmarks/                               # Benchmark runners and raw JSON receipts in results/
+├── tests/                                    # opcheck, CUDA graph, parity, attention, suffix, mutation, and contract tests
 └── docs/ARCHITECTURE.md                      # Kernel design, hardware ceilings, and memory layouts
 ```
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`). See [LICENSE](LICENSE).

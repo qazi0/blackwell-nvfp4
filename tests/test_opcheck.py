@@ -37,6 +37,24 @@ def test_suffix_ops_opcheck_cpu():
         tokens = torch.tensor([10, 20, 30, 40, 50, 10, 20, 30], dtype=torch.int64)
         torch.library.opcheck(ns.suffix_store_seed, (store_id, 1, tokens), test_utils=_OPCHECK_UTILS)
         torch.library.opcheck(
+            ns.suffix_store_seed_shadow,
+            (store_id, 1, torch.tensor([100, 101, 102, 103, -1, 200, 201, 202, 203], dtype=torch.int64)),
+            test_utils=_OPCHECK_UTILS,
+        )
+        torch.library.opcheck(
+            ns.suffix_store_configure_markers,
+            (
+                store_id,
+                torch.tensor([1217, 392], dtype=torch.int64),
+                torch.tensor([2], dtype=torch.int32),
+                torch.tensor([144832], dtype=torch.int64),
+                torch.tensor([1], dtype=torch.int32),
+                torch.tensor([198], dtype=torch.int64),
+                torch.tensor([72, 90], dtype=torch.int64),
+            ),
+            test_utils=_OPCHECK_UTILS,
+        )
+        torch.library.opcheck(
             ns.suffix_store_append,
             (store_id, 1, torch.tensor([40, 50], dtype=torch.int64)),
             test_utils=_OPCHECK_UTILS,

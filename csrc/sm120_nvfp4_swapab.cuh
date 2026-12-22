@@ -2,7 +2,7 @@
 // Generic SM120a (Blackwell RTX PRO 6000 / RTX 5090) Swap-AB + Split-K NVFP4 W4A4 GEMM v4,
 // Fused RMSNorm + NVFP4 Quantize, Fused GateUp + SwiGLU + NVFP4 Quantize,
 // Standalone BF16 -> NVFP4 Quantize, and Fused Split-K Reduce (+ Residual / Post-FFN RMSNorm)
-// for arbitrary dense ModelOpt NVFP4 models (1 <= M <= 64, N % 64 == 0, K % 256 == 0).
+// for arbitrary dense ModelOpt NVFP4 models (1 <= M <= 128, N % 64 == 0, K % 256 == 0).
 //
 // Core SM120a Microarchitecture:
 //   1. Native mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64 (weights in A
@@ -283,7 +283,7 @@ __global__ __launch_bounds__(512) void sm120_fused_rmsnorm_fp4_quant_kernel(
 }
 
 // ============================================================================
-// Kernel 0b: Generic BF16 -> NVFP4 Block-16 Quantize (any K % 64 == 0, 1 <= M <= 64)
+// Kernel 0b: Generic BF16 -> NVFP4 Block-16 Quantize (any K % 64 == 0, 1 <= M <= 128)
 // Used for pre-norm models (Qwen3/Llama/Mistral) and standalone W4A4 linear projections.
 // ============================================================================
 template <bool PDL>
@@ -547,6 +547,304 @@ __global__ __launch_bounds__(128, 2) void sm120_fused_gate_up_swiglu_fp4_v3_kern
 }
 
 // ============================================================================
+// Kernel 1b: 65..128-Token 3-Slot Activation Ring Fused GateUp + SwiGLU + FP4Quant
+// ============================================================================
+template <uint32_t NT1, bool PDL>
+__global__ __launch_bounds__(128, 2) void sm120_fused_gate_up_swiglu_fp4_m128_kernel(
+    const uint8_t* __restrict__ act_fp4,
+    const uint8_t* __restrict__ act_sf,
+    const uint8_t* __restrict__ w_fp4,
+    const uint8_t* __restrict__ w_sf,
+    const float* __restrict__ alpha_ptr,
+    const float* __restrict__ down_in_scale_inv_ptr,
+    uint8_t* __restrict__ out_fp4,
+    uint8_t* __restrict__ out_sf,
+    uint32_t M,
+    uint32_t N_OUT,
+    uint32_t K) {
+  static_assert(NT1 == 4u || NT1 == 8u, "NT1 must be 4 (M<=96) or 8 (M<=128)");
+  constexpr uint32_t BK = 256u;
+  constexpr uint32_t BK_BYTES = 128u;
+  constexpr uint32_t HALVES = 4u;
+  constexpr uint32_t NT0 = 8u;
+  constexpr uint32_t M_HALF1 = NT1 * 8u;
+  constexpr uint32_t NT_TOT = NT0 + NT1;
+
+  const uint32_t K_HALF = K >> 1;
+  const uint32_t K_SF = K >> 4;
+  const uint32_t NUM_STAGES = K / BK;
+  const size_t UP_W_OFF = static_cast<size_t>(N_OUT) * K_HALF;
+  const size_t UP_SF_OFF = static_cast<size_t>(N_OUT) * K_SF;
+
+  union SmemUnion {
+    struct {
+      alignas(16) uint8_t  sW[2][64 * BK_BYTES];
+      alignas(16) uint8_t  sB[3][64 * BK_BYTES];
+      alignas(16) uint32_t sSFA[2][HALVES][64];
+      alignas(16) uint32_t sSFB[3][HALVES][64];
+    } main;
+    struct {
+      alignas(16) float up_exch[2][NT_TOT][4][32];
+    } epilogue;
+  };
+  __shared__ SmemUnion smem;
+
+  const uint32_t tid  = threadIdx.x;
+  const uint32_t warp = tid >> 5;
+  const uint32_t lane = tid & 31u;
+  const uint32_t g    = lane >> 2;
+  const uint32_t t    = lane & 3u;
+
+  const uint32_t n0 = blockIdx.x * 32u;
+
+  constexpr uint32_t CHUNKS_PER_ROW = BK_BYTES >> 4;
+  constexpr uint32_t ROWS_PER_PASS  = 128u / CHUNKS_PER_ROW;
+  const uint32_t ld_row_in_pass = tid >> 3;
+  const uint32_t ld_col16       = tid & 7u;
+
+  const uint8_t* gW_gate_base = w_fp4 + static_cast<size_t>(n0 + ld_row_in_pass) * K_HALF + (ld_col16 << 4);
+  const uint8_t* gW_up_base   = gW_gate_base + UP_W_OFF;
+
+  const uint32_t sfa_r32       = tid & 31u;
+  const uint32_t sfa_half_base = tid >> 5;
+  const size_t sfa_gate_base   = sf_offset_128x4(n0 + sfa_r32, sfa_half_base << 2, K_SF);
+  const size_t sfa_up_base     = sfa_gate_base + UP_SF_OFF;
+
+  auto issue_weights = [&](uint32_t st, uint32_t w_buf) {
+    const size_t k_byte_off = static_cast<size_t>(st) * BK_BYTES;
+    const uint32_t sW_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.main.sW[w_buf]));
+    #pragma unroll
+    for (uint32_t pass = 0; pass < 32u / ROWS_PER_PASS; ++pass) {
+      const uint32_t r32 = pass * ROWS_PER_PASS + ld_row_in_pass;
+      const size_t row_off = static_cast<size_t>(pass * ROWS_PER_PASS) * K_HALF + k_byte_off;
+      cp_async_16B_plain(sW_base + swizzle_row<BK_BYTES>(r32,       ld_col16), gW_gate_base + row_off);
+      cp_async_16B_plain(sW_base + swizzle_row<BK_BYTES>(32u + r32, ld_col16), gW_up_base   + row_off);
+    }
+    const size_t st_sf_off = (static_cast<size_t>(st) * HALVES) << 9;
+    const uint32_t dst_g = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.main.sSFA[w_buf][sfa_half_base][sfa_r32]));
+    const uint32_t dst_u = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.main.sSFA[w_buf][sfa_half_base][32u + sfa_r32]));
+    cp_async_4B_plain(dst_g, w_sf + sfa_gate_base + st_sf_off);
+    cp_async_4B_plain(dst_u, w_sf + sfa_up_base   + st_sf_off);
+  };
+
+  auto issue_acts_m0_and_commit = [&](uint32_t st, uint32_t b_slot) {
+    const size_t k_byte_off = static_cast<size_t>(st) * BK_BYTES;
+    const uint32_t sB_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.main.sB[b_slot]));
+    #pragma unroll
+    for (uint32_t r_pass = 0; r_pass < 64u; r_pass += ROWS_PER_PASS) {
+      const uint32_t tok = r_pass + ld_row_in_pass;
+      const uint8_t* src = act_fp4 + static_cast<size_t>(tok) * K_HALF + k_byte_off + (ld_col16 << 4);
+      cp_async_16B_plain(sB_base + swizzle_row<BK_BYTES>(tok, ld_col16), src);
+    }
+    #pragma unroll
+    for (uint32_t idx = tid; idx < HALVES * 64u; idx += 128u) {
+      const uint32_t half = idx >> 6;
+      const uint32_t tok  = idx & 63u;
+      const uint32_t k64_global = st * HALVES + half;
+      const size_t src_off = (static_cast<size_t>(k64_global) << 9)
+                           + ((tok & 31u) << 4)
+                           + ((tok >> 5) << 2);
+      const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.main.sSFB[b_slot][half][tok]));
+      cp_async_4B_plain(dst, act_sf + src_off);
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+  };
+
+  auto issue_acts_m1_and_commit = [&](uint32_t st, uint32_t b_slot) {
+    const size_t k_byte_off = static_cast<size_t>(st) * BK_BYTES;
+    const uint32_t sB_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.main.sB[b_slot]));
+    #pragma unroll
+    for (uint32_t r_pass = 0; r_pass < M_HALF1; r_pass += ROWS_PER_PASS) {
+      const uint32_t local_tok = r_pass + ld_row_in_pass;
+      const uint32_t global_tok = 64u + local_tok;
+      const uint32_t bytes = (global_tok < M) ? 16u : 0u;
+      const uint8_t* src = act_fp4 + static_cast<size_t>(bytes ? global_tok : 0u) * K_HALF + k_byte_off + (ld_col16 << 4);
+      cp_async_16B_pred_zero(sB_base + swizzle_row<BK_BYTES>(local_tok, ld_col16), src, bytes);
+    }
+    constexpr uint32_t TOTAL_SFB1 = HALVES * M_HALF1;
+    #pragma unroll
+    for (uint32_t idx = tid; idx < TOTAL_SFB1; idx += 128u) {
+      const uint32_t half = idx / M_HALF1;
+      const uint32_t local_tok = idx % M_HALF1;
+      const uint32_t global_tok = 64u + local_tok;
+      const uint32_t k64_global = st * HALVES + half;
+      const uint32_t bytes = (global_tok < M) ? 4u : 0u;
+      const size_t src_off = (static_cast<size_t>(k64_global) << 9)
+                           + ((global_tok & 31u) << 4)
+                           + ((global_tok >> 5) << 2);
+      const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.main.sSFB[b_slot][half][local_tok]));
+      cp_async_4B_pred_zero(dst, act_sf + (bytes ? src_off : 0u), bytes);
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+  };
+
+  issue_weights(0u, 0u);
+  PDLWaitPrimary<PDL>();
+  issue_acts_m0_and_commit(0u, 0u);
+  issue_acts_m1_and_commit(0u, 1u);
+
+  const uint32_t a_row     = (warp << 4) + (lane & 15u);
+  const uint32_t sfa_row   = (warp << 4) + g + ((lane & 1u) << 3);
+  const uint32_t a_col_hi  = lane >> 4;
+  const uint32_t b_tok_in8 = lane & 7u;
+  const uint32_t b_col_hi  = (lane >> 3) & 1u;
+
+  float d0[NT0][4];
+  float d1[NT1][4];
+  #pragma unroll
+  for (uint32_t nt = 0; nt < NT0; ++nt) {
+    #pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) d0[nt][j] = 0.0f;
+  }
+  #pragma unroll
+  for (uint32_t nt = 0; nt < NT1; ++nt) {
+    #pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) d1[nt][j] = 0.0f;
+  }
+
+  uint32_t b0 = 0u, b1 = 1u, b2 = 2u;
+
+  #pragma unroll 1
+  for (uint32_t st = 0; st < NUM_STAGES; ++st) {
+    const uint32_t w_buf = st & 1u;
+    const bool has_next = (st + 1u < NUM_STAGES);
+
+    if (has_next) {
+      issue_weights(st + 1u, w_buf ^ 1u);
+      issue_acts_m0_and_commit(st + 1u, b2);
+      asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+    } else {
+      asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+    }
+    __syncthreads();
+
+    const uint32_t sW_base  = static_cast<uint32_t>(__cvta_generic_to_shared(smem.main.sW[w_buf]));
+    const uint32_t sB0_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.main.sB[b0]));
+
+    #pragma unroll
+    for (uint32_t half = 0; half < HALVES; ++half) {
+      uint32_t a0, a1, a2, a3;
+      ldmatrix_x4(a0, a1, a2, a3, sW_base + swizzle_row<BK_BYTES>(a_row, (half << 1) + a_col_hi));
+      const uint32_t sfa = smem.main.sSFA[w_buf][half][sfa_row];
+      const uint32_t b_col16 = (half << 1) + b_col_hi;
+
+      #pragma unroll
+      for (uint32_t nt = 0; nt < NT0; ++nt) {
+        const uint32_t tok_ld = (nt << 3) + b_tok_in8;
+        uint32_t br0, br1;
+        ldmatrix_x2(br0, br1, sB0_base + swizzle_row<BK_BYTES>(tok_ld, b_col16));
+        const uint32_t sfb = smem.main.sSFB[b0][half][(nt << 3) + g];
+        mma_nvfp4_m16n8k64(d0[nt][0], d0[nt][1], d0[nt][2], d0[nt][3],
+                           a0, a1, a2, a3, br0, br1, sfa, sfb);
+      }
+    }
+    __syncthreads();
+
+    if (has_next) {
+      issue_acts_m1_and_commit(st + 1u, b0);
+      asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+    } else {
+      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    }
+    __syncthreads();
+
+    const uint32_t sB1_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.main.sB[b1]));
+
+    #pragma unroll
+    for (uint32_t half = 0; half < HALVES; ++half) {
+      uint32_t a0, a1, a2, a3;
+      ldmatrix_x4(a0, a1, a2, a3, sW_base + swizzle_row<BK_BYTES>(a_row, (half << 1) + a_col_hi));
+      const uint32_t sfa = smem.main.sSFA[w_buf][half][sfa_row];
+      const uint32_t b_col16 = (half << 1) + b_col_hi;
+
+      #pragma unroll
+      for (uint32_t nt = 0; nt < NT1; ++nt) {
+        const uint32_t tok_ld = (nt << 3) + b_tok_in8;
+        uint32_t br0, br1;
+        ldmatrix_x2(br0, br1, sB1_base + swizzle_row<BK_BYTES>(tok_ld, b_col16));
+        const uint32_t sfb = smem.main.sSFB[b1][half][(nt << 3) + g];
+        mma_nvfp4_m16n8k64(d1[nt][0], d1[nt][1], d1[nt][2], d1[nt][3],
+                           a0, a1, a2, a3, br0, br1, sfa, sfb);
+      }
+    }
+    __syncthreads();
+
+    const uint32_t tmp = b2;
+    b2 = b1;
+    b1 = b0;
+    b0 = tmp;
+  }
+
+  PDLTriggerSecondary<PDL>();
+
+  if (warp >= 2u) {
+    const uint32_t w_slot = warp - 2u;
+    #pragma unroll
+    for (uint32_t nt = 0; nt < NT0; ++nt) {
+      #pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        smem.epilogue.up_exch[w_slot][nt][j][lane] = d0[nt][j];
+      }
+    }
+    #pragma unroll
+    for (uint32_t nt = 0; nt < NT1; ++nt) {
+      #pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        smem.epilogue.up_exch[w_slot][NT0 + nt][j][lane] = d1[nt][j];
+      }
+    }
+  }
+  __syncthreads();
+
+  if (warp < 2u) {
+    const float alpha = __ldg(alpha_ptr);
+    const float down_scale_inv = __ldg(down_in_scale_inv_ptr);
+    const uint32_t out_n0 = n0 + (warp << 4);
+
+    #pragma unroll
+    for (uint32_t nt = 0; nt < NT0; ++nt) {
+      const float u0 = smem.epilogue.up_exch[warp][nt][0][lane];
+      const float u1 = smem.epilogue.up_exch[warp][nt][1][lane];
+      const float u2 = smem.epilogue.up_exch[warp][nt][2][lane];
+      const float u3 = smem.epilogue.up_exch[warp][nt][3][lane];
+
+      const uint32_t tok0 = (nt << 3) + (t << 1);
+      const uint32_t tok1 = tok0 + 1u;
+      {
+        float v0 = (tok0 < M) ? fast_silu_mul(d0[nt][0] * alpha, u0 * alpha) : 0.0f;
+        float v8 = (tok0 < M) ? fast_silu_mul(d0[nt][2] * alpha, u2 * alpha) : 0.0f;
+        warp_quantize16_store(v0, v8, down_scale_inv, tok0, M, out_n0, N_OUT, g, out_fp4, out_sf);
+      }
+      {
+        float v0 = (tok1 < M) ? fast_silu_mul(d0[nt][1] * alpha, u1 * alpha) : 0.0f;
+        float v8 = (tok1 < M) ? fast_silu_mul(d0[nt][3] * alpha, u3 * alpha) : 0.0f;
+        warp_quantize16_store(v0, v8, down_scale_inv, tok1, M, out_n0, N_OUT, g, out_fp4, out_sf);
+      }
+    }
+    #pragma unroll
+    for (uint32_t nt = 0; nt < NT1; ++nt) {
+      const float u0 = smem.epilogue.up_exch[warp][NT0 + nt][0][lane];
+      const float u1 = smem.epilogue.up_exch[warp][NT0 + nt][1][lane];
+      const float u2 = smem.epilogue.up_exch[warp][NT0 + nt][2][lane];
+      const float u3 = smem.epilogue.up_exch[warp][NT0 + nt][3][lane];
+
+      const uint32_t tok0 = 64u + (nt << 3) + (t << 1);
+      const uint32_t tok1 = tok0 + 1u;
+      {
+        float v0 = (tok0 < M) ? fast_silu_mul(d1[nt][0] * alpha, u0 * alpha) : 0.0f;
+        float v8 = (tok0 < M) ? fast_silu_mul(d1[nt][2] * alpha, u2 * alpha) : 0.0f;
+        warp_quantize16_store(v0, v8, down_scale_inv, tok0, M, out_n0, N_OUT, g, out_fp4, out_sf);
+      }
+      {
+        float v0 = (tok1 < M) ? fast_silu_mul(d1[nt][1] * alpha, u1 * alpha) : 0.0f;
+        float v8 = (tok1 < M) ? fast_silu_mul(d1[nt][3] * alpha, u3 * alpha) : 0.0f;
+        warp_quantize16_store(v0, v8, down_scale_inv, tok1, M, out_n0, N_OUT, g, out_fp4, out_sf);
+      }
+    }
+  }
+}
+
+// ============================================================================
 // Kernel 2 (v4): Generic 64-Row Zero-Warp-Split-K Swap-AB NVFP4 GEMM
 // Supports any N % 64 == 0, K % BK == 0, SPLIT_K in {1, 2, 3, 4}.
 // When SPLIT_K == 1 and out_bf16 != nullptr, writes scaled BF16 directly (0 partials).
@@ -748,6 +1046,298 @@ __global__ __launch_bounds__(128, 2) void sm120_swapab_splitk_gemm_v3_kernel(
     if (tok1 < M) {
       partials[sk_base + static_cast<size_t>(tok1) * N + row0] = d[nt][1];
       partials[sk_base + static_cast<size_t>(tok1) * N + row8] = d[nt][3];
+    }
+  }
+}
+
+// ============================================================================
+// Kernel 2b: 65..128-Token 3-Slot Activation Ring Swap-AB + Split-K NVFP4 GEMM
+// ============================================================================
+template <uint32_t NT1, uint32_t SPLIT_K, bool PDL>
+__global__ __launch_bounds__(128, 2) void sm120_swapab_splitk_gemm_m128_kernel(
+    const uint8_t* __restrict__ act_fp4,
+    const uint8_t* __restrict__ act_sf,
+    const uint8_t* __restrict__ w_fp4,
+    const uint8_t* __restrict__ w_sf,
+    const float* __restrict__ alpha_ptr,
+    float* __restrict__ partials,
+    bf16_t* __restrict__ out_bf16,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K) {
+  static_assert(NT1 == 4u || NT1 == 8u, "NT1 must be 4 (M<=96) or 8 (M<=128)");
+  constexpr uint32_t BK = 256u;
+  constexpr uint32_t BK_BYTES = 128u;
+  constexpr uint32_t HALVES = 4u;
+  constexpr uint32_t NT0 = 8u;
+  constexpr uint32_t M_HALF1 = NT1 * 8u;
+
+  const uint32_t K_HALF = K >> 1;
+  const uint32_t K_SF = K >> 4;
+  const uint32_t TOTAL_STAGES = K / BK;
+
+  const uint32_t sk = (SPLIT_K > 1) ? blockIdx.y : 0u;
+  const uint32_t base_st  = TOTAL_STAGES / SPLIT_K;
+  const uint32_t rem_st   = TOTAL_STAGES % SPLIT_K;
+  const uint32_t st_begin = sk * base_st + (sk < rem_st ? sk : rem_st);
+  const uint32_t st_count = base_st + (sk < rem_st ? 1u : 0u);
+
+  struct DownSmemM128 {
+    alignas(16) uint8_t  sW[2][64 * BK_BYTES];
+    alignas(16) uint8_t  sB[3][64 * BK_BYTES];
+    alignas(16) uint32_t sSFA[2][HALVES][64];
+    alignas(16) uint32_t sSFB[3][HALVES][64];
+  };
+  __shared__ DownSmemM128 dsmem;
+  auto& sW   = dsmem.sW;
+  auto& sB   = dsmem.sB;
+  auto& sSFA = dsmem.sSFA;
+  auto& sSFB = dsmem.sSFB;
+
+  const uint32_t tid  = threadIdx.x;
+  const uint32_t warp = tid >> 5;
+  const uint32_t lane = tid & 31u;
+  const uint32_t g    = lane >> 2;
+  const uint32_t t    = lane & 3u;
+
+  const uint32_t n0 = blockIdx.x * 64u;
+
+  constexpr uint32_t CHUNKS_PER_ROW = BK_BYTES >> 4;
+  constexpr uint32_t ROWS_PER_PASS  = 128u / CHUNKS_PER_ROW;
+  const uint32_t ld_row_in_pass = tid >> 3;
+  const uint32_t ld_col16       = tid & 7u;
+  const uint8_t* gW_base = w_fp4 + static_cast<size_t>(n0 + ld_row_in_pass) * K_HALF + (ld_col16 << 4);
+
+  const uint32_t sfa_r64       = tid & 63u;
+  const uint32_t sfa_half_base = tid >> 6;
+  const size_t sfa_base_off    = sf_offset_128x4(n0 + sfa_r64, sfa_half_base << 2, K_SF);
+
+  auto issue_weights = [&](uint32_t st, uint32_t w_buf) {
+    const size_t k_byte_off = static_cast<size_t>(st) * BK_BYTES;
+    const uint32_t sW_base = static_cast<uint32_t>(__cvta_generic_to_shared(sW[w_buf]));
+    #pragma unroll
+    for (uint32_t pass = 0; pass < 64u / ROWS_PER_PASS; ++pass) {
+      const uint32_t r64 = pass * ROWS_PER_PASS + ld_row_in_pass;
+      const size_t row_off = static_cast<size_t>(pass * ROWS_PER_PASS) * K_HALF + k_byte_off;
+      cp_async_16B_plain(sW_base + swizzle_row<BK_BYTES>(r64, ld_col16), gW_base + row_off);
+    }
+    const size_t st_sf_off = (static_cast<size_t>(st) * HALVES) << 9;
+    #pragma unroll
+    for (uint32_t hp = 0; hp < HALVES / 2u; ++hp) {
+      const uint32_t half = hp * 2u + sfa_half_base;
+      const size_t h_off = st_sf_off + (static_cast<size_t>(hp * 2u) << 9);
+      const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sSFA[w_buf][half][sfa_r64]));
+      cp_async_4B_plain(dst, w_sf + sfa_base_off + h_off);
+    }
+  };
+
+  auto issue_acts_m0_and_commit = [&](uint32_t st, uint32_t b_slot) {
+    const size_t k_byte_off = static_cast<size_t>(st) * BK_BYTES;
+    const uint32_t sB_base = static_cast<uint32_t>(__cvta_generic_to_shared(sB[b_slot]));
+    #pragma unroll
+    for (uint32_t r_pass = 0; r_pass < 64u; r_pass += ROWS_PER_PASS) {
+      const uint32_t tok = r_pass + ld_row_in_pass;
+      const uint8_t* src = act_fp4 + static_cast<size_t>(tok) * K_HALF + k_byte_off + (ld_col16 << 4);
+      cp_async_16B_plain(sB_base + swizzle_row<BK_BYTES>(tok, ld_col16), src);
+    }
+    #pragma unroll
+    for (uint32_t idx = tid; idx < HALVES * 64u; idx += 128u) {
+      const uint32_t half = idx >> 6;
+      const uint32_t tok  = idx & 63u;
+      const uint32_t k64_global = st * HALVES + half;
+      const size_t src_off = (static_cast<size_t>(k64_global) << 9)
+                           + ((tok & 31u) << 4)
+                           + ((tok >> 5) << 2);
+      const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sSFB[b_slot][half][tok]));
+      cp_async_4B_plain(dst, act_sf + src_off);
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+  };
+
+  auto issue_acts_m1_and_commit = [&](uint32_t st, uint32_t b_slot) {
+    const size_t k_byte_off = static_cast<size_t>(st) * BK_BYTES;
+    const uint32_t sB_base = static_cast<uint32_t>(__cvta_generic_to_shared(sB[b_slot]));
+    #pragma unroll
+    for (uint32_t r_pass = 0; r_pass < M_HALF1; r_pass += ROWS_PER_PASS) {
+      const uint32_t local_tok = r_pass + ld_row_in_pass;
+      const uint32_t global_tok = 64u + local_tok;
+      const uint32_t bytes = (global_tok < M) ? 16u : 0u;
+      const uint8_t* src = act_fp4 + static_cast<size_t>(bytes ? global_tok : 0u) * K_HALF + k_byte_off + (ld_col16 << 4);
+      cp_async_16B_pred_zero(sB_base + swizzle_row<BK_BYTES>(local_tok, ld_col16), src, bytes);
+    }
+    constexpr uint32_t TOTAL_SFB1 = HALVES * M_HALF1;
+    #pragma unroll
+    for (uint32_t idx = tid; idx < TOTAL_SFB1; idx += 128u) {
+      const uint32_t half = idx / M_HALF1;
+      const uint32_t local_tok = idx % M_HALF1;
+      const uint32_t global_tok = 64u + local_tok;
+      const uint32_t k64_global = st * HALVES + half;
+      const uint32_t bytes = (global_tok < M) ? 4u : 0u;
+      const size_t src_off = (static_cast<size_t>(k64_global) << 9)
+                           + ((global_tok & 31u) << 4)
+                           + ((global_tok >> 5) << 2);
+      const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sSFB[b_slot][half][local_tok]));
+      cp_async_4B_pred_zero(dst, act_sf + (bytes ? src_off : 0u), bytes);
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+  };
+
+  if (st_count > 0u) {
+    issue_weights(st_begin, 0u);
+  }
+  PDLWaitPrimary<PDL>();
+  if (st_count > 0u) {
+    issue_acts_m0_and_commit(st_begin, 0u);
+    issue_acts_m1_and_commit(st_begin, 1u);
+  }
+
+  const uint32_t a_row     = (warp << 4) + (lane & 15u);
+  const uint32_t sfa_row   = (warp << 4) + g + ((lane & 1u) << 3);
+  const uint32_t a_col_hi  = lane >> 4;
+  const uint32_t b_tok_in8 = lane & 7u;
+  const uint32_t b_col_hi  = (lane >> 3) & 1u;
+
+  float d0[NT0][4];
+  float d1[NT1][4];
+  #pragma unroll
+  for (uint32_t nt = 0; nt < NT0; ++nt) {
+    #pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) d0[nt][j] = 0.0f;
+  }
+  #pragma unroll
+  for (uint32_t nt = 0; nt < NT1; ++nt) {
+    #pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) d1[nt][j] = 0.0f;
+  }
+
+  uint32_t b0 = 0u, b1 = 1u, b2 = 2u;
+
+  #pragma unroll 1
+  for (uint32_t it = 0; it < st_count; ++it) {
+    const uint32_t st = st_begin + it;
+    const uint32_t w_buf = it & 1u;
+    const bool has_next = (it + 1u < st_count);
+
+    if (has_next) {
+      issue_weights(st + 1u, w_buf ^ 1u);
+      issue_acts_m0_and_commit(st + 1u, b2);
+      asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+    } else {
+      asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+    }
+    __syncthreads();
+
+    const uint32_t sW_base  = static_cast<uint32_t>(__cvta_generic_to_shared(sW[w_buf]));
+    const uint32_t sB0_base = static_cast<uint32_t>(__cvta_generic_to_shared(sB[b0]));
+
+    #pragma unroll
+    for (uint32_t half = 0; half < HALVES; ++half) {
+      uint32_t a0, a1, a2, a3;
+      ldmatrix_x4(a0, a1, a2, a3, sW_base + swizzle_row<BK_BYTES>(a_row, (half << 1) + a_col_hi));
+      const uint32_t sfa = sSFA[w_buf][half][sfa_row];
+      const uint32_t b_col16 = (half << 1) + b_col_hi;
+
+      #pragma unroll
+      for (uint32_t nt = 0; nt < NT0; ++nt) {
+        const uint32_t tok_ld = (nt << 3) + b_tok_in8;
+        uint32_t br0, br1;
+        ldmatrix_x2(br0, br1, sB0_base + swizzle_row<BK_BYTES>(tok_ld, b_col16));
+        const uint32_t sfb = sSFB[b0][half][(nt << 3) + g];
+        mma_nvfp4_m16n8k64(d0[nt][0], d0[nt][1], d0[nt][2], d0[nt][3],
+                           a0, a1, a2, a3, br0, br1, sfa, sfb);
+      }
+    }
+    __syncthreads();
+
+    if (has_next) {
+      issue_acts_m1_and_commit(st + 1u, b0);
+      asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+    } else {
+      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    }
+    __syncthreads();
+
+    const uint32_t sB1_base = static_cast<uint32_t>(__cvta_generic_to_shared(sB[b1]));
+
+    #pragma unroll
+    for (uint32_t half = 0; half < HALVES; ++half) {
+      uint32_t a0, a1, a2, a3;
+      ldmatrix_x4(a0, a1, a2, a3, sW_base + swizzle_row<BK_BYTES>(a_row, (half << 1) + a_col_hi));
+      const uint32_t sfa = sSFA[w_buf][half][sfa_row];
+      const uint32_t b_col16 = (half << 1) + b_col_hi;
+
+      #pragma unroll
+      for (uint32_t nt = 0; nt < NT1; ++nt) {
+        const uint32_t tok_ld = (nt << 3) + b_tok_in8;
+        uint32_t br0, br1;
+        ldmatrix_x2(br0, br1, sB1_base + swizzle_row<BK_BYTES>(tok_ld, b_col16));
+        const uint32_t sfb = sSFB[b1][half][(nt << 3) + g];
+        mma_nvfp4_m16n8k64(d1[nt][0], d1[nt][1], d1[nt][2], d1[nt][3],
+                           a0, a1, a2, a3, br0, br1, sfa, sfb);
+      }
+    }
+    __syncthreads();
+
+    const uint32_t tmp = b2;
+    b2 = b1;
+    b1 = b0;
+    b0 = tmp;
+  }
+
+  PDLTriggerSecondary<PDL>();
+
+  const uint32_t row0 = n0 + (warp << 4) + g;
+  const uint32_t row8 = row0 + 8u;
+  if constexpr (SPLIT_K == 1) {
+    if (out_bf16 != nullptr) {
+      const float alpha = __ldg(alpha_ptr);
+      #pragma unroll
+      for (uint32_t nt = 0; nt < NT0; ++nt) {
+        const uint32_t tok0 = (nt << 3) + (t << 1);
+        const uint32_t tok1 = tok0 + 1u;
+        out_bf16[static_cast<size_t>(tok0) * N + row0] = __float2bfloat16_rn(d0[nt][0] * alpha);
+        out_bf16[static_cast<size_t>(tok0) * N + row8] = __float2bfloat16_rn(d0[nt][2] * alpha);
+        out_bf16[static_cast<size_t>(tok1) * N + row0] = __float2bfloat16_rn(d0[nt][1] * alpha);
+        out_bf16[static_cast<size_t>(tok1) * N + row8] = __float2bfloat16_rn(d0[nt][3] * alpha);
+      }
+      #pragma unroll
+      for (uint32_t nt = 0; nt < NT1; ++nt) {
+        const uint32_t tok0 = 64u + (nt << 3) + (t << 1);
+        const uint32_t tok1 = tok0 + 1u;
+        if (tok0 < M) {
+          out_bf16[static_cast<size_t>(tok0) * N + row0] = __float2bfloat16_rn(d1[nt][0] * alpha);
+          out_bf16[static_cast<size_t>(tok0) * N + row8] = __float2bfloat16_rn(d1[nt][2] * alpha);
+        }
+        if (tok1 < M) {
+          out_bf16[static_cast<size_t>(tok1) * N + row0] = __float2bfloat16_rn(d1[nt][1] * alpha);
+          out_bf16[static_cast<size_t>(tok1) * N + row8] = __float2bfloat16_rn(d1[nt][3] * alpha);
+        }
+      }
+      return;
+    }
+  }
+
+  const size_t sk_base = static_cast<size_t>(sk) * M * N;
+  #pragma unroll
+  for (uint32_t nt = 0; nt < NT0; ++nt) {
+    const uint32_t tok0 = (nt << 3) + (t << 1);
+    const uint32_t tok1 = tok0 + 1u;
+    partials[sk_base + static_cast<size_t>(tok0) * N + row0] = d0[nt][0];
+    partials[sk_base + static_cast<size_t>(tok0) * N + row8] = d0[nt][2];
+    partials[sk_base + static_cast<size_t>(tok1) * N + row0] = d0[nt][1];
+    partials[sk_base + static_cast<size_t>(tok1) * N + row8] = d0[nt][3];
+  }
+  #pragma unroll
+  for (uint32_t nt = 0; nt < NT1; ++nt) {
+    const uint32_t tok0 = 64u + (nt << 3) + (t << 1);
+    const uint32_t tok1 = tok0 + 1u;
+    if (tok0 < M) {
+      partials[sk_base + static_cast<size_t>(tok0) * N + row0] = d1[nt][0];
+      partials[sk_base + static_cast<size_t>(tok0) * N + row8] = d1[nt][2];
+    }
+    if (tok1 < M) {
+      partials[sk_base + static_cast<size_t>(tok1) * N + row0] = d1[nt][1];
+      partials[sk_base + static_cast<size_t>(tok1) * N + row8] = d1[nt][3];
     }
   }
 }
@@ -1005,6 +1595,17 @@ struct MuseSm120Nvfp4Ops {
     ensure_max_shared_carveout<sm120_swapab_splitk_gemm_v3_kernel<2, 256, 4, true>>();
     ensure_max_shared_carveout<sm120_swapab_splitk_gemm_v3_kernel<4, 256, 4, true>>();
     ensure_max_shared_carveout<sm120_swapab_splitk_gemm_v3_kernel<8, 256, 4, true>>();
+
+    ensure_max_shared_carveout<sm120_fused_gate_up_swiglu_fp4_m128_kernel<4, true>>();
+    ensure_max_shared_carveout<sm120_fused_gate_up_swiglu_fp4_m128_kernel<8, true>>();
+    ensure_max_shared_carveout<sm120_swapab_splitk_gemm_m128_kernel<4, 1, true>>();
+    ensure_max_shared_carveout<sm120_swapab_splitk_gemm_m128_kernel<8, 1, true>>();
+    ensure_max_shared_carveout<sm120_swapab_splitk_gemm_m128_kernel<4, 2, true>>();
+    ensure_max_shared_carveout<sm120_swapab_splitk_gemm_m128_kernel<8, 2, true>>();
+    ensure_max_shared_carveout<sm120_swapab_splitk_gemm_m128_kernel<4, 3, true>>();
+    ensure_max_shared_carveout<sm120_swapab_splitk_gemm_m128_kernel<8, 3, true>>();
+    ensure_max_shared_carveout<sm120_swapab_splitk_gemm_m128_kernel<4, 4, true>>();
+    ensure_max_shared_carveout<sm120_swapab_splitk_gemm_m128_kernel<8, 4, true>>();
   }
 
   static void fused_rmsnorm_fp4_quant(
@@ -1026,7 +1627,7 @@ struct MuseSm120Nvfp4Ops {
     check_byte_tensor(out_sf, "out_sf");
     const uint32_t M = static_cast<uint32_t>(rows.unwrap());
     const uint32_t H = static_cast<uint32_t>(cols.unwrap());
-    CHECK_HOST(M >= 1 && M <= 64) << "M must be in [1, 64], got " << M;
+    CHECK_HOST(M >= 1 && M <= 128) << "M must be in [1, 128], got " << M;
     CHECK_HOST(H % 64 == 0 && H <= 8192) << "H must be multiple of 64 and <= 8192, got " << H;
     CHECK_HOST(out_fp4.size(0) == M && out_fp4.size(1) == H / 2) << "out_fp4 shape mismatch";
     CHECK_HOST(out_sf.numel() >= static_cast<int64_t>(128) * (H / 16)) << "out_sf too small";
@@ -1059,7 +1660,7 @@ struct MuseSm120Nvfp4Ops {
     check_byte_tensor(out_sf, "out_sf");
     const uint32_t M = static_cast<uint32_t>(rows.unwrap());
     const uint32_t K = static_cast<uint32_t>(cols.unwrap());
-    CHECK_HOST(M >= 1 && M <= 64) << "M must be in [1, 64], got " << M;
+    CHECK_HOST(M >= 1 && M <= 128) << "M must be in [1, 128], got " << M;
     CHECK_HOST(K % 64 == 0) << "K must be multiple of 64, got " << K;
     CHECK_HOST(out_fp4.size(0) == M && out_fp4.size(1) == K / 2) << "out_fp4 shape mismatch";
     CHECK_HOST(out_sf.numel() >= static_cast<int64_t>(128) * (K / 16)) << "out_sf too small";
@@ -1099,17 +1700,34 @@ struct MuseSm120Nvfp4Ops {
     const uint32_t M = static_cast<uint32_t>(act_fp4.size(0));
     const uint32_t K = static_cast<uint32_t>(act_fp4.size(1)) * 2u;
     const uint32_t N_OUT = static_cast<uint32_t>(w_fp4.size(0)) / 2u;
-    CHECK_HOST(M >= 1 && M <= 64) << "M must be in [1, 64], got " << M;
+    CHECK_HOST(M >= 1 && M <= 128) << "M must be in [1, 128], got " << M;
     CHECK_HOST(N_OUT % 128 == 0 && K % 256 == 0) << "N_OUT%128 and K%256 required";
     CHECK_HOST(w_fp4.size(0) == 2 * N_OUT && w_fp4.size(1) == K / 2) << "w_fp4 shape mismatch";
     CHECK_HOST(out_fp4.size(0) == M && out_fp4.size(1) == N_OUT / 2) << "out_fp4 shape mismatch";
     CHECK_HOST(act_sf.numel() >= static_cast<int64_t>(128) * (K / 16)) << "act_sf too small";
+    CHECK_HOST(w_sf.numel() >= static_cast<int64_t>((2u * N_OUT + 127u) / 128u) * 128 * (K / 16))
+        << "w_sf too small for 128-row swizzled NVFP4 layout";
     CHECK_HOST(out_sf.numel() >= static_cast<int64_t>(128) * (N_OUT / 16)) << "out_sf too small";
 
     const uint32_t grid_x = N_OUT / 32u;
     const bool use_bk512 = (M <= 16u) && (K % 512u == 0u);
     auto launch = [&]<uint32_t NT, uint32_t BK>() {
       constexpr auto fn = sm120_fused_gate_up_swiglu_fp4_v3_kernel<NT, BK, true>;
+      ensure_max_shared_carveout<fn>();
+      LaunchKernel({grid_x}, 128, dev.unwrap()).enable_pdl(true)(
+          fn,
+          static_cast<const uint8_t*>(act_fp4.data_ptr()),
+          static_cast<const uint8_t*>(act_sf.data_ptr()),
+          static_cast<const uint8_t*>(w_fp4.data_ptr()),
+          static_cast<const uint8_t*>(w_sf.data_ptr()),
+          static_cast<const float*>(alpha.data_ptr()),
+          static_cast<const float*>(down_in_scale_inv.data_ptr()),
+          static_cast<uint8_t*>(out_fp4.data_ptr()),
+          static_cast<uint8_t*>(out_sf.data_ptr()),
+          M, N_OUT, K);
+    };
+    auto launch_m128 = [&]<uint32_t NT1>() {
+      constexpr auto fn = sm120_fused_gate_up_swiglu_fp4_m128_kernel<NT1, true>;
       ensure_max_shared_carveout<fn>();
       LaunchKernel({grid_x}, 128, dev.unwrap()).enable_pdl(true)(
           fn,
@@ -1131,8 +1749,12 @@ struct MuseSm120Nvfp4Ops {
       else           launch.template operator()<2, 256>();
     } else if (M <= 32u) {
       launch.template operator()<4, 256>();
-    } else {
+    } else if (M <= 64u) {
       launch.template operator()<8, 256>();
+    } else if (M <= 96u) {
+      launch_m128.template operator()<4>();
+    } else {
+      launch_m128.template operator()<8>();
     }
   }
 
@@ -1159,9 +1781,13 @@ struct MuseSm120Nvfp4Ops {
     const uint32_t M = static_cast<uint32_t>(rows.unwrap());
     const uint32_t N = static_cast<uint32_t>(nout.unwrap());
     const uint32_t K = static_cast<uint32_t>(act_fp4.size(1)) * 2u;
-    CHECK_HOST(M >= 1 && M <= 64) << "M must be in [1, 64], got " << M;
+    CHECK_HOST(M >= 1 && M <= 128) << "M must be in [1, 128], got " << M;
     CHECK_HOST(N % 64 == 0 && K % 256 == 0) << "N%64 and K%256 required, got N=" << N << " K=" << K;
+    CHECK_HOST(act_fp4.size(0) == M) << "act_fp4 rows must match out rows";
     CHECK_HOST(w_fp4.size(0) == N && w_fp4.size(1) == K / 2) << "w_fp4 shape mismatch";
+    CHECK_HOST(act_sf.numel() >= static_cast<int64_t>(128) * (K / 16)) << "act_sf too small";
+    CHECK_HOST(w_sf.numel() >= static_cast<int64_t>((N + 127u) / 128u) * 128 * (K / 16))
+        << "w_sf too small for 128-row swizzled NVFP4 layout";
 
     const uint32_t grid_x = N / 64u;
     const bool use_bk512 = (M <= 16u) && (K % 512u == 0u);
@@ -1202,11 +1828,50 @@ struct MuseSm120Nvfp4Ops {
             M, N);
       }
     };
+    auto launch_m128 = [&]<uint32_t NT1, uint32_t SK>() {
+      constexpr auto fn = sm120_swapab_splitk_gemm_m128_kernel<NT1, SK, true>;
+      ensure_max_shared_carveout<fn>();
+      if constexpr (SK == 1) {
+        LaunchKernel({grid_x, 1}, 128, dev.unwrap()).enable_pdl(true)(
+            fn,
+            static_cast<const uint8_t*>(act_fp4.data_ptr()),
+            static_cast<const uint8_t*>(act_sf.data_ptr()),
+            static_cast<const uint8_t*>(w_fp4.data_ptr()),
+            static_cast<const uint8_t*>(w_sf.data_ptr()),
+            static_cast<const float*>(alpha.data_ptr()),
+            nullptr,
+            static_cast<bf16_t*>(out.data_ptr()),
+            M, N, K);
+      } else {
+        LaunchKernel({grid_x, SK}, 128, dev.unwrap()).enable_pdl(true)(
+            fn,
+            static_cast<const uint8_t*>(act_fp4.data_ptr()),
+            static_cast<const uint8_t*>(act_sf.data_ptr()),
+            static_cast<const uint8_t*>(w_fp4.data_ptr()),
+            static_cast<const uint8_t*>(w_sf.data_ptr()),
+            static_cast<const float*>(alpha.data_ptr()),
+            static_cast<float*>(partials.data_ptr()),
+            nullptr,
+            M, N, K);
+        LaunchKernel({(total_vec4 + 255u) / 256u}, 256, dev.unwrap()).enable_pdl(true)(
+            sm120_splitk_reduce_bf16_kernel<SK, true>,
+            static_cast<const float*>(partials.data_ptr()),
+            static_cast<const float*>(alpha.data_ptr()),
+            static_cast<bf16_t*>(out.data_ptr()),
+            M, N);
+      }
+    };
     auto dispatch_nt_bk = [&]<uint32_t NT, uint32_t BK>() {
       if (sk == 4u)      launch.template operator()<NT, BK, 4>();
       else if (sk == 3u) launch.template operator()<NT, BK, 3>();
       else if (sk == 2u) launch.template operator()<NT, BK, 2>();
       else               launch.template operator()<NT, BK, 1>();
+    };
+    auto dispatch_m128 = [&]<uint32_t NT1>() {
+      if (sk == 4u)      launch_m128.template operator()<NT1, 4>();
+      else if (sk == 3u) launch_m128.template operator()<NT1, 3>();
+      else if (sk == 2u) launch_m128.template operator()<NT1, 2>();
+      else               launch_m128.template operator()<NT1, 1>();
     };
     if (M <= 8u) {
       if (use_bk512) dispatch_nt_bk.template operator()<1, 512>();
@@ -1216,8 +1881,12 @@ struct MuseSm120Nvfp4Ops {
       else           dispatch_nt_bk.template operator()<2, 256>();
     } else if (M <= 32u) {
       dispatch_nt_bk.template operator()<4, 256>();
-    } else {
+    } else if (M <= 64u) {
       dispatch_nt_bk.template operator()<8, 256>();
+    } else if (M <= 96u) {
+      dispatch_m128.template operator()<4>();
+    } else {
+      dispatch_m128.template operator()<8>();
     }
   }
 
@@ -1246,9 +1915,13 @@ struct MuseSm120Nvfp4Ops {
     const uint32_t M = static_cast<uint32_t>(rows.unwrap());
     const uint32_t N = static_cast<uint32_t>(nout.unwrap());
     const uint32_t K = static_cast<uint32_t>(act_fp4.size(1)) * 2u;
-    CHECK_HOST(M >= 1 && M <= 64) << "M must be in [1, 64], got " << M;
+    CHECK_HOST(M >= 1 && M <= 128) << "M must be in [1, 128], got " << M;
     CHECK_HOST(N % 64 == 0 && K % 256 == 0) << "N%64 and K%256 required";
+    CHECK_HOST(act_fp4.size(0) == M) << "act_fp4 rows must match out rows";
     CHECK_HOST(w_fp4.size(0) == N && w_fp4.size(1) == K / 2) << "w_fp4 shape mismatch";
+    CHECK_HOST(act_sf.numel() >= static_cast<int64_t>(128) * (K / 16)) << "act_sf too small";
+    CHECK_HOST(w_sf.numel() >= static_cast<int64_t>((N + 127u) / 128u) * 128 * (K / 16))
+        << "w_sf too small for 128-row swizzled NVFP4 layout";
 
     const uint32_t grid_x = N / 64u;
     const bool use_bk512 = (M <= 16u) && (K % 512u == 0u);
@@ -1278,11 +1951,38 @@ struct MuseSm120Nvfp4Ops {
           static_cast<bf16_t*>(out.data_ptr()),
           M, N);
     };
+    auto launch_m128 = [&]<uint32_t NT1, uint32_t SK>() {
+      constexpr auto fn = sm120_swapab_splitk_gemm_m128_kernel<NT1, SK, true>;
+      ensure_max_shared_carveout<fn>();
+      LaunchKernel({grid_x, SK}, 128, dev.unwrap()).enable_pdl(true)(
+          fn,
+          static_cast<const uint8_t*>(act_fp4.data_ptr()),
+          static_cast<const uint8_t*>(act_sf.data_ptr()),
+          static_cast<const uint8_t*>(w_fp4.data_ptr()),
+          static_cast<const uint8_t*>(w_sf.data_ptr()),
+          static_cast<const float*>(alpha.data_ptr()),
+          static_cast<float*>(partials.data_ptr()),
+          nullptr,
+          M, N, K);
+      LaunchKernel({(total_vec4 + 255u) / 256u}, 256, dev.unwrap()).enable_pdl(true)(
+          sm120_splitk_reduce_res_bf16_kernel<SK, true>,
+          static_cast<const float*>(partials.data_ptr()),
+          static_cast<const float*>(alpha.data_ptr()),
+          static_cast<const bf16_t*>(residual.data_ptr()),
+          static_cast<bf16_t*>(out.data_ptr()),
+          M, N);
+    };
     auto dispatch_nt_bk = [&]<uint32_t NT, uint32_t BK>() {
       if (sk == 4u)      launch.template operator()<NT, BK, 4>();
       else if (sk == 3u) launch.template operator()<NT, BK, 3>();
       else if (sk == 2u) launch.template operator()<NT, BK, 2>();
       else               launch.template operator()<NT, BK, 1>();
+    };
+    auto dispatch_m128 = [&]<uint32_t NT1>() {
+      if (sk == 4u)      launch_m128.template operator()<NT1, 4>();
+      else if (sk == 3u) launch_m128.template operator()<NT1, 3>();
+      else if (sk == 2u) launch_m128.template operator()<NT1, 2>();
+      else               launch_m128.template operator()<NT1, 1>();
     };
     if (M <= 8u) {
       if (use_bk512) dispatch_nt_bk.template operator()<1, 512>();
@@ -1292,8 +1992,12 @@ struct MuseSm120Nvfp4Ops {
       else           dispatch_nt_bk.template operator()<2, 256>();
     } else if (M <= 32u) {
       dispatch_nt_bk.template operator()<4, 256>();
-    } else {
+    } else if (M <= 64u) {
       dispatch_nt_bk.template operator()<8, 256>();
+    } else if (M <= 96u) {
+      dispatch_m128.template operator()<4>();
+    } else {
+      dispatch_m128.template operator()<8>();
     }
   }
 
@@ -1325,9 +2029,13 @@ struct MuseSm120Nvfp4Ops {
     const uint32_t M = static_cast<uint32_t>(rows.unwrap());
     const uint32_t H = static_cast<uint32_t>(hdim.unwrap());
     const uint32_t K = static_cast<uint32_t>(act_fp4.size(1)) * 2u;
-    CHECK_HOST(M >= 1 && M <= 64) << "M must be in [1, 64], got " << M;
+    CHECK_HOST(M >= 1 && M <= 128) << "M must be in [1, 128], got " << M;
     CHECK_HOST(H % 64 == 0 && H <= 8192 && K % 256 == 0) << "H%64 (<=8192) and K%256 required";
+    CHECK_HOST(act_fp4.size(0) == M) << "act_fp4 rows must match out rows";
     CHECK_HOST(w_fp4.size(0) == H && w_fp4.size(1) == K / 2) << "w_fp4 shape mismatch";
+    CHECK_HOST(act_sf.numel() >= static_cast<int64_t>(128) * (K / 16)) << "act_sf too small";
+    CHECK_HOST(w_sf.numel() >= static_cast<int64_t>((H + 127u) / 128u) * 128 * (K / 16))
+        << "w_sf too small for 128-row swizzled NVFP4 layout";
 
     const uint32_t grid_x = H / 64u;
     const bool use_bk512 = (M <= 16u) && (K % 512u == 0u);
@@ -1360,11 +2068,42 @@ struct MuseSm120Nvfp4Ops {
           static_cast<bf16_t*>(out.data_ptr()),
           M);
     };
+    auto launch_m128 = [&]<uint32_t NT1, uint32_t SK>() {
+      constexpr auto fn = sm120_swapab_splitk_gemm_m128_kernel<NT1, SK, true>;
+      ensure_max_shared_carveout<fn>();
+      LaunchKernel({grid_x, SK}, 128, dev.unwrap()).enable_pdl(true)(
+          fn,
+          static_cast<const uint8_t*>(act_fp4.data_ptr()),
+          static_cast<const uint8_t*>(act_sf.data_ptr()),
+          static_cast<const uint8_t*>(w_fp4.data_ptr()),
+          static_cast<const uint8_t*>(w_sf.data_ptr()),
+          static_cast<const float*>(alpha.data_ptr()),
+          static_cast<float*>(partials.data_ptr()),
+          nullptr,
+          M, H, K);
+      LaunchKernel({M}, 512, dev.unwrap()).enable_pdl(true)(
+          sm120_splitk_reduce_postnorm_res_kernel<SK, true>,
+          static_cast<const float*>(partials.data_ptr()),
+          static_cast<const float*>(alpha.data_ptr()),
+          static_cast<const bf16_t*>(norm_w.data_ptr()),
+          static_cast<const bf16_t*>(residual.data_ptr()),
+          static_cast<float>(eps),
+          1.0f / static_cast<float>(H),
+          H,
+          static_cast<bf16_t*>(out.data_ptr()),
+          M);
+    };
     auto dispatch_nt_bk = [&]<uint32_t NT, uint32_t BK>() {
       if (sk == 4u)      launch.template operator()<NT, BK, 4>();
       else if (sk == 3u) launch.template operator()<NT, BK, 3>();
       else if (sk == 2u) launch.template operator()<NT, BK, 2>();
       else               launch.template operator()<NT, BK, 1>();
+    };
+    auto dispatch_m128 = [&]<uint32_t NT1>() {
+      if (sk == 4u)      launch_m128.template operator()<NT1, 4>();
+      else if (sk == 3u) launch_m128.template operator()<NT1, 3>();
+      else if (sk == 2u) launch_m128.template operator()<NT1, 2>();
+      else               launch_m128.template operator()<NT1, 1>();
     };
     if (M <= 8u) {
       if (use_bk512) dispatch_nt_bk.template operator()<1, 512>();
@@ -1374,8 +2113,12 @@ struct MuseSm120Nvfp4Ops {
       else           dispatch_nt_bk.template operator()<2, 256>();
     } else if (M <= 32u) {
       dispatch_nt_bk.template operator()<4, 256>();
-    } else {
+    } else if (M <= 64u) {
       dispatch_nt_bk.template operator()<8, 256>();
+    } else if (M <= 96u) {
+      dispatch_m128.template operator()<4>();
+    } else {
+      dispatch_m128.template operator()<8>();
     }
   }
 };

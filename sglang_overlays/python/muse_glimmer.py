@@ -313,8 +313,13 @@ class MuseGlimmerAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         return_pre_o_proj: bool = False,
+        precomputed_qkvg: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if self.fuse_qkv_gate:
+        if precomputed_qkvg is not None:
+            q, k, v, gate = precomputed_qkvg.split(
+                [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
+            )
+        elif self.fuse_qkv_gate:
             qkvg, _ = self.qkv_gate_proj(hidden_states)
             q, k, v, gate = qkvg.split(
                 [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
@@ -390,22 +395,39 @@ class MuseGlimmerDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
         if self._use_t4c_o_proj:
             from sglang.srt.models.muse_sm120_t4c import (
                 can_run_t4c_o_proj_fused,
+                can_run_t4c_qkv_gate_fused,
                 run_t4c_o_proj_postnorm_res,
+                run_t4c_rmsnorm_qkv_gate,
             )
+
+            precomputed_qkvg = None
+            if can_run_t4c_qkv_gate_fused(self, hidden_states):
+                precomputed_qkvg = run_t4c_rmsnorm_qkv_gate(self, hidden_states)
+            else:
+                hidden_states = self.input_layernorm(hidden_states)
 
             if can_run_t4c_o_proj_fused(self, hidden_states):
                 attn_out = self.self_attn(
-                    positions, hidden_states, forward_batch, return_pre_o_proj=True
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    return_pre_o_proj=True,
+                    precomputed_qkvg=precomputed_qkvg,
                 )
                 hidden_states = run_t4c_o_proj_postnorm_res(self, attn_out, residual)
             else:
-                hidden_states = self.self_attn(positions, hidden_states, forward_batch)
+                hidden_states = self.self_attn(
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    precomputed_qkvg=precomputed_qkvg,
+                )
                 hidden_states = residual + self.post_attn_norm(hidden_states)
         else:
+            hidden_states = self.input_layernorm(hidden_states)
             hidden_states = self.self_attn(positions, hidden_states, forward_batch)
             hidden_states = residual + self.post_attn_norm(hidden_states)
 

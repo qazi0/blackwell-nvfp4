@@ -1,0 +1,20 @@
+{
+  "timestamp": "2026-12-21T19:54:17Z",
+  "label": "phase3_combined_t4b0_224k_edit_600w",
+  "model": "muse-glimmer-1.5",
+  "prompt_tokens": 224196,
+  "cached_tokens": 0,
+  "completion_tokens": 5141,
+  "reasoning_chars": 15501,
+  "content_chars": 6758,
+  "ttft_s": 35.383,
+  "gen_s": 3.179,
+  "wall_s": 38.563,
+  "decode_tok_s": 1616.74,
+  "finish_reason": "stop",
+  "eos_reached": true,
+  "ast_ok": true,
+  "echo_detected": true,
+  "fix1_guard": true,
+  "fix2_lock": true
+}

@@ -89,6 +89,7 @@ set(BW_CUDA_GEMM_SOURCES
   csrc/bindings/w4a4_ops.cu
   csrc/bindings/w4a8_ops.cu
   csrc/bindings/w4a16_ops.cu
+  csrc/bindings/nvfp4_attn_ops.cu
 )
 
 set(BW_CUDA_SPEC_SOURCES

@@ -1,0 +1,212 @@
+{
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "sm": "12.0",
+  "sms": 188,
+  "l2_info": {
+    "device_id": 0,
+    "l2_size_bytes": 134217728,
+    "max_persisting_bytes": 83886080,
+    "current_limit_bytes": 25165824
+  },
+  "workloads": {
+    "t4a_scratch_14p5mb_x52": {
+      "unpinned": {
+        "buf_mb": 14.5,
+        "persist_mb": 0,
+        "pinned": false,
+        "reads_per_round": 52,
+        "median_us": 194.03,
+        "mean_us": 193.84,
+        "effective_gbps": 4074.7
+      },
+      "pinned": {
+        "buf_mb": 14.5,
+        "persist_mb": 16,
+        "pinned": true,
+        "reads_per_round": 52,
+        "median_us": 189.44,
+        "mean_us": 189.35,
+        "effective_gbps": 4173.5
+      },
+      "saved_us_per_round": 4.59,
+      "speedup": 1.024
+    },
+    "draft_conv_hot_66p6mb_x1": {
+      "unpinned": {
+        "buf_mb": 66.6,
+        "persist_mb": 0,
+        "pinned": false,
+        "reads_per_round": 1,
+        "median_us": 51.2,
+        "mean_us": 50.79,
+        "effective_gbps": 1364.0
+      },
+      "pinned": {
+        "buf_mb": 66.6,
+        "persist_mb": 72,
+        "pinned": true,
+        "reads_per_round": 1,
+        "median_us": 14.34,
+        "mean_us": 14.33,
+        "effective_gbps": 4871.3
+      },
+      "saved_us_per_round": 36.86,
+      "speedup": 3.57
+    },
+    "draft_conv_hot_66p6mb_x2_cascade": {
+      "unpinned": {
+        "buf_mb": 66.6,
+        "persist_mb": 0,
+        "pinned": false,
+        "reads_per_round": 2,
+        "median_us": 61.44,
+        "mean_us": 61.27,
+        "effective_gbps": 2273.3
+      },
+      "pinned": {
+        "buf_mb": 66.6,
+        "persist_mb": 72,
+        "pinned": true,
+        "reads_per_round": 2,
+        "median_us": 26.62,
+        "mean_us": 26.51,
+        "effective_gbps": 5246.0
+      },
+      "saved_us_per_round": 34.82,
+      "speedup": 2.308
+    },
+    "draft_conv_hot_66p6mb_x3_cascade": {
+      "unpinned": {
+        "buf_mb": 66.6,
+        "persist_mb": 0,
+        "pinned": false,
+        "reads_per_round": 3,
+        "median_us": 73.73,
+        "mean_us": 73.73,
+        "effective_gbps": 2841.6
+      },
+      "pinned": {
+        "buf_mb": 66.6,
+        "persist_mb": 72,
+        "pinned": true,
+        "reads_per_round": 3,
+        "median_us": 38.91,
+        "mean_us": 38.86,
+        "effective_gbps": 5384.1
+      },
+      "saved_us_per_round": 34.82,
+      "speedup": 1.895
+    },
+    "swa_2048_kv_78mb_x1": {
+      "unpinned": {
+        "buf_mb": 78.0,
+        "persist_mb": 0,
+        "pinned": false,
+        "reads_per_round": 1,
+        "median_us": 57.34,
+        "mean_us": 57.16,
+        "effective_gbps": 1426.3
+      },
+      "pinned": {
+        "buf_mb": 78.0,
+        "persist_mb": 80,
+        "pinned": true,
+        "reads_per_round": 1,
+        "median_us": 15.58,
+        "mean_us": 15.83,
+        "effective_gbps": 5248.3
+      },
+      "saved_us_per_round": 41.76,
+      "speedup": 3.68
+    },
+    "selector_hot_64mb_x1": {
+      "unpinned": {
+        "buf_mb": 64.0,
+        "persist_mb": 0,
+        "pinned": false,
+        "reads_per_round": 1,
+        "median_us": 48.75,
+        "mean_us": 48.68,
+        "effective_gbps": 1376.5
+      },
+      "pinned": {
+        "buf_mb": 64.0,
+        "persist_mb": 68,
+        "pinned": true,
+        "reads_per_round": 1,
+        "median_us": 14.34,
+        "mean_us": 13.95,
+        "effective_gbps": 4681.1
+      },
+      "saved_us_per_round": 34.41,
+      "speedup": 3.4
+    }
+  },
+  "streaming_gemm_side_effect": [
+    {
+      "M": 16,
+      "sweep": {
+        "persist_0mb": 149.5,
+        "persist_16mb": 149.5,
+        "persist_48mb": 151.55,
+        "persist_80mb": 153.6
+      }
+    },
+    {
+      "M": 32,
+      "sweep": {
+        "persist_0mb": 161.79,
+        "persist_16mb": 163.84,
+        "persist_48mb": 167.94,
+        "persist_80mb": 172.03
+      }
+    },
+    {
+      "M": 64,
+      "sweep": {
+        "persist_0mb": 159.78,
+        "persist_16mb": 159.74,
+        "persist_48mb": 161.82,
+        "persist_80mb": 161.82
+      }
+    }
+  ],
+  "real_conv_gemm_66p5mb": {
+    "passes_1": {
+      "unpinned": {
+        "median_us": 51.2,
+        "effective_gbps": 1297.9
+      },
+      "pinned_72mb": {
+        "median_us": 51.23,
+        "effective_gbps": 1297.1
+      },
+      "saved_us": -0.03,
+      "speedup": 0.999
+    },
+    "passes_2": {
+      "unpinned": {
+        "median_us": 72.74,
+        "effective_gbps": 1827.3
+      },
+      "pinned_72mb": {
+        "median_us": 72.74,
+        "effective_gbps": 1827.3
+      },
+      "saved_us": 0.0,
+      "speedup": 1.0
+    },
+    "passes_3": {
+      "unpinned": {
+        "median_us": 94.24,
+        "effective_gbps": 2115.5
+      },
+      "pinned_72mb": {
+        "median_us": 94.24,
+        "effective_gbps": 2115.5
+      },
+      "saved_us": 0.0,
+      "speedup": 1.0
+    }
+  }
+}

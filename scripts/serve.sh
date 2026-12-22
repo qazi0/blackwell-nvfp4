@@ -19,6 +19,7 @@ MEM_FRACTION="${SM120_MEM_FRACTION:-}"
 CONTEXT_LENGTH="${SM120_CONTEXT_LENGTH:-}"
 CUDA_GRAPH_MAX_BS="${SM120_CUDA_GRAPH_MAX_BS:-}"
 CACHE_DIR="${SM120_CACHE_DIR:-${HOME}/.cache/blackwell-nvfp4}"
+WHEEL_PATH="${BLACKWELL_NVFP4_WHEEL:-}"
 ACTION="start"
 
 usage() {
@@ -43,6 +44,7 @@ Options:
   --mem-fraction FLOAT         Static KV cache fraction (default: 0.78)
   --context-length INT         Max sequence length
   --cache-dir PATH             Persistent SGLang/FlashInfer/HF cache dir
+  --wheel PATH                 Optional prebuilt blackwell_nvfp4 wheel (or BLACKWELL_NVFP4_WHEEL)
   --container NAME             Docker container name (default: blackwell-nvfp4-server)
 EOF
 }
@@ -59,6 +61,7 @@ while [ $# -gt 0 ]; do
     --mem-fraction) MEM_FRACTION="$2"; shift 2 ;;
     --context-length) CONTEXT_LENGTH="$2"; shift 2 ;;
     --cache-dir) CACHE_DIR="$2"; shift 2 ;;
+    --wheel) WHEEL_PATH="$2"; shift 2 ;;
     --container) CONTAINER_NAME="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
@@ -70,6 +73,25 @@ if [ "${ACTION}" = "stop" ]; then
   docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   echo "[blackwell-nvfp4] Stopped ${CONTAINER_NAME}."
   exit 0
+fi
+
+if [ -z "${WHEEL_PATH}" ]; then
+  for _cand in "${REPO_ROOT}"/dist/blackwell_nvfp4-*.whl; do
+    if [ -f "${_cand}" ]; then
+      WHEEL_PATH="${_cand}"
+    fi
+  done
+fi
+
+ABS_WHEEL=""
+CONTAINER_WHEEL=""
+if [ -n "${WHEEL_PATH}" ]; then
+  if [ ! -f "${WHEEL_PATH}" ]; then
+    echo "[blackwell-nvfp4] ERROR: wheel not found at '${WHEEL_PATH}'" >&2
+    exit 1
+  fi
+  ABS_WHEEL="$(cd "$(dirname "${WHEEL_PATH}")" && pwd)/$(basename "${WHEEL_PATH}")"
+  CONTAINER_WHEEL="/opt/blackwell-nvfp4/wheel/$(basename "${ABS_WHEEL}")"
 fi
 
 # Auto-detect GPU VRAM so 32 GB RTX 5090 and 96 GB RTX PRO 6000 both boot cleanly out of the box.
@@ -139,10 +161,20 @@ DOCKER_ARGS=(
   -v "${REPO_ROOT}/sglang_overlays/python/swa_memory_pool.py:${SGL_PY}/srt/mem_cache/swa_memory_pool.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/flashinfer_backend.py:${SGL_PY}/srt/layers/attention/flashinfer_backend.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/trtllm_mha_backend.py:${SGL_PY}/srt/layers/attention/trtllm_mha_backend.py:ro"
+  -v "${REPO_ROOT}/csrc:/opt/blackwell-nvfp4/csrc:ro"
   -e SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
   -e SM120_NVFP4_MLP=1
-  -e SM120_NVFP4_MAX_M=64
+  -e "SM120_NVFP4_MAX_M=${SM120_NVFP4_MAX_M:-128}"
+  -e "SM120_NVFP4_WIDE_MAX_M=${SM120_NVFP4_WIDE_MAX_M:-64}"
 )
+
+if [ -n "${CONTAINER_WHEEL}" ]; then
+  echo "[blackwell-nvfp4] Using wheel: ${ABS_WHEEL}"
+  DOCKER_ARGS+=(-v "${ABS_WHEEL}:${CONTAINER_WHEEL}:ro")
+else
+  echo "[blackwell-nvfp4] WARNING: No blackwell_nvfp4 wheel supplied (--wheel / BLACKWELL_NVFP4_WHEEL) and none found in ${REPO_ROOT}/dist/." >&2
+  echo "[blackwell-nvfp4] WARNING: Unless ${IMAGE} already has blackwell_nvfp4 installed (e.g. built from Dockerfile), AOT C++/CUDA ops (suffix matcher, GPU tree extractor, NVFP4 attention) will fall back or be unavailable." >&2
+fi
 
 if [ -d "${MODEL_PATH}" ]; then
   ABS_MODEL="$(cd "${MODEL_PATH}" && pwd)"
@@ -197,11 +229,11 @@ case "${PRESET}" in
       -e MUSE_TURBO_FUSED_QKV_GATE=1
       -e MUSE_TURBO_FUSED_DRAFT_KV=1
       -e MUSE_TURBO_SM120_MLP_T4A=1
-      -e MUSE_TURBO_T4A_MAX_M=64
+      -e "MUSE_TURBO_T4A_MAX_M=${MUSE_TURBO_T4A_MAX_M:-128}"
       -e "MUSE_TURBO_SM120_W4A8_T4B=${MUSE_TURBO_SM120_W4A8_T4B:-${DEFAULT_T4B}}"
       -e "MUSE_TURBO_W4A8_INCLUDE_LM_HEAD=${MUSE_TURBO_W4A8_INCLUDE_LM_HEAD:-${DEFAULT_T4B_LM_HEAD}}"
       -e MUSE_TURBO_SM120_W4A16_T4C=1
-      -e MUSE_TURBO_T4C_MAX_M=32
+      -e "MUSE_TURBO_T4C_MAX_M=${MUSE_TURBO_T4C_MAX_M:-64}"
     )
     SGLANG_ARGS+=(
       --trust-remote-code
@@ -220,7 +252,7 @@ case "${PRESET}" in
         -e "MUSE_TURBO_STAGE0_SUFFIX=${MUSE_TURBO_STAGE0_SUFFIX:-1}"
         -e "MUSE_TURBO_STAGE1_TREE=${MUSE_TURBO_STAGE1_TREE:-1}"
         -e "MUSE_TURBO_TIER_C_K128=${MUSE_TURBO_TIER_C_K128:-1}"
-        -e "MUSE_TURBO_TREE_V=${MUSE_TURBO_TREE_V:-32}"
+        -e "MUSE_TURBO_TREE_V=${MUSE_TURBO_TREE_V:-64}"
         -e "MUSE_TURBO_MAX_VERIFY_TOKENS=${MUSE_TURBO_MAX_VERIFY_TOKENS:-512}"
         -e "MUSE_TURBO_TREE_TAU=${MUSE_TURBO_TREE_TAU:-0.65}"
         -e "MUSE_TURBO_SPINE_THRESH=${MUSE_TURBO_SPINE_THRESH:-0.20}"
@@ -234,7 +266,11 @@ case "${PRESET}" in
     elif [ "${PRESET}" = "muse-throughput" ]; then
       SGLANG_ARGS+=(--speculative-num-draft-tokens 8)
     elif [ "${PRESET}" = "muse-capacity" ]; then
-      DOCKER_ARGS+=(-e MUSE_TURBO_HYBRID_NVFP4_KV=1)
+      DOCKER_ARGS+=(
+        -e MUSE_TURBO_HYBRID_NVFP4_KV=1
+        -e "MUSE_TURBO_SM120_NVFP4_ATTN=${MUSE_TURBO_SM120_NVFP4_ATTN:-1}"
+        -e "MUSE_TURBO_SM120_BF16_SWA_ATTN=${MUSE_TURBO_SM120_BF16_SWA_ATTN:-1}"
+      )
       SGLANG_ARGS+=(
         --kv-cache-dtype nvfp4
         --speculative-draft-kv-cache-dtype bf16
@@ -252,7 +288,15 @@ case "${PRESET}" in
 esac
 
 echo "[blackwell-nvfp4] Starting ${CONTAINER_NAME} on GPU ${GPU_ID} (port ${PORT}, preset=${PRESET})..."
-docker run "${DOCKER_ARGS[@]}" "${IMAGE}" "${SGLANG_ARGS[@]}" >/dev/null
+if [ -n "${CONTAINER_WHEEL}" ]; then
+  docker run "${DOCKER_ARGS[@]}" "${IMAGE}" \
+    bash -c 'python3 -m pip install --no-deps --force-reinstall --progress-bar off -q "$1" && shift && exec "$@"' \
+    _ "${CONTAINER_WHEEL}" "${SGLANG_ARGS[@]}" >/dev/null
+else
+  docker run "${DOCKER_ARGS[@]}" "${IMAGE}" \
+    bash -c 'python3 -c "import blackwell_nvfp4" 2>/dev/null || echo "[blackwell-nvfp4] WARNING: blackwell_nvfp4 package is NOT installed in this container; pass --wheel PATH (or BLACKWELL_NVFP4_WHEEL) or build from Dockerfile." >&2; exec "$@"' \
+    _ "${SGLANG_ARGS[@]}" >/dev/null
+fi
 
 t0=$(date +%s)
 for _ in $(seq 1 240); do

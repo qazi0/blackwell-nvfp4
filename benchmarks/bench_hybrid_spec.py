@@ -25,6 +25,7 @@ import statistics
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from typing import Any
 
@@ -592,28 +593,118 @@ def extract_python_code(content_text: str) -> str:
     return stripped
 
 
-def detect_prompt_echo(prompt: str, reasoning_text: str) -> bool:
-    """Detect verbatim prompt echoing inside reasoning tokens (<think>)."""
-    if not reasoning_text:
+def _text_echoes_prompt(prompt: str, text: str) -> bool:
+    """Return True if `text` verbatim echoes significant spans of `prompt`."""
+    if not text or not prompt:
         return False
-    if "# FIXED_BENCH" in reasoning_text:
+    if "# FIXED_BENCH" in text:
         return True
     # Check 4-line contiguous verbatim prompt spans (totaling >= 100 chars).
     p_lines = [ln.strip() for ln in prompt.splitlines() if ln.strip()]
     if len(p_lines) >= 4:
-        norm_reason = "\n".join(ln.strip() for ln in reasoning_text.splitlines() if ln.strip())
+        norm_text = "\n".join(ln.strip() for ln in text.splitlines() if ln.strip())
         for i in range(len(p_lines) - 3):
             span = "\n".join(p_lines[i : i + 4])
-            if len(span) >= 100 and span in norm_reason:
+            if len(span) >= 100 and span in norm_text:
                 return True
     # Check raw 160-char sliding windows from long prompts.
     clean_prompt = " ".join(prompt.split())
-    clean_reason = " ".join(reasoning_text.split())
-    if len(clean_prompt) >= 160 and len(clean_reason) >= 160:
+    clean_text = " ".join(text.split())
+    if len(clean_prompt) >= 160 and len(clean_text) >= 160:
         for pos in range(0, len(clean_prompt) - 159, 80):
-            if clean_prompt[pos : pos + 160] in clean_reason:
+            if clean_prompt[pos : pos + 160] in clean_text:
                 return True
     return False
+
+
+def _extract_inline_reasoning_and_prose(content_text: str) -> tuple[str, str]:
+    """Extract inline reasoning blocks (`to=self ... assistant to=user`, `<think>...</think>`)
+    and non-code prose from `content_text` so vLLM inline reasoning receives equal echo coverage.
+    """
+    if not content_text:
+        return "", ""
+    inline_parts: list[str] = []
+    rest = content_text
+
+    # 1) Muse / Harmony inline channel markers (note: channel tokens may immediately
+    # precede the first word with no whitespace, e.g. "to=selfOutput...assistant to=user```").
+    while True:
+        m_to_self = re.search(r"(?:^|\s)to=self", rest)
+        if not m_to_self:
+            break
+        start = m_to_self.end()
+        m_end = re.search(r"assistant\s+to=user", rest[start:])
+        if m_end:
+            inline_parts.append(rest[start : start + m_end.start()])
+            rest = rest[: m_to_self.start()] + rest[start + m_end.end() :]
+        else:
+            m_fence = re.search(r"```", rest[start:])
+            if m_fence:
+                inline_parts.append(rest[start : start + m_fence.start()])
+                rest = rest[: m_to_self.start()] + rest[start + m_fence.start() :]
+            else:
+                inline_parts.append(rest[start:])
+                rest = rest[: m_to_self.start()]
+            break
+
+    # 2) <think>...</think> inline reasoning blocks.
+    for m in re.finditer(r"<think>(.*?)(?:</think>|$)", rest, re.DOTALL | re.IGNORECASE):
+        inline_parts.append(m.group(1))
+    rest = re.sub(r"<think>.*?(?:</think>|$)", "", rest, flags=re.DOTALL | re.IGNORECASE)
+
+    # 3) Prose outside fenced code blocks (also strip an unclosed trailing code fence).
+    if "```" in rest:
+        non_code = re.sub(r"```.*?```", "", rest, flags=re.DOTALL)
+        non_code = re.sub(r"```.*$", "", non_code, flags=re.DOTALL)
+    else:
+        non_code = ""
+    return "\n".join(inline_parts).strip(), non_code.strip()
+
+
+def detect_prompt_echo(prompt: str, reasoning_text: str, content_text: str = "") -> bool:
+    """Detect verbatim prompt echoing across both `reasoning_content` and `content`.
+
+    Covers separate reasoning channels (`reasoning_content`/`reasoning`), inline
+    reasoning inside `content` (`to=self ... assistant to=user` from vLLM, `<think>`),
+    non-code prose in `content`, `# FIXED_BENCH` leakage anywhere in `content`, and
+    prompt-instruction echoing without false-positiving on intentional verbatim code
+    edits inside fenced code blocks on Panel B / Panel L.
+    """
+    if _text_echoes_prompt(prompt, reasoning_text):
+        return True
+    if not content_text:
+        return False
+    if "# FIXED_BENCH" in content_text:
+        return True
+
+    inline_reasoning, non_code_prose = _extract_inline_reasoning_and_prose(content_text)
+    if inline_reasoning and _text_echoes_prompt(prompt, inline_reasoning):
+        return True
+    if non_code_prose and _text_echoes_prompt(prompt, non_code_prose):
+        return True
+
+    # On prompts without an embedded source file (e.g. Panel F fresh coding or p4),
+    # scan full content_text as well; on edit prompts, scan against instructions only.
+    if "```" not in prompt and "# block 0 slot 0" not in prompt:
+        if _text_echoes_prompt(prompt, content_text):
+            return True
+    elif "```" in prompt:
+        prompt_instructions = re.sub(r"```.*?```", "", prompt, flags=re.DOTALL).strip()
+        if prompt_instructions and _text_echoes_prompt(prompt_instructions, content_text):
+            return True
+    return False
+
+
+def _decode_token_count(completion_tokens: int) -> int:
+    """Decode-phase token count strictly excluding the first (TTFT) token."""
+    return max(int(completion_tokens) - 1, 0)
+
+
+def _weighted_decode_tps(rows: list[dict[str, Any]]) -> float:
+    """Aggregate weighted decode tok/s: sum(max(ctok - 1, 0)) / sum(gen_s)."""
+    total_dec_toks = sum(_decode_token_count(r["completion_tokens"]) for r in rows)
+    total_dec_s = sum(float(r.get("gen_s", r["decode_s"])) for r in rows)
+    return round(total_dec_toks / max(1e-6, total_dec_s), 2)
 
 
 def verify_code_completion(
@@ -630,7 +721,7 @@ def verify_code_completion(
         if finish_reason is not None
         else (completion_tokens < max_tokens)
     )
-    echo_detected = detect_prompt_echo(prompt, reasoning_text)
+    echo_detected = detect_prompt_echo(prompt, reasoning_text, content_text)
     code = extract_python_code(content_text)
     ast_ok = False
     ast_lines = 0
@@ -661,15 +752,24 @@ def detect_model(port: int, override: str) -> str:
         return str(obj["data"][0]["id"])
 
 
-def flush_cache(port: int) -> None:
+def flush_cache(port: int) -> dict[str, Any]:
+    last_status: int | None = None
+    last_endpoint: str | None = None
     for path in ("/flush_cache", "/reset_prefix_cache"):
+        last_endpoint = path
         try:
             req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="POST")
             with urllib.request.urlopen(req, timeout=5) as resp:
                 resp.read()
-            return
+                status = int(getattr(resp, "status", 200))
+                last_status = status
+                if 200 <= status < 300:
+                    return {"ok": True, "status": status, "endpoint": path}
+        except urllib.error.HTTPError as exc:
+            last_status = int(exc.code)
         except Exception:
-            pass
+            last_status = None
+    return {"ok": False, "status": last_status, "endpoint": last_endpoint}
 
 
 def read_metrics(port: int) -> dict[str, float]:
@@ -745,6 +845,7 @@ def run_chat_stream(
     chunks = 0
     prompt_tokens = 0
     completion_tokens = 0
+    cached_tokens: int | None = None
     finish_reason: str | None = None
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
@@ -763,10 +864,13 @@ def run_chat_stream(
                 continue
             usage = obj.get("usage")
             if isinstance(usage, dict):
-                if usage.get("prompt_tokens"):
+                if usage.get("prompt_tokens") is not None:
                     prompt_tokens = int(usage["prompt_tokens"])
-                if usage.get("completion_tokens"):
+                if usage.get("completion_tokens") is not None:
                     completion_tokens = int(usage["completion_tokens"])
+                det = usage.get("prompt_tokens_details")
+                if isinstance(det, dict) and det.get("cached_tokens") is not None:
+                    cached_tokens = int(det["cached_tokens"])
             choices = obj.get("choices") or []
             if choices:
                 fr = choices[0].get("finish_reason")
@@ -774,7 +878,7 @@ def run_chat_stream(
                     finish_reason = str(fr)
                 delta = choices[0].get("delta") or {}
                 c = delta.get("content")
-                r = delta.get("reasoning_content")
+                r = delta.get("reasoning_content") or delta.get("reasoning")
                 if c or r:
                     if first_tok_t is None:
                         first_tok_t = time.perf_counter()
@@ -793,7 +897,7 @@ def run_chat_stream(
     full_text = reasoning_text + "\n<<<CONTENT>>>\n" + content_text
     if completion_tokens == 0:
         completion_tokens = chunks
-    decode_tps = (max(0, completion_tokens - 1) / decode_s) if completion_tokens > 1 else (completion_tokens / total_s)
+    decode_tps = (_decode_token_count(completion_tokens) / decode_s) if completion_tokens > 1 else (completion_tokens / total_s)
     e2e_tps = completion_tokens / total_s
     ver = verify_code_completion(
         prompt=prompt,
@@ -806,10 +910,13 @@ def run_chat_stream(
     return {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
+        "cached_tokens": cached_tokens,
+        "cached_tokens_reported": cached_tokens is not None,
         "chunks": chunks,
         "finish_reason": finish_reason,
         "ttft_s": round(ttft, 4),
         "decode_s": round(decode_s, 4),
+        "gen_s": round(decode_s, 4),
         "total_s": round(total_s, 4),
         "decode_tps": round(decode_tps, 2),
         "e2e_tps": round(e2e_tps, 2),
@@ -893,13 +1000,18 @@ def main() -> None:
         m0 = read_metrics(args.port)
         rows = []
         for idx in range(len(PANEL_A_TASKS)):
-            if not args.no_flush:
-                flush_cache(args.port)
+            flush_info = (
+                {"ok": None, "status": None, "endpoint": "skipped"}
+                if args.no_flush
+                else flush_cache(args.port)
+            )
             # Deterministic fixed prompt IDs (no label salt) so cross-engine and
             # cross-power SHA256 parity is directly testable.
             prompt = make_panel_a_prompt(idx, 4000)
             r = run_chat_stream(args.port, model_id, prompt, args.max_tokens_a, 0.0)
             r["name"] = f"fresh_{idx}"
+            r["cache_flush_ok"] = flush_info["ok"]
+            r["cache_flush_status"] = flush_info["status"]
             if not save_text_all:
                 r.pop("text", None)
             rows.append(r)
@@ -913,12 +1025,17 @@ def main() -> None:
         stop_evt.set()
         t.join(timeout=2)
         tps = [r["decode_tps"] for r in rows]
+        reported_cached = [r["cached_tokens"] for r in rows if r["cached_tokens"] is not None]
         report["panels"]["A_fresh_4k"] = {
             "median_decode_tps": round(statistics.median(tps), 2),
             "mean_decode_tps": round(statistics.mean(tps), 2),
             "min_decode_tps": round(min(tps), 2),
             "max_decode_tps": round(max(tps), 2),
+            "weighted_decode_tps": _weighted_decode_tps(rows),
             "median_ttft_s": round(statistics.median(r["ttft_s"] for r in rows), 4),
+            "max_cached_tokens": max(reported_cached) if reported_cached else None,
+            "cached_tokens_reported_count": len(reported_cached),
+            "cache_flush_pass_count": sum(1 for r in rows if r.get("cache_flush_ok")),
             "metrics_before": m0,
             "metrics_after": m1,
             "gpu": summarize_gpu(samples),
@@ -934,11 +1051,16 @@ def main() -> None:
         rows = []
         for rep in range(args.repeats_b):
             for name, prompt in PANEL_B_PROMPTS:
-                if not args.no_flush:
-                    flush_cache(args.port)
+                flush_info = (
+                    {"ok": None, "status": None, "endpoint": "skipped"}
+                    if args.no_flush
+                    else flush_cache(args.port)
+                )
                 # Use exact identical prompt text across engines so greedy parity is 100% comparable!
                 r = run_chat_stream(args.port, model_id, prompt, args.max_tokens_b, 0.0)
                 r["name"] = name if args.repeats_b == 1 else f"{name}_r{rep}"
+                r["cache_flush_ok"] = flush_info["ok"]
+                r["cache_flush_status"] = flush_info["status"]
                 if not save_text_all:
                     r.pop("text", None)
                 rows.append(r)
@@ -951,13 +1073,15 @@ def main() -> None:
         stop_evt.set()
         t.join(timeout=2)
         tps = [r["decode_tps"] for r in rows]
-        total_toks = sum(r["completion_tokens"] for r in rows)
-        total_dec_s = sum(r["decode_s"] for r in rows)
+        reported_cached = [r["cached_tokens"] for r in rows if r["cached_tokens"] is not None]
         report["panels"]["B_edit_panel"] = {
             "mean_decode_tps": round(statistics.mean(tps), 2),
             "median_decode_tps": round(statistics.median(tps), 2),
             "peak_decode_tps": round(max(tps), 2),
-            "weighted_decode_tps": round(total_toks / max(1e-6, total_dec_s), 2),
+            "weighted_decode_tps": _weighted_decode_tps(rows),
+            "max_cached_tokens": max(reported_cached) if reported_cached else None,
+            "cached_tokens_reported_count": len(reported_cached),
+            "cache_flush_pass_count": sum(1 for r in rows if r.get("cache_flush_ok")),
             "metrics_before": m0,
             "metrics_after": m1,
             "gpu": summarize_gpu(samples),
@@ -973,8 +1097,11 @@ def main() -> None:
         rows = []
         for rep in range(args.repeats_b):
             for name, prompt in PANEL_B_PROMPTS:
-                if not args.no_flush:
-                    flush_cache(args.port)
+                flush_info = (
+                    {"ok": None, "status": None, "endpoint": "skipped"}
+                    if args.no_flush
+                    else flush_cache(args.port)
+                )
                 r = run_chat_stream(
                     args.port,
                     model_id,
@@ -984,6 +1111,8 @@ def main() -> None:
                     extra_body={"chat_template_kwargs": {"reasoning_effort": "low"}},
                 )
                 r["name"] = name if args.repeats_b == 1 else f"{name}_r{rep}"
+                r["cache_flush_ok"] = flush_info["ok"]
+                r["cache_flush_status"] = flush_info["status"]
                 if not save_text_lf:
                     r.pop("text", None)
                 rows.append(r)
@@ -997,16 +1126,18 @@ def main() -> None:
         stop_evt.set()
         t.join(timeout=2)
         tps = [r["decode_tps"] for r in rows]
-        total_toks = sum(r["completion_tokens"] for r in rows)
-        total_dec_s = sum(r["decode_s"] for r in rows)
+        reported_cached = [r["cached_tokens"] for r in rows if r["cached_tokens"] is not None]
         report["panels"]["L_edit_panel_low"] = {
             "mean_decode_tps": round(statistics.mean(tps), 2),
             "median_decode_tps": round(statistics.median(tps), 2),
             "peak_decode_tps": round(max(tps), 2),
-            "weighted_decode_tps": round(total_toks / max(1e-6, total_dec_s), 2),
+            "weighted_decode_tps": _weighted_decode_tps(rows),
             "ast_pass_count": sum(1 for r in rows if r["ast_ok"]),
             "eos_reached_count": sum(1 for r in rows if r["eos_reached"]),
             "echo_detected_count": sum(1 for r in rows if r["echo_detected"]),
+            "max_cached_tokens": max(reported_cached) if reported_cached else None,
+            "cached_tokens_reported_count": len(reported_cached),
+            "cache_flush_pass_count": sum(1 for r in rows if r.get("cache_flush_ok")),
             "total_runs": len(rows),
             "metrics_before": m0,
             "metrics_after": m1,
@@ -1023,8 +1154,11 @@ def main() -> None:
         rows = []
         for rep in range(args.repeats_f):
             for name, prompt in PANEL_F_PROMPTS:
-                if not args.no_flush:
-                    flush_cache(args.port)
+                flush_info = (
+                    {"ok": None, "status": None, "endpoint": "skipped"}
+                    if args.no_flush
+                    else flush_cache(args.port)
+                )
                 r = run_chat_stream(
                     args.port,
                     model_id,
@@ -1034,6 +1168,8 @@ def main() -> None:
                     extra_body={"chat_template_kwargs": {"reasoning_effort": "low"}},
                 )
                 r["name"] = name if args.repeats_f == 1 else f"{name}_r{rep}"
+                r["cache_flush_ok"] = flush_info["ok"]
+                r["cache_flush_status"] = flush_info["status"]
                 if not save_text_lf:
                     r.pop("text", None)
                 rows.append(r)
@@ -1047,18 +1183,20 @@ def main() -> None:
         stop_evt.set()
         t.join(timeout=2)
         tps = [r["decode_tps"] for r in rows]
-        total_toks = sum(r["completion_tokens"] for r in rows)
-        total_dec_s = sum(r["decode_s"] for r in rows)
+        reported_cached = [r["cached_tokens"] for r in rows if r["cached_tokens"] is not None]
         report["panels"]["F_fresh_low"] = {
             "mean_decode_tps": round(statistics.mean(tps), 2),
             "median_decode_tps": round(statistics.median(tps), 2),
             "min_decode_tps": round(min(tps), 2),
             "max_decode_tps": round(max(tps), 2),
-            "weighted_decode_tps": round(total_toks / max(1e-6, total_dec_s), 2),
+            "weighted_decode_tps": _weighted_decode_tps(rows),
             "median_ttft_s": round(statistics.median(r["ttft_s"] for r in rows), 4),
             "ast_pass_count": sum(1 for r in rows if r["ast_ok"]),
             "eos_reached_count": sum(1 for r in rows if r["eos_reached"]),
             "echo_detected_count": sum(1 for r in rows if r["echo_detected"]),
+            "max_cached_tokens": max(reported_cached) if reported_cached else None,
+            "cached_tokens_reported_count": len(reported_cached),
+            "cache_flush_pass_count": sum(1 for r in rows if r.get("cache_flush_ok")),
             "total_runs": len(rows),
             "metrics_before": m0,
             "metrics_after": m1,
@@ -1069,10 +1207,15 @@ def main() -> None:
     if "S" in panels:
         rows = []
         for name, prompt in PANEL_B_PROMPTS[:2]:
-            if not args.no_flush:
-                flush_cache(args.port)
+            flush_info = (
+                {"ok": None, "status": None, "endpoint": "skipped"}
+                if args.no_flush
+                else flush_cache(args.port)
+            )
             r = run_chat_stream(args.port, model_id, prompt, 512, 0.7)
             r["name"] = f"sample_{name}"
+            r["cache_flush_ok"] = flush_info["ok"]
+            r["cache_flush_status"] = flush_info["status"]
             if not save_text_all:
                 r.pop("text", None)
             rows.append(r)
@@ -1081,7 +1224,17 @@ def main() -> None:
                 f"eos={r['eos_reached']} ast={r['ast_ok']} echo={r['echo_detected']}",
                 flush=True,
             )
-        report["panels"]["S_sampling_temp07"] = {"runs": rows}
+        tps = [r["decode_tps"] for r in rows]
+        reported_cached = [r["cached_tokens"] for r in rows if r["cached_tokens"] is not None]
+        report["panels"]["S_sampling_temp07"] = {
+            "mean_decode_tps": round(statistics.mean(tps), 2),
+            "median_decode_tps": round(statistics.median(tps), 2),
+            "weighted_decode_tps": _weighted_decode_tps(rows),
+            "max_cached_tokens": max(reported_cached) if reported_cached else None,
+            "cached_tokens_reported_count": len(reported_cached),
+            "cache_flush_pass_count": sum(1 for r in rows if r.get("cache_flush_ok")),
+            "runs": rows,
+        }
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:

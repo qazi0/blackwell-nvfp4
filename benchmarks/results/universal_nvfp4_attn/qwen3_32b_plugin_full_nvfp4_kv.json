@@ -1,0 +1,387 @@
+{
+  "model_label": "qwen3-32b-nvfp4",
+  "arm_label": "plugin_full_nvfp4_kv",
+  "server_info_summary": {
+    "model_path": "/data/models/qwen3-32b-nvfp4",
+    "kv_cache_dtype": "nvfp4",
+    "attention_backend": "flashinfer",
+    "prefill_attention_backend": "flashinfer",
+    "decode_attention_backend": "trtllm_mha",
+    "page_size": 64,
+    "context_length": 131072,
+    "max_total_num_tokens": 856832,
+    "max_req_input_len": 131066
+  },
+  "benchmarks": [
+    {
+      "target_ctx": 4096,
+      "concurrency": 1,
+      "out_tokens": 256,
+      "repeats": 3,
+      "median_ttft_ms": 687.74,
+      "median_per_req_decode_tok_s": 63.47,
+      "median_agg_decode_tok_s": 63.47,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "repeat": 0,
+          "prompt_tokens": [
+            7596
+          ],
+          "completion_tokens": [
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 661.34,
+          "per_req_decode_tok_s": 63.47,
+          "agg_decode_tok_s": 63.47,
+          "agg_e2e_tok_s": 54.71,
+          "wall_s": 4.679
+        },
+        {
+          "repeat": 1,
+          "prompt_tokens": [
+            7600
+          ],
+          "completion_tokens": [
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 695.53,
+          "per_req_decode_tok_s": 63.48,
+          "agg_decode_tok_s": 63.48,
+          "agg_e2e_tok_s": 54.32,
+          "wall_s": 4.713
+        },
+        {
+          "repeat": 2,
+          "prompt_tokens": [
+            7604
+          ],
+          "completion_tokens": [
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 687.74,
+          "per_req_decode_tok_s": 63.47,
+          "agg_decode_tok_s": 63.47,
+          "agg_e2e_tok_s": 54.4,
+          "wall_s": 4.706
+        }
+      ]
+    },
+    {
+      "target_ctx": 4096,
+      "concurrency": 4,
+      "out_tokens": 256,
+      "repeats": 3,
+      "median_ttft_ms": 2046.89,
+      "median_per_req_decode_tok_s": 49.97,
+      "median_agg_decode_tok_s": 196.64,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "repeat": 0,
+          "prompt_tokens": [
+            7604,
+            7604,
+            7604,
+            7605
+          ],
+          "completion_tokens": [
+            256,
+            256,
+            256,
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 2031.71,
+          "per_req_decode_tok_s": 50.02,
+          "agg_decode_tok_s": 196.83,
+          "agg_e2e_tok_s": 143.08,
+          "wall_s": 7.157
+        },
+        {
+          "repeat": 1,
+          "prompt_tokens": [
+            7606,
+            7608,
+            7609,
+            7608
+          ],
+          "completion_tokens": [
+            256,
+            256,
+            256,
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 2046.89,
+          "per_req_decode_tok_s": 49.97,
+          "agg_decode_tok_s": 196.64,
+          "agg_e2e_tok_s": 142.73,
+          "wall_s": 7.174
+        },
+        {
+          "repeat": 2,
+          "prompt_tokens": [
+            7609,
+            7609,
+            7606,
+            7605
+          ],
+          "completion_tokens": [
+            256,
+            256,
+            256,
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 2047.0,
+          "per_req_decode_tok_s": 49.97,
+          "agg_decode_tok_s": 196.64,
+          "agg_e2e_tok_s": 142.67,
+          "wall_s": 7.177
+        }
+      ]
+    },
+    {
+      "target_ctx": 65536,
+      "concurrency": 1,
+      "out_tokens": 256,
+      "repeats": 3,
+      "median_ttft_ms": 61398.89,
+      "median_per_req_decode_tok_s": 46.44,
+      "median_agg_decode_tok_s": 46.44,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "repeat": 0,
+          "prompt_tokens": [
+            124060
+          ],
+          "completion_tokens": [
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 58972.48,
+          "per_req_decode_tok_s": 46.43,
+          "agg_decode_tok_s": 46.43,
+          "agg_e2e_tok_s": 3.97,
+          "wall_s": 64.467
+        },
+        {
+          "repeat": 1,
+          "prompt_tokens": [
+            124061
+          ],
+          "completion_tokens": [
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 61398.89,
+          "per_req_decode_tok_s": 46.44,
+          "agg_decode_tok_s": 46.44,
+          "agg_e2e_tok_s": 3.83,
+          "wall_s": 66.893
+        },
+        {
+          "repeat": 2,
+          "prompt_tokens": [
+            124062
+          ],
+          "completion_tokens": [
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 61608.7,
+          "per_req_decode_tok_s": 46.44,
+          "agg_decode_tok_s": 46.44,
+          "agg_e2e_tok_s": 3.82,
+          "wall_s": 67.102
+        }
+      ]
+    },
+    {
+      "target_ctx": 128000,
+      "concurrency": 1,
+      "out_tokens": 256,
+      "repeats": 3,
+      "median_ttft_ms": 303.27,
+      "median_per_req_decode_tok_s": 0.0,
+      "median_agg_decode_tok_s": 0.0,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "repeat": 0,
+          "prompt_tokens": [
+            0
+          ],
+          "completion_tokens": [
+            0
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 384.38,
+          "per_req_decode_tok_s": 0.0,
+          "agg_decode_tok_s": 0.0,
+          "agg_e2e_tok_s": 0.0,
+          "wall_s": 0.389
+        },
+        {
+          "repeat": 1,
+          "prompt_tokens": [
+            0
+          ],
+          "completion_tokens": [
+            0
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 299.06,
+          "per_req_decode_tok_s": 0.0,
+          "agg_decode_tok_s": 0.0,
+          "agg_e2e_tok_s": 0.0,
+          "wall_s": 0.304
+        },
+        {
+          "repeat": 2,
+          "prompt_tokens": [
+            0
+          ],
+          "completion_tokens": [
+            0
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 303.27,
+          "per_req_decode_tok_s": 0.0,
+          "agg_decode_tok_s": 0.0,
+          "agg_e2e_tok_s": 0.0,
+          "wall_s": 0.308
+        }
+      ]
+    }
+  ],
+  "niah": {
+    "target_ctx": 65536,
+    "prompt_tokens": 124165,
+    "cached_tokens": 0,
+    "completion_tokens": 54,
+    "ttft_ms": 62835.87,
+    "decode_tok_s": 0.86,
+    "score": 3,
+    "total": 3,
+    "passed": true,
+    "hits": {
+      "ALPHA": true,
+      "BRAVO": true,
+      "CHARLIE": true
+    },
+    "output_preview": "The exact 6-digit numbers for the sectors from the priority records are:\n\n- Sector ALPHA: 739148\n- Sector BRAVO: 502819\n- Sector CHARLIE: 864207\n"
+  },
+  "gpu1_loaded_vram_power": "92147 MiB, 97887 MiB, 600.00 W",
+  "server_log_highlights": [
+    "[2026-12-21 23:51:44 PID230] [blackwell-nvfp4] SGLang W4A4 hook armed on cuda:0 (shape=(10240, 2560)).",
+    "[2026-12-21 23:51:49 PID230] KV Cache is allocated. dtype: torch.float4_e2m1fn_x2, #tokens: 856832, K size: 30.24 GB, V size: 30.24 GB",
+    "[2026-12-21 23:51:49 PID230] [blackwell-nvfp4] SGLang TRTLLMHAAttnBackend SM120a PTX 9.1 NVFP4 KV hook armed on cuda (is_nvfp4_kvcache=True, fp8_tc=False).",
+    "[2026-12-21 23:52:13 PID230] [blackwell-nvfp4] Dispatched torch.ops.blackwell_nvfp4.nvfp4_nope_attn in SGLang (D=128, H_q=64, H_kv=8, GQA=8, q_len=1, bs=3347, fp8_tc=False).",
+    "  0%|          | 0/58 [00:00<?, ?it/s]",
+    "Capturing prefill shape (num_tokens=8192 avail_mem=10.78 GB):   0%|          | 0/58 [00:00<?, ?it/s]",
+    "Capturing prefill shape (num_tokens=8192 avail_mem=10.78 GB):   2%|\u258f         | 1/58 [00:01<01:24,  1.49s/it]",
+    "Capturing prefill shape (num_tokens=7680 avail_mem=7.71 GB):   2%|\u258f         | 1/58 [00:01<01:24,  1.49s/it] ",
+    "Capturing prefill shape (num_tokens=7680 avail_mem=7.71 GB):   3%|\u258e         | 2/58 [00:02<01:18,  1.40s/it]",
+    "Capturing prefill shape (num_tokens=7168 avail_mem=7.70 GB):   3%|\u258e         | 2/58 [00:02<01:18,  1.40s/it]",
+    "Capturing prefill shape (num_tokens=7168 avail_mem=7.70 GB):   5%|\u258c         | 3/58 [00:04<01:11,  1.30s/it]",
+    "Capturing prefill shape (num_tokens=6656 avail_mem=7.69 GB):   5%|\u258c         | 3/58 [00:04<01:11,  1.30s/it]",
+    "Capturing prefill shape (num_tokens=6656 avail_mem=7.69 GB):   7%|\u258b         | 4/58 [00:05<01:06,  1.24s/it]",
+    "Capturing prefill shape (num_tokens=6144 avail_mem=7.68 GB):   7%|\u258b         | 4/58 [00:05<01:06,  1.24s/it]",
+    "Capturing prefill shape (num_tokens=6144 avail_mem=7.68 GB):   9%|\u258a         | 5/58 [00:06<01:00,  1.14s/it]",
+    "Capturing prefill shape (num_tokens=5632 avail_mem=7.67 GB):   9%|\u258a         | 5/58 [00:06<01:00,  1.14s/it]",
+    "Capturing prefill shape (num_tokens=5632 avail_mem=7.67 GB):  10%|\u2588         | 6/58 [00:07<00:54,  1.06s/it]",
+    "Capturing prefill shape (num_tokens=5120 avail_mem=7.66 GB):  10%|\u2588         | 6/58 [00:07<00:54,  1.06s/it]",
+    "Capturing prefill shape (num_tokens=5120 avail_mem=7.66 GB):  12%|\u2588\u258f        | 7/58 [00:07<00:49,  1.04it/s]",
+    "Capturing prefill shape (num_tokens=4608 avail_mem=7.65 GB):  12%|\u2588\u258f        | 7/58 [00:07<00:49,  1.04it/s]",
+    "Capturing prefill shape (num_tokens=4608 avail_mem=7.65 GB):  14%|\u2588\u258d        | 8/58 [00:08<00:43,  1.14it/s]",
+    "Capturing prefill shape (num_tokens=4096 avail_mem=7.64 GB):  14%|\u2588\u258d        | 8/58 [00:08<00:43,  1.14it/s]",
+    "Capturing prefill shape (num_tokens=4096 avail_mem=7.64 GB):  16%|\u2588\u258c        | 9/58 [00:09<00:38,  1.26it/s]",
+    "Capturing prefill shape (num_tokens=3840 avail_mem=7.63 GB):  16%|\u2588\u258c        | 9/58 [00:09<00:38,  1.26it/s]",
+    "Capturing prefill shape (num_tokens=3840 avail_mem=7.63 GB):  17%|\u2588\u258b        | 10/58 [00:09<00:34,  1.38it/s]",
+    "Capturing prefill shape (num_tokens=3584 avail_mem=7.62 GB):  17%|\u2588\u258b        | 10/58 [00:09<00:34,  1.38it/s]",
+    "Capturing prefill shape (num_tokens=3584 avail_mem=7.62 GB):  19%|\u2588\u2589        | 11/58 [00:10<00:30,  1.56it/s]",
+    "Capturing prefill shape (num_tokens=3328 avail_mem=7.61 GB):  19%|\u2588\u2589        | 11/58 [00:10<00:30,  1.56it/s]",
+    "Capturing prefill shape (num_tokens=3328 avail_mem=7.61 GB):  21%|\u2588\u2588        | 12/58 [00:10<00:26,  1.71it/s]",
+    "Capturing prefill shape (num_tokens=3072 avail_mem=7.60 GB):  21%|\u2588\u2588        | 12/58 [00:10<00:26,  1.71it/s]",
+    "Capturing prefill shape (num_tokens=3072 avail_mem=7.60 GB):  22%|\u2588\u2588\u258f       | 13/58 [00:10<00:23,  1.90it/s]",
+    "Capturing prefill shape (num_tokens=2816 avail_mem=7.59 GB):  22%|\u2588\u2588\u258f       | 13/58 [00:10<00:23,  1.90it/s]",
+    "Capturing prefill shape (num_tokens=2816 avail_mem=7.59 GB):  24%|\u2588\u2588\u258d       | 14/58 [00:11<00:21,  2.09it/s]",
+    "Capturing prefill shape (num_tokens=2560 avail_mem=7.58 GB):  24%|\u2588\u2588\u258d       | 14/58 [00:11<00:21,  2.09it/s]",
+    "Capturing prefill shape (num_tokens=2560 avail_mem=7.58 GB):  26%|\u2588\u2588\u258c       | 15/58 [00:11<00:19,  2.26it/s]",
+    "Capturing prefill shape (num_tokens=2304 avail_mem=7.57 GB):  26%|\u2588\u2588\u258c       | 15/58 [00:11<00:19,  2.26it/s]",
+    "Capturing prefill shape (num_tokens=2304 avail_mem=7.57 GB):  28%|\u2588\u2588\u258a       | 16/58 [00:11<00:16,  2.51it/s]",
+    "Capturing prefill shape (num_tokens=2048 avail_mem=7.56 GB):  28%|\u2588\u2588\u258a       | 16/58 [00:11<00:16,  2.51it/s]",
+    "Capturing prefill shape (num_tokens=2048 avail_mem=7.56 GB):  29%|\u2588\u2588\u2589       | 17/58 [00:12<00:14,  2.74it/s]",
+    "Capturing prefill shape (num_tokens=1792 avail_mem=7.55 GB):  29%|\u2588\u2588\u2589       | 17/58 [00:12<00:14,  2.74it/s]",
+    "Capturing prefill shape (num_tokens=1792 avail_mem=7.55 GB):  31%|\u2588\u2588\u2588       | 18/58 [00:12<00:13,  3.07it/s]",
+    "Capturing prefill shape (num_tokens=1536 avail_mem=7.54 GB):  31%|\u2588\u2588\u2588       | 18/58 [00:12<00:13,  3.07it/s]",
+    "Capturing prefill shape (num_tokens=1536 avail_mem=7.54 GB):  33%|\u2588\u2588\u2588\u258e      | 19/58 [00:12<00:11,  3.36it/s]",
+    "Capturing prefill shape (num_tokens=1280 avail_mem=7.53 GB):  33%|\u2588\u2588\u2588\u258e      | 19/58 [00:12<00:11,  3.36it/s]",
+    "Capturing prefill shape (num_tokens=1280 avail_mem=7.53 GB):  34%|\u2588\u2588\u2588\u258d      | 20/58 [00:12<00:10,  3.53it/s]",
+    "Capturing prefill shape (num_tokens=1024 avail_mem=7.52 GB):  34%|\u2588\u2588\u2588\u258d      | 20/58 [00:12<00:10,  3.53it/s]",
+    "Capturing prefill shape (num_tokens=1024 avail_mem=7.52 GB):  36%|\u2588\u2588\u2588\u258c      | 21/58 [00:13<00:09,  3.81it/s]",
+    "Capturing prefill shape (num_tokens=960 avail_mem=7.51 GB):  36%|\u2588\u2588\u2588\u258c      | 21/58 [00:13<00:09,  3.81it/s] ",
+    "Capturing prefill shape (num_tokens=960 avail_mem=7.51 GB):  38%|\u2588\u2588\u2588\u258a      | 22/58 [00:13<00:08,  4.03it/s]",
+    "Capturing prefill shape (num_tokens=896 avail_mem=7.50 GB):  38%|\u2588\u2588\u2588\u258a      | 22/58 [00:13<00:08,  4.03it/s]",
+    "Capturing prefill shape (num_tokens=896 avail_mem=7.50 GB):  40%|\u2588\u2588\u2588\u2589      | 23/58 [00:13<00:08,  4.22it/s]",
+    "Capturing prefill shape (num_tokens=832 avail_mem=7.49 GB):  40%|\u2588\u2588\u2588\u2589      | 23/58 [00:13<00:08,  4.22it/s]",
+    "Capturing prefill shape (num_tokens=832 avail_mem=7.49 GB):  41%|\u2588\u2588\u2588\u2588\u258f     | 24/58 [00:13<00:07,  4.26it/s]",
+    "Capturing prefill shape (num_tokens=768 avail_mem=7.48 GB):  41%|\u2588\u2588\u2588\u2588\u258f     | 24/58 [00:13<00:07,  4.26it/s]",
+    "Capturing prefill shape (num_tokens=768 avail_mem=7.48 GB):  43%|\u2588\u2588\u2588\u2588\u258e     | 25/58 [00:14<00:07,  4.39it/s]",
+    "Capturing prefill shape (num_tokens=704 avail_mem=7.47 GB):  43%|\u2588\u2588\u2588\u2588\u258e     | 25/58 [00:14<00:07,  4.39it/s]",
+    "Capturing prefill shape (num_tokens=704 avail_mem=7.47 GB):  45%|\u2588\u2588\u2588\u2588\u258d     | 26/58 [00:14<00:07,  4.49it/s]",
+    "Capturing prefill shape (num_tokens=640 avail_mem=7.46 GB):  45%|\u2588\u2588\u2588\u2588\u258d     | 26/58 [00:14<00:07,  4.49it/s]",
+    "Capturing prefill shape (num_tokens=640 avail_mem=7.46 GB):  47%|\u2588\u2588\u2588\u2588\u258b     | 27/58 [00:14<00:06,  4.56it/s]",
+    "Capturing prefill shape (num_tokens=576 avail_mem=7.45 GB):  47%|\u2588\u2588\u2588\u2588\u258b     | 27/58 [00:14<00:06,  4.56it/s]",
+    "Capturing prefill shape (num_tokens=576 avail_mem=7.45 GB):  48%|\u2588\u2588\u2588\u2588\u258a     | 28/58 [00:14<00:06,  4.60it/s]",
+    "Capturing prefill shape (num_tokens=512 avail_mem=7.44 GB):  48%|\u2588\u2588\u2588\u2588\u258a     | 28/58 [00:14<00:06,  4.60it/s]",
+    "Capturing prefill shape (num_tokens=512 avail_mem=7.44 GB):  50%|\u2588\u2588\u2588\u2588\u2588     | 29/58 [00:14<00:06,  4.52it/s]",
+    "Capturing prefill shape (num_tokens=480 avail_mem=7.43 GB):  50%|\u2588\u2588\u2588\u2588\u2588     | 29/58 [00:14<00:06,  4.52it/s]",
+    "Capturing prefill shape (num_tokens=480 avail_mem=7.43 GB):  52%|\u2588\u2588\u2588\u2588\u2588\u258f    | 30/58 [00:15<00:06,  4.56it/s]",
+    "Capturing prefill shape (num_tokens=448 avail_mem=7.42 GB):  52%|\u2588\u2588\u2588\u2588\u2588\u258f    | 30/58 [00:15<00:06,  4.56it/s]",
+    "Capturing prefill shape (num_tokens=448 avail_mem=7.42 GB):  53%|\u2588\u2588\u2588\u2588\u2588\u258e    | 31/58 [00:15<00:05,  4.66it/s]",
+    "Capturing prefill shape (num_tokens=416 avail_mem=7.41 GB):  53%|\u2588\u2588\u2588\u2588\u2588\u258e    | 31/58 [00:15<00:05,  4.66it/s]",
+    "Capturing prefill shape (num_tokens=416 avail_mem=7.41 GB):  55%|\u2588\u2588\u2588\u2588\u2588\u258c    | 32/58 [00:15<00:05,  4.70it/s]",
+    "Capturing prefill shape (num_tokens=384 avail_mem=7.40 GB):  55%|\u2588\u2588\u2588\u2588\u2588\u258c    | 32/58 [00:15<00:05,  4.70it/s]",
+    "Capturing prefill shape (num_tokens=384 avail_mem=7.40 GB):  57%|\u2588\u2588\u2588\u2588\u2588\u258b    | 33/58 [00:15<00:05,  4.75it/s]",
+    "Capturing prefill shape (num_tokens=352 avail_mem=7.39 GB):  57%|\u2588\u2588\u2588\u2588\u2588\u258b    | 33/58 [00:15<00:05,  4.75it/s]",
+    "Capturing prefill shape (num_tokens=352 avail_mem=7.39 GB):  59%|\u2588\u2588\u2588\u2588\u2588\u258a    | 34/58 [00:15<00:05,  4.70it/s]",
+    "Capturing prefill shape (num_tokens=320 avail_mem=7.38 GB):  59%|\u2588\u2588\u2588\u2588\u2588\u258a    | 34/58 [00:15<00:05,  4.70it/s]",
+    "Capturing prefill shape (num_tokens=320 avail_mem=7.38 GB):  60%|\u2588\u2588\u2588\u2588\u2588\u2588    | 35/58 [00:16<00:05,  4.46it/s]",
+    "Capturing prefill shape (num_tokens=288 avail_mem=7.37 GB):  60%|\u2588\u2588\u2588\u2588\u2588\u2588    | 35/58 [00:16<00:05,  4.46it/s]",
+    "Capturing prefill shape (num_tokens=288 avail_mem=7.37 GB):  62%|\u2588\u2588\u2588\u2588\u2588\u2588\u258f   | 36/58 [00:16<00:04,  4.55it/s]",
+    "Capturing prefill shape (num_tokens=256 avail_mem=7.36 GB):  62%|\u2588\u2588\u2588\u2588\u2588\u2588\u258f   | 36/58 [00:16<00:04,  4.55it/s]",
+    "Capturing prefill shape (num_tokens=256 avail_mem=7.36 GB):  64%|\u2588\u2588\u2588\u2588\u2588\u2588\u258d   | 37/58 [00:16<00:04,  4.67it/s]",
+    "Capturing prefill shape (num_tokens=240 avail_mem=7.35 GB):  64%|\u2588\u2588\u2588\u2588\u2588\u2588\u258d   | 37/58 [00:16<00:04,  4.67it/s]",
+    "Capturing prefill shape (num_tokens=240 avail_mem=7.35 GB):  66%|\u2588\u2588\u2588\u2588\u2588\u2588\u258c   | 38/58 [00:16<00:04,  4.75it/s]",
+    "Capturing prefill shape (num_tokens=224 avail_mem=7.34 GB):  66%|\u2588\u2588\u2588\u2588\u2588\u2588\u258c   | 38/58 [00:16<00:04,  4.75it/s]",
+    "Capturing prefill shape (num_tokens=224 avail_mem=7.34 GB):  67%|\u2588\u2588\u2588\u2588\u2588\u2588\u258b   | 39/58 [00:17<00:03,  4.78it/s]",
+    "Capturing prefill shape (num_tokens=208 avail_mem=7.34 GB):  67%|\u2588\u2588\u2588\u2588\u2588\u2588\u258b   | 39/58 [00:17<00:03,  4.78it/s]",
+    "Capturing prefill shape (num_tokens=208 avail_mem=7.34 GB):  69%|\u2588\u2588\u2588\u2588\u2588\u2588\u2589   | 40/58 [00:17<00:03,  4.70it/s]",
+    "Capturing prefill shape (num_tokens=192 avail_mem=7.33 GB):  69%|\u2588\u2588\u2588\u2588\u2588\u2588\u2589   | 40/58 [00:17<00:03,  4.70it/s]",
+    "Capturing prefill shape (num_tokens=192 avail_mem=7.33 GB):  71%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588   | 41/58 [00:17<00:03,  4.68it/s]",
+    "Capturing prefill shape (num_tokens=176 avail_mem=7.31 GB):  71%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588   | 41/58 [00:17<00:03,  4.68it/s]",
+    "Capturing prefill shape (num_tokens=176 avail_mem=7.31 GB):  72%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258f  | 42/58 [00:17<00:03,  4.73it/s]",
+    "Capturing prefill shape (num_tokens=160 avail_mem=7.30 GB):  72%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258f  | 42/58 [00:17<00:03,  4.73it/s]",
+    "Capturing prefill shape (num_tokens=160 avail_mem=7.30 GB):  74%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d  | 43/58 [00:17<00:03,  4.77it/s]",
+    "Capturing prefill shape (num_tokens=144 avail_mem=7.30 GB):  74%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d  | 43/58 [00:17<00:03,  4.77it/s]",
+    "Capturing prefill shape (num_tokens=144 avail_mem=7.30 GB):  76%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258c  | 44/58 [00:18<00:02,  4.79it/s]",
+    "Capturing prefill shape (num_tokens=128 avail_mem=7.28 GB):  76%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258c  | 44/58 [00:18<00:02,  4.79it/s]",
+    "Capturing prefill shape (num_tokens=128 avail_mem=7.28 GB):  78%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a  | 45/58 [00:18<00:02,  4.87it/s]",
+    "Capturing prefill shape (num_tokens=112 avail_mem=7.28 GB):  78%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a  | 45/58 [00:18<00:02,  4.87it/s]",
+    "Capturing prefill shape (num_tokens=112 avail_mem=7.28 GB):  79%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2589  | 46/58 [00:18<00:02,  4.73it/s]",
+    "Capturing prefill shape (num_tokens=96 avail_mem=7.26 GB):  79%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2589  | 46/58 [00:18<00:02,  4.73it/s] ",
+    "Capturing prefill shape (num_tokens=96 avail_mem=7.26 GB):  81%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588  | 47/58 [00:18<00:02,  4.67it/s]",
+    "Capturing prefill shape (num_tokens=80 avail_mem=7.25 GB):  81%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588  | 47/58 [00:18<00:02,  4.67it/s]",
+    "Capturing prefill shape (num_tokens=80 avail_mem=7.25 GB):  83%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258e | 48/58 [00:18<00:02,  4.75it/s]",
+    "Capturing prefill shape (num_tokens=64 avail_mem=7.24 GB):  83%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258e | 48/58 [00:18<00:02,  4.75it/s][2026-12-21 23:52:46 PID230] [blackwell-nvfp4] Dispatched torch.ops.blackwell_nvfp4.w4a4_linear in SGLang (M=64, K=5120, N=10240).",
+    "[2026-12-21 23:52:46 PID230] [blackwell-nvfp4] Dispatched torch.ops.blackwell_nvfp4.w4a4_mlp_prenorm in SGLang (M=64, H=5120, I=25600).",
+    "[2026-12-21 23:52:57 PID230] max_total_num_tokens=856832, chunked_prefill_size=8192, max_prefill_tokens=16384, max_running_requests=3347, context_len=131072, available_gpu_mem=8.44 GB"
+  ]
+}

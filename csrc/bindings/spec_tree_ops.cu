@@ -98,7 +98,7 @@ void extract_dflash_tree_cuda(
                 "candidate_ids must have shape [>=bs, gamma, 16]");
     gamma = static_cast<int>(candidate_ids->size(1));
     TORCH_CHECK(gamma >= 0 && gamma <= spec_tree::MAX_GAMMA,
-                "gamma must be in [0, 15], got ", gamma);
+                "gamma must be in [0, ", spec_tree::MAX_GAMMA, "], got ", gamma);
     cand_ptr = candidate_ids->data_ptr<int64_t>();
   }
 
@@ -115,6 +115,8 @@ void extract_dflash_tree_cuda(
       TORCH_CHECK(scores->size(1) == gamma, "scores gamma dimension must match candidate_ids");
     } else {
       gamma = static_cast<int>(scores->size(1));
+      TORCH_CHECK(gamma >= 0 && gamma <= spec_tree::MAX_GAMMA,
+                  "gamma must be in [0, ", spec_tree::MAX_GAMMA, "], got ", gamma);
     }
     if (scores->scalar_type() == at::kFloat) {
       score_dtype = spec_tree::ScoreDtype::kFloat32;

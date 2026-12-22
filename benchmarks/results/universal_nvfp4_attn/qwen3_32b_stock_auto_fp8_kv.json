@@ -1,0 +1,228 @@
+{
+  "model_label": "qwen3-32b-nvfp4",
+  "arm_label": "stock_auto_fp8_kv",
+  "server_info_summary": {
+    "model_path": "/data/models/qwen3-32b-nvfp4",
+    "kv_cache_dtype": "auto",
+    "attention_backend": "flashinfer",
+    "prefill_attention_backend": null,
+    "decode_attention_backend": null,
+    "page_size": 64,
+    "context_length": 131072,
+    "max_total_num_tokens": 495552,
+    "max_req_input_len": 131066
+  },
+  "benchmarks": [
+    {
+      "target_ctx": 4096,
+      "concurrency": 1,
+      "out_tokens": 256,
+      "repeats": 3,
+      "median_ttft_ms": 678.77,
+      "median_per_req_decode_tok_s": 57.89,
+      "median_agg_decode_tok_s": 57.89,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "repeat": 0,
+          "prompt_tokens": [
+            7596
+          ],
+          "completion_tokens": [
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 658.97,
+          "per_req_decode_tok_s": 57.88,
+          "agg_decode_tok_s": 57.88,
+          "agg_e2e_tok_s": 50.54,
+          "wall_s": 5.065
+        },
+        {
+          "repeat": 1,
+          "prompt_tokens": [
+            7600
+          ],
+          "completion_tokens": [
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 678.77,
+          "per_req_decode_tok_s": 57.89,
+          "agg_decode_tok_s": 57.89,
+          "agg_e2e_tok_s": 50.35,
+          "wall_s": 5.084
+        },
+        {
+          "repeat": 2,
+          "prompt_tokens": [
+            7604
+          ],
+          "completion_tokens": [
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 681.63,
+          "per_req_decode_tok_s": 57.89,
+          "agg_decode_tok_s": 57.89,
+          "agg_e2e_tok_s": 50.32,
+          "wall_s": 5.087
+        }
+      ]
+    },
+    {
+      "target_ctx": 4096,
+      "concurrency": 4,
+      "out_tokens": 256,
+      "repeats": 3,
+      "median_ttft_ms": 1751.35,
+      "median_per_req_decode_tok_s": 42.11,
+      "median_agg_decode_tok_s": 169.67,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "repeat": 0,
+          "prompt_tokens": [
+            7604,
+            7604,
+            7604,
+            7605
+          ],
+          "completion_tokens": [
+            256,
+            256,
+            256,
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 1746.53,
+          "per_req_decode_tok_s": 42.14,
+          "agg_decode_tok_s": 169.76,
+          "agg_e2e_tok_s": 130.85,
+          "wall_s": 7.826
+        },
+        {
+          "repeat": 1,
+          "prompt_tokens": [
+            7606,
+            7608,
+            7609,
+            7608
+          ],
+          "completion_tokens": [
+            256,
+            256,
+            256,
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 1751.35,
+          "per_req_decode_tok_s": 42.11,
+          "agg_decode_tok_s": 169.67,
+          "agg_e2e_tok_s": 130.76,
+          "wall_s": 7.831
+        },
+        {
+          "repeat": 2,
+          "prompt_tokens": [
+            7609,
+            7609,
+            7606,
+            7605
+          ],
+          "completion_tokens": [
+            256,
+            256,
+            256,
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 1755.59,
+          "per_req_decode_tok_s": 42.11,
+          "agg_decode_tok_s": 169.66,
+          "agg_e2e_tok_s": 130.65,
+          "wall_s": 7.838
+        }
+      ]
+    },
+    {
+      "target_ctx": 65536,
+      "concurrency": 1,
+      "out_tokens": 256,
+      "repeats": 3,
+      "median_ttft_ms": 60367.49,
+      "median_per_req_decode_tok_s": 35.92,
+      "median_agg_decode_tok_s": 35.92,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "repeat": 0,
+          "prompt_tokens": [
+            124060
+          ],
+          "completion_tokens": [
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 57802.64,
+          "per_req_decode_tok_s": 35.92,
+          "agg_decode_tok_s": 35.92,
+          "agg_e2e_tok_s": 3.94,
+          "wall_s": 64.906
+        },
+        {
+          "repeat": 1,
+          "prompt_tokens": [
+            124061
+          ],
+          "completion_tokens": [
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 60367.49,
+          "per_req_decode_tok_s": 35.91,
+          "agg_decode_tok_s": 35.91,
+          "agg_e2e_tok_s": 3.79,
+          "wall_s": 67.471
+        },
+        {
+          "repeat": 2,
+          "prompt_tokens": [
+            124062
+          ],
+          "completion_tokens": [
+            256
+          ],
+          "max_cached_tokens": 0,
+          "median_ttft_ms": 60405.36,
+          "per_req_decode_tok_s": 35.92,
+          "agg_decode_tok_s": 35.92,
+          "agg_e2e_tok_s": 3.79,
+          "wall_s": 67.507
+        }
+      ]
+    }
+  ],
+  "niah": {
+    "target_ctx": 65536,
+    "prompt_tokens": 124165,
+    "cached_tokens": 0,
+    "completion_tokens": 55,
+    "ttft_ms": 62159.51,
+    "decode_tok_s": 0.88,
+    "score": 3,
+    "total": 3,
+    "passed": true,
+    "hits": {
+      "ALPHA": true,
+      "BRAVO": true,
+      "CHARLIE": true
+    },
+    "output_preview": "The exact 6-digit numbers for the sectors from the priority records are:\n\n- Sector ALPHA: **739148**\n- Sector BRAVO: **502819**\n- Sector CHARLIE: **864207**\n"
+  },
+  "gpu1_loaded_vram_power": "88293 MiB, 97887 MiB, 600.00 W",
+  "server_log_highlights": [
+    "[2026-12-22 00:32:46 PID203] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 495552, K size: 30.25 GB, V size: 30.25 GB",
+    "[2026-12-22 00:33:55 PID203] max_total_num_tokens=495552, chunked_prefill_size=8192, max_prefill_tokens=16384, max_running_requests=2048, context_len=131072, available_gpu_mem=9.58 GB"
+  ]
+}

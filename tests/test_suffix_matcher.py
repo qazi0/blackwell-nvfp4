@@ -18,6 +18,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -965,6 +966,1008 @@ class TestSuffixMatcherParityAndCorrectness(unittest.TestCase):
             2.0,
             f"Expected median C++ sync_and_match_batch < 2.0 us/step, got {median_us:.3f} us/step",
         )
+
+    def test_phase6_shadow_views_no_bleed_raw_priority_and_erase_cleanup(self) -> None:
+        """Verify Format-Aware Shadow Views: JSON/diff match, zero cross-arena bleed,
+        raw tie-priority, memory cleanup on erase, and safe no-op seed after erase."""
+        cpp = MuseSuffixLookup(
+            max_requests=16,
+            max_prompt_index_tokens=65536,
+            backend="ctypes",
+            lib_path=self.lib_path,
+        )
+        try:
+            # Raw prompt tokens: lines of code [100..159]
+            raw_prompt = list(range(100, 160))
+            # Shadow view 0 (JSON-escaped): different line-break tokens [5000..5039]
+            json_view = list(range(5000, 5040))
+            # Shadow view 1 (unified diff ' '): [6000..6039]
+            diff_space = list(range(6000, 6040))
+            # Shadow view 2 (unified diff '-'): [7000..7039]
+            diff_minus = list(range(7000, 7040))
+            # Shadow view 3 (unified diff '+'): [8000..8039]
+            diff_plus = list(range(8000, 8040))
+            # Add a shared 5-gram [200, 201, 202, 203, 204] to BOTH raw (followed by 999)
+            # and shadow (followed by 888) to verify strict raw-priority tie breaking.
+            raw_prompt.extend([200, 201, 202, 203, 204, 999, 998, 997])
+            json_view.extend([200, 201, 202, 203, 204, 888, 887, 886])
+
+            cpp.seed_prompt("r_shadow", raw_prompt)
+            packed = (
+                json_view + [-1] + diff_space + [-1] + diff_minus + [-1] + diff_plus
+            )
+            cpp.seed_shadow("r_shadow", packed)
+            self.assertEqual(cpp.shadow_arena_count("r_shadow"), 4)
+
+            # 1. JSON-escaped shadow hit
+            cpp.append_tokens("r_shadow", [5010, 5011, 5012, 5013])
+            ml, cont, _, _ = cpp.match("r_shadow", max_draft=64, min_match=3)
+            self.assertEqual(ml, 4)
+            # Must stop cleanly at the end of json_view (never bleed into diff_space 6000.. or emit -1)
+            self.assertEqual(cont[:5], [5014, 5015, 5016, 5017, 5018])
+            self.assertNotIn(-1, cont)
+            self.assertTrue(all(t < 6000 for t in cont))
+
+            # 2. Unified-diff space / minus / plus shadow hits (no bleed across views)
+            for base_tok in (6005, 7005, 8005):
+                cpp.append_tokens("r_shadow", [99999, base_tok, base_tok + 1, base_tok + 2])
+                ml, cont, _, _ = cpp.match("r_shadow", max_draft=64, min_match=3)
+                self.assertEqual(ml, 3)
+                self.assertEqual(cont[:4], [base_tok + 3, base_tok + 4, base_tok + 5, base_tok + 6])
+                self.assertNotIn(-1, cont)
+                self.assertEqual(len(cont), 32)  # 40 - 8 tokens remaining in arena
+
+            # 3. Raw priority tie-break: equal 5-gram length -> raw (999) beats shadow (888)
+            cpp.append_tokens("r_shadow", [99998, 200, 201, 202, 203, 204])
+            ml, cont, _, _ = cpp.match("r_shadow", max_draft=8, min_match=3)
+            self.assertEqual(ml, 5)
+            self.assertEqual(cont[:3], [999, 998, 997])
+
+            # 4. Erase frees all shadow arenas and prevents resurrection on late seed_shadow
+            cpp.erase("r_shadow")
+            self.assertEqual(cpp.shadow_arena_count("r_shadow"), 0)
+            cpp.seed_shadow("r_shadow", [5000, 5001, 5002, 5003, 5004])
+            self.assertEqual(cpp.shadow_arena_count("r_shadow"), 0)
+        finally:
+            cpp.close()
+
+    def test_phase6_general_anchor_jump_and_cursor_next_line_reacquire(self) -> None:
+        """Verify zero-field-name general sibling-string/divider anchor jump AND
+        cursor-tracked next-line re-acquisition (including deletions and max-2 miss backoff)."""
+        cpp = MuseSuffixLookup(
+            max_requests=16,
+            max_prompt_index_tokens=65536,
+            backend="ctypes",
+            lib_path=self.lib_path,
+        )
+        try:
+            NL = 198
+            J_OPEN_A, J_OPEN_B = 1217, 392  # e.g. '":' + ' "' (general RFC 8259)
+            DIV_TOK = 144832  # e.g. '=======\n' (general block divider)
+            cpp.configure_markers(
+                json_open_flat=[J_OPEN_A, J_OPEN_B],
+                json_open_lens=[2],
+                divider_flat=[DIV_TOK],
+                divider_lens=[1],
+                newline_ids=[NL],
+                newline_pairs_flat=[72, 90],  # ('\\', 'n') split JSON newline
+            )
+
+            # Multi-line file in prompt: 6 lines of 10 tokens each separated by NL
+            lines = [
+                [1000 + l * 20 + i for i in range(10)] + [NL] for l in range(6)
+            ]
+            raw_prompt = [t for ln in lines for t in ln]
+
+            # --- Part A: Unseen JSON schema (e.g. "before"/"after", ZERO hard-coded names) ---
+            rid_json = "r_json_unseen"
+            cpp.seed_prompt(rid_json, raw_prompt)
+            # Shadow JSON view uses shifted tokens [20000..] with split ('\\', 'n') newlines
+            j_lines = [
+                [20000 + l * 20 + i for i in range(10)] + [72, 90] for l in range(6)
+            ]
+            j_view = [t for ln in j_lines for t in ln]
+            cpp.seed_shadow(rid_json, j_view)
+
+            # Model opens arbitrary unseen key `"before": "` and copies 3 lines (36 tokens)
+            cpp.append_tokens(rid_json, [9001, J_OPEN_A, J_OPEN_B])
+            # First 3 tokens of line 0 match shadow view -> sets cur_span_output_start
+            cpp.append_tokens(rid_json, j_lines[0][:3])
+            ml, cont, _, _ = cpp.match(rid_json, max_draft=64, min_match=3)
+            self.assertEqual(ml, 3)
+            self.assertEqual(cont[:7], j_lines[0][3:10])
+            # Burst accepts remainder of lines 0..2 + closing quote token 9002
+            burst = j_lines[0][3:] + j_lines[1] + j_lines[2] + [9002]
+            cpp.append_tokens(rid_json, burst)
+            # Model emits unseen sibling key `, "after": "` (zero hard-coded field names!)
+            cpp.append_tokens(rid_json, [9003, 9004, J_OPEN_A, J_OPEN_B])
+            # Step-0 jump fires BEFORE a single token of "after" is generated!
+            ml, cont, _, _ = cpp.match(rid_json, max_draft=64, min_match=3)
+            self.assertEqual(ml, 16)
+            self.assertEqual(cont[: len(j_lines[0])], j_lines[0])
+            # One-shot: next mismatch does NOT loop anchor jump
+            cpp.append_tokens(rid_json, [88881])
+
+            # --- Part B: Block-divider jump (`=======\n`) + leading-NL skip + Cursor Re-Acquire ---
+            # Prepend a leading NL before line 0 in raw_prompt so `<<<<<<< SEARCH\n` + line 0
+            # matches INCLUDING the leading NL (the exact real-world off-by-1 trap!).
+            rid_sr = "r_sr_cursor"
+            cpp.seed_prompt(rid_sr, [9999, NL] + raw_prompt)
+            # Model emits `<<<<<<< SEARCH\n` then line 0..3 + `=======\n` (DIV_TOK)
+            cpp.append_tokens(rid_sr, [77701, NL])
+            cpp.append_tokens(rid_sr, lines[0][:4])
+            ml, _, _, _ = cpp.match(rid_sr, max_draft=64, min_match=3)
+            self.assertEqual(ml, 5)  # includes leading NL!
+            # Burst accepts lines 0..3 + DIV_TOK (`=======\n`) in ONE step!
+            # Note: DIV_TOK must be recognized as newline-ending (like `=======\n` in real BPE).
+            cpp.configure_markers(
+                json_open_flat=[J_OPEN_A, J_OPEN_B],
+                json_open_lens=[2],
+                divider_flat=[DIV_TOK],
+                divider_lens=[1],
+                newline_ids=[NL, DIV_TOK],
+                newline_pairs_flat=[72, 90],
+            )
+            cpp.append_tokens(rid_sr, lines[0][4:] + lines[1] + lines[2] + lines[3] + [DIV_TOK])
+            # Step-0 divider jump MUST skip the leading NL and land on exact Token 0 of line 0!
+            ml, cont, _, _ = cpp.match(rid_sr, max_draft=64, min_match=3)
+            self.assertEqual(ml, 16)
+            self.assertEqual(cont[: len(lines[0])], lines[0])
+
+            # Now simulate localized edit on line 1: line 0 accepted cleanly, then
+            # 5 fresh edited tokens on line 1 ending in NL -> Case 3B jumps straight to line 2!
+            cpp.append_tokens(rid_sr, lines[0])
+            ml, _, _, _ = cpp.match(rid_sr, max_draft=64, min_match=3)
+            self.assertGreaterEqual(ml, 10)  # cursor already armed by anchor jump
+            cpp.append_tokens(rid_sr, [66001, 66002, 66003, 66004, NL])
+            ml, cont, _, _ = cpp.match(rid_sr, max_draft=64, min_match=3)
+            self.assertEqual(ml, 3)  # routes to Tier-B hybrid graft on Muse (not blind Tier-A!)
+            self.assertEqual(cont[:10], lines[2][:10])
+
+            # Simulate line 2 DELETED: model rejects line 2 and emits first token of line 3
+            cpp.append_tokens(rid_sr, [lines[3][0]])
+            ml, cont, _, _ = cpp.match(rid_sr, max_draft=64, min_match=3)
+            self.assertEqual(ml, 3)  # Case 3A also returns min_match=3 for Tier-B safety
+            self.assertEqual(cont[:9], lines[3][1:10])
+
+            # --- Part C: Fresh-gen protection (6-tok boilerplate does NOT arm cursor;
+            #             and once armed on >=16-tok span, max-2 miss backoff disables it) ---
+            rid_fresh = "r_fresh_backoff"
+            cpp.seed_prompt(rid_fresh, raw_prompt)
+            # Short 6-token boilerplate match MUST NOT arm cursor jumps!
+            cpp.append_tokens(rid_fresh, lines[0][:6])
+            ml_short, _, _, _ = cpp.match(rid_fresh, max_draft=64, min_match=3)
+            self.assertEqual(ml_short, 6)
+            cpp.append_tokens(rid_fresh, [55001, NL])
+            ml_no_jump, _, _, _ = cpp.match(rid_fresh, max_draft=64, min_match=3)
+            self.assertEqual(ml_no_jump, 0)
+
+            # Long >=16-tok match arms cursor, then 2 misses on Case 3A disable it cleanly
+            cpp.append_tokens(rid_fresh, lines[0] + lines[1])
+            ml_long, _, _, _ = cpp.match(rid_fresh, max_draft=64, min_match=3)
+            self.assertGreaterEqual(ml_long, 12)
+            # 1st miss on Case 3A [NL, first_tok_of_line2] (1-tok decode steps) -> miss_count = 1
+            for tok in (55002, NL, lines[2][0]):
+                cpp.append_tokens(rid_fresh, [tok])
+            ml1, _, _, _ = cpp.match(rid_fresh, max_draft=64, min_match=3)
+            self.assertEqual(ml1, 3)
+            cpp.append_tokens(rid_fresh, [55003])  # 1-tok reject -> miss_count = 1
+            # 2nd miss on Case 3A [NL, first_tok_of_line3] -> miss_count = 2 -> disabled!
+            for tok in (NL, lines[3][0]):
+                cpp.append_tokens(rid_fresh, [tok])
+            ml2, _, _, _ = cpp.match(rid_fresh, max_draft=64, min_match=3)
+            self.assertEqual(ml2, 3)
+            cpp.append_tokens(rid_fresh, [55004])  # 1-tok reject -> miss_count = 2
+            # 3rd trigger: cursor jump MUST be disabled (ml == 0)!
+            for tok in (NL, lines[4][0]):
+                cpp.append_tokens(rid_fresh, [tok])
+            ml3, cont3, _, _ = cpp.match(rid_fresh, max_draft=64, min_match=3)
+            self.assertEqual(ml3, 0)
+            self.assertEqual(cont3, [])
+        finally:
+            cpp.close()
+
+    def test_phase6_shadow_match_latency_under_10us(self) -> None:
+        """Verify match latency stays well under 10 us/step even with 4x 16K shadow arenas."""
+        rng = random.Random(20261222)
+        cpp = MuseSuffixLookup(
+            max_requests=8,
+            max_prompt_index_tokens=65536,
+            backend="ctypes",
+            lib_path=self.lib_path,
+        )
+        try:
+            raw_16k = [rng.randint(10, 80000) for _ in range(16384)]
+            sh0 = [rng.randint(80001, 140000) for _ in range(16384)]
+            sh1 = [rng.randint(140001, 200000) for _ in range(16384)]
+            sh2 = [rng.randint(200001, 260000) for _ in range(16384)]
+            sh3 = [rng.randint(260001, 320000) for _ in range(16384)]
+            cpp.configure_markers([1217, 392], [2], [144832], [1], [198], [72, 90])
+            cpp.seed_prompt("r_lat", raw_16k)
+            cpp.seed_shadow("r_lat", sh0 + [-1] + sh1 + [-1] + sh2 + [-1] + sh3)
+            self.assertEqual(cpp.shadow_arena_count("r_lat"), 4)
+
+            # Warm up and time 2,000 steps hitting shadow arena 0
+            cpp.append_tokens("r_lat", sh0[500:506])
+            t0 = time.perf_counter()
+            for s in range(2000):
+                off = 500 + (s % 4000)
+                cpp.append_tokens("r_lat", sh0[off : off + 3])
+                ml, cont, _, _ = cpp.match("r_lat", max_draft=63, min_match=3)
+                self.assertGreaterEqual(ml, 3)
+                self.assertGreater(len(cont), 0)
+            us_per_step = ((time.perf_counter() - t0) * 1e6) / 2000.0
+            print(f"\n[BENCH] Phase 6 4x16K shadow + markers append+match: {us_per_step:.2f} us/step")
+            self.assertLess(us_per_step, 10.0)
+        finally:
+            cpp.close()
+
+    def test_p0_7a_async_shadow_request_isolation_forced_interleaving(self) -> None:
+        """Reproduce Codex P0 #7a exact 5-step interleaving and verify zero leakage
+        across SuffixMatcher (Python), MuseSuffixLookup (Python), and MuseSuffixLookup
+        (real compiled C++20 ctypes backend), including both rid-based and req_key callbacks."""
+        pkg_py = REPO_ROOT / "python"
+        if str(pkg_py) not in sys.path:
+            sys.path.insert(0, str(pkg_py))
+        from blackwell_nvfp4.ops.suffix import SuffixMatcher
+        from blackwell_nvfp4.ops.suffix_shadow import AsyncShadowSeeder
+
+        def _pack(views: List[List[int]]) -> List[int]:
+            out: List[int] = []
+            for idx, v in enumerate(views):
+                if idx > 0:
+                    out.append(-1)
+                out.extend(v)
+            return out
+
+        class _BlockingShadowProfile:
+            def __init__(self) -> None:
+                self.first_started = threading.Event()
+                self.release_first = threading.Event()
+                self.second_done = threading.Event()
+                self._call_count = 0
+                self._lock = threading.Lock()
+
+            def build_shadow_views(
+                self, prompt_ids: Sequence[int], *, max_prompt_tokens: int = 262144
+            ) -> List[List[int]]:
+                with self._lock:
+                    self._call_count += 1
+                    call_num = self._call_count
+                if call_num == 1:
+                    self.first_started.set()
+                    self.release_first.wait(timeout=5.0)
+                    return [[1, 2, 3, 4, 5]]
+                self.second_done.set()
+                return [[700, 701, 702, 703]]
+
+        def _run_case(mode: str, use_key_binding: bool) -> None:
+            prof = _BlockingShadowProfile()
+            seeder = AsyncShadowSeeder(prof, min_prompt_tokens=1, max_workers=2)
+            if mode == "ops_python":
+                store = SuffixMatcher(max_requests=16, max_prompt_tokens=4096, use_native=False)
+            elif mode == "muse_python":
+                store = MuseSuffixLookup(max_requests=16, max_prompt_index_tokens=4096, backend="python")
+            else:
+                store = MuseSuffixLookup(
+                    max_requests=16,
+                    max_prompt_index_tokens=4096,
+                    backend="ctypes",
+                    lib_path=self.lib_path,
+                )
+
+            def _seed(rid: str, toks: List[int]) -> Optional[int]:
+                if isinstance(store, SuffixMatcher):
+                    store.seed(rid, toks)
+                else:
+                    store.seed_prompt(rid, toks)
+                return store.get_req_key(rid)
+
+            def _append(rid: str, toks: List[int]) -> None:
+                if isinstance(store, SuffixMatcher):
+                    store.append(rid, toks)
+                else:
+                    store.append_tokens(rid, toks)
+
+            def _match(rid: str) -> Tuple[int, List[int]]:
+                if isinstance(store, SuffixMatcher):
+                    _, ml, cont, _, _ = store.match(rid, max_draft=8, min_match=3)
+                    return ml, cont
+                ml, cont, _, _ = store.match(rid, max_draft=8, min_match=3)
+                return ml, cont
+
+            try:
+                # 1. Start shadow construction for request "r" containing [1, 2, 3, 4].
+                old_key = _seed("r", [100, 101, 102, 103])
+                self.assertIsNotNone(old_key)
+
+                def _cb_old(_rid: str, views: List[List[int]], _k: Optional[int] = old_key) -> None:
+                    packed = _pack(views)
+                    if use_key_binding and _k is not None:
+                        store.seed_shadow_for_key(_k, packed)
+                    else:
+                        store.seed_shadow(_rid, packed)
+
+                seeder.submit("r", [1, 2, 3, 4], _cb_old)
+                # 2. Block the background worker mid-tokenization.
+                self.assertTrue(prof.first_started.wait(timeout=3.0))
+
+                # 3. Cancel and erase "r".
+                seeder.cancel("r")
+                store.erase("r")
+
+                # 4. Create a brand new request "r" with a different prompt,
+                #    AND re-activate "r" in AsyncShadowSeeder (ABA condition!).
+                new_key = _seed("r", [900, 901, 902, 903, 904])
+                self.assertIsNotNone(new_key)
+                self.assertNotEqual(old_key, new_key)
+
+                def _cb_new(_rid: str, views: List[List[int]], _k: Optional[int] = new_key) -> None:
+                    packed = _pack(views)
+                    if use_key_binding and _k is not None:
+                        store.seed_shadow_for_key(_k, packed)
+                    else:
+                        store.seed_shadow(_rid, packed)
+
+                seeder.submit("r", [700, 701, 702, 703], _cb_new)
+                self.assertTrue(prof.second_done.wait(timeout=3.0))
+                seeder.wait("r", timeout=3.0)
+
+                # 5. Resume the original blocked worker and wait for full drain.
+                prof.release_first.set()
+                seeder._pool.shutdown(wait=True)
+
+                # Verify new request "r" matches its own shadow [700, 701, 702] -> [703]
+                # AND does NOT leak the old request's continuation [4, 5] for [1, 2, 3]!
+                _append("r", [1, 2, 3])
+                ml_leak, cont_leak = _match("r")
+                self.assertEqual(
+                    (ml_leak, cont_leak),
+                    (0, []),
+                    f"Stale shadow leaked in mode={mode} key_bound={use_key_binding}: ml={ml_leak} cont={cont_leak}",
+                )
+                _append("r", [700, 701, 702])
+                ml_own, cont_own = _match("r")
+                self.assertEqual(ml_own, 3)
+                self.assertEqual(cont_own, [703])
+            finally:
+                seeder.shutdown()
+                store.close()
+
+        for mode in ("ops_python", "muse_python", "muse_ctypes"):
+            for use_key_binding in (False, True):
+                _run_case(mode, use_key_binding)
+
+        # Also test mid-commit cancel race: cancel("r") called WHILE worker 1 is
+        # inside on_ready must wait for on_ready to finish before erase("r") runs.
+        in_cb = threading.Event()
+        release_cb = threading.Event()
+        cb_finished = threading.Event()
+        cancel_returned = threading.Event()
+
+        class _FastProfile:
+            def build_shadow_views(self, prompt_ids: Sequence[int], *, max_prompt_tokens: int = 262144):
+                return [[1, 2, 3, 4]]
+
+        store2 = SuffixMatcher(max_requests=8, max_prompt_tokens=1024, use_native=False)
+        seeder2 = AsyncShadowSeeder(_FastProfile(), min_prompt_tokens=1, max_workers=2)
+        try:
+            store2.seed("r", [10, 11, 12, 13])
+
+            def _slow_commit(_rid: str, views: List[List[int]]) -> None:
+                in_cb.set()
+                release_cb.wait(timeout=5.0)
+                store2.seed_shadow(_rid, _pack(views))
+                cb_finished.set()
+
+            seeder2.submit("r", [1, 2, 3, 4], _slow_commit)
+            self.assertTrue(in_cb.wait(timeout=3.0))
+
+            def _do_cancel_erase_recreate() -> None:
+                seeder2.cancel("r")
+                cancel_returned.set()
+                store2.erase("r")
+                store2.seed("r", [50, 51, 52, 53])
+
+            t = threading.Thread(target=_do_cancel_erase_recreate)
+            t.start()
+            # cancel("r") must still be waiting while _slow_commit holds the per-rid lock.
+            time.sleep(0.05)
+            self.assertFalse(cancel_returned.is_set())
+            release_cb.set()
+            t.join(timeout=3.0)
+            self.assertTrue(cb_finished.is_set())
+            self.assertTrue(cancel_returned.is_set())
+            # Old commit ran BEFORE erase("r"), so new "r" has zero leaked shadow!
+            store2.append("r", [1, 2, 3])
+            _, ml, cont, _, _ = store2.match("r", max_draft=8, min_match=3)
+            self.assertEqual((ml, cont), (0, []))
+        finally:
+            seeder2.shutdown()
+            store2.close()
+
+    def test_p0_7b_request_id_namespace_isolation_and_zero_id(self) -> None:
+        """Verify SuffixMatcher separates int, str, and bool request ID namespaces
+        and handles integer req_id=0 without mapping it to -1."""
+        pkg_py = REPO_ROOT / "python"
+        if str(pkg_py) not in sys.path:
+            sys.path.insert(0, str(pkg_py))
+        from blackwell_nvfp4.ops.suffix import SuffixMatcher
+
+        matcher = SuffixMatcher(max_requests=32, max_prompt_tokens=4096, use_native=False)
+        try:
+            # Simultaneous req_id = 0, 1, "1", "req_1", True with distinct continuations
+            cases = [
+                (0, [10, 11, 12, 1001, 1002, 10, 11, 12], [1001, 1002]),
+                (1, [10, 11, 12, 2001, 2002, 10, 11, 12], [2001, 2002]),
+                ("1", [10, 11, 12, 3001, 3002, 10, 11, 12], [3001, 3002]),
+                ("req_1", [10, 11, 12, 4001, 4002, 10, 11, 12], [4001, 4002]),
+                (True, [10, 11, 12, 5001, 5002, 10, 11, 12], [5001, 5002]),
+            ]
+            allocated_keys = []
+            for rid, prompt, _ in cases:
+                matcher.seed(rid, prompt)
+                key = matcher.get_req_key(rid)
+                self.assertIsNotNone(key)
+                self.assertGreaterEqual(key, 1)
+                allocated_keys.append(key)
+            # Every rid must receive a strictly distinct positive monotonic handle.
+            self.assertEqual(len(set(allocated_keys)), len(cases))
+
+            # Every rid (especially int 0!) must match ONLY its own continuation.
+            for rid, _, expected_prefix in cases:
+                aligned, ml, cont, cd, streak = matcher.match(
+                    rid, anchor_id=12, max_draft=5, min_match=3
+                )
+                self.assertTrue(aligned, f"rid={rid!r} should be aligned")
+                self.assertEqual(ml, 3, f"rid={rid!r} expected match_len=3")
+                self.assertEqual(
+                    cont[:2],
+                    expected_prefix,
+                    f"rid={rid!r} cross-talked: got {cont[:2]} expected {expected_prefix}",
+                )
+                self.assertEqual((cd, streak), (0, 0))
+
+            # Erasing int 1 must NOT affect str "1", str "req_1", int 0, or bool True.
+            matcher.erase(1)
+            self.assertIsNone(matcher.get_req_key(1))
+            aligned_erased, ml_erased, cont_erased, _, _ = matcher.match(1, max_draft=5, min_match=3)
+            self.assertEqual((aligned_erased, ml_erased, cont_erased), (False, 0, []))
+            for rid, _, expected_prefix in cases:
+                if rid == 1 and type(rid) is int:
+                    continue
+                aligned, ml, cont, _, _ = matcher.match(rid, anchor_id=12, max_draft=5, min_match=3)
+                self.assertTrue(aligned, f"rid={rid!r} unexpectedly lost after erase(1)")
+                self.assertEqual(cont[:2], expected_prefix)
+
+            # Verify match_batch and sync_and_match_batch never coerce int 0 -> -1.
+            import blackwell_nvfp4.ops.suffix as suffix_mod
+
+            suffix_src = Path(suffix_mod.__file__).read_text(encoding="utf-8")
+            self.assertNotIn("or -1", suffix_src)
+
+            # Exercise match_batch and sync_and_match_batch directly on Python fallback
+            # even when PyTorch is absent, via a minimal 2D int-tensor shim.
+
+            class _MiniTensor:
+                def __init__(self, data):
+                    self._data = data
+
+                def tolist(self):
+                    return self._data
+
+                def item(self):
+                    return self._data
+
+                def __getitem__(self, idx):
+                    if isinstance(idx, tuple):
+                        r, c = idx
+                        if isinstance(c, slice):
+                            return _MiniTensor(self._data[r][c])
+                        return _MiniTensor(self._data[r][c])
+                    return _MiniTensor(self._data[idx])
+
+                def __setitem__(self, idx, val):
+                    v = val._data if isinstance(val, _MiniTensor) else val
+                    if isinstance(idx, tuple):
+                        r, c = idx
+                        if isinstance(c, slice):
+                            self._data[r][c] = v
+                        else:
+                            self._data[r][c] = v
+                    else:
+                        self._data[idx] = v
+
+            class _MiniTorch:
+                Tensor = _MiniTensor
+                int64 = int
+                int32 = int
+
+                @staticmethod
+                def tensor(data, dtype=None, device=None):
+                    return _MiniTensor(list(data))
+
+                @staticmethod
+                def zeros(shape, dtype=None, device=None):
+                    if len(shape) == 2:
+                        return _MiniTensor([[0] * shape[1] for _ in range(shape[0])])
+                    return _MiniTensor([0] * shape[0])
+
+            orig_torch = suffix_mod.torch
+            orig_has_torch = suffix_mod._HAS_TORCH
+            try:
+                if not orig_has_torch:
+                    suffix_mod.torch = _MiniTorch
+                    suffix_mod._HAS_TORCH = True
+                m_shim = SuffixMatcher(max_requests=16, max_prompt_tokens=4096, use_native=False)
+                try:
+                    for rid, prompt, _ in cases[:4]:
+                        m_shim.seed(rid, prompt)
+                    out_c, out_m = m_shim.match_batch(
+                        [0, 1, "1", "req_1"], [12, 12, 12, 12], max_draft=5, min_match=3
+                    )
+                    for idx, (_, _, expected_prefix) in enumerate(cases[:4]):
+                        self.assertEqual(int(out_m[idx, 0].item()), 1)
+                        self.assertEqual(int(out_m[idx, 1].item()), 3)
+                        self.assertEqual(out_c[idx, :2].tolist(), expected_prefix)
+
+                    # Also verify sync_and_match_batch with rid=0 and colliding int/str rids
+                    prev_toks = suffix_mod.torch.zeros((4, 2), dtype=suffix_mod.torch.int64)
+                    prev_lens = suffix_mod.torch.zeros((4,), dtype=suffix_mod.torch.int32)
+                    prev_modes = suffix_mod.torch.zeros((4,), dtype=suffix_mod.torch.int32)
+                    prev_mls = suffix_mod.torch.zeros((4,), dtype=suffix_mod.torch.int32)
+                    anchors = suffix_mod.torch.tensor([12, 12, 12, 12], dtype=suffix_mod.torch.int64)
+                    out_c2, out_m2 = m_shim.sync_and_match_batch(
+                        [0, 1, "1", "req_1"],
+                        prev_toks,
+                        prev_lens,
+                        prev_modes,
+                        prev_mls,
+                        anchors,
+                        max_draft=5,
+                        min_match=3,
+                    )
+                    for idx, (_, _, expected_prefix) in enumerate(cases[:4]):
+                        self.assertEqual(int(out_m2[idx, 0].item()), 1)
+                        self.assertEqual(int(out_m2[idx, 1].item()), 3)
+                        self.assertEqual(out_c2[idx, :2].tolist(), expected_prefix)
+                finally:
+                    m_shim.close()
+            finally:
+                suffix_mod.torch = orig_torch
+                suffix_mod._HAS_TORCH = orig_has_torch
+
+            torch_mod = muse_suffix_lookup._try_get_torch_ops()
+            if torch_mod is not None:
+                m_bat = SuffixMatcher(max_requests=16, max_prompt_tokens=4096, use_native=True)
+                try:
+                    for rid, prompt, _ in cases[:4]:
+                        m_bat.seed(rid, prompt)
+                    out_c, out_m = m_bat.match_batch(
+                        [0, 1, "1", "req_1"], [12, 12, 12, 12], max_draft=5, min_match=3
+                    )
+                    for idx, (_, _, expected_prefix) in enumerate(cases[:4]):
+                        self.assertEqual(int(out_m[idx, 0].item()), 1)
+                        self.assertEqual(int(out_m[idx, 1].item()), 3)
+                        self.assertEqual(out_c[idx, :2].tolist(), expected_prefix)
+                finally:
+                    m_bat.close()
+        finally:
+            matcher.close()
+
+    def test_p1_sglang_prefill_abort_no_leak(self) -> None:
+        """Verify SGLang suffix lifecycle tracker cleans prefill-only / aborted requests
+        without leaking Python tracking dicts or AsyncShadowSeeder active entries."""
+        pkg_py = REPO_ROOT / "python"
+        if str(pkg_py) not in sys.path:
+            sys.path.insert(0, str(pkg_py))
+        from blackwell_nvfp4.integrations.sglang.suffix_hooks import (
+            _SglangSuffixLifecycleTracker,
+        )
+        from blackwell_nvfp4.ops.suffix import SuffixMatcher
+        from blackwell_nvfp4.ops.suffix_shadow import AsyncShadowSeeder
+
+        class _QuickProfile:
+            def build_shadow_views(self, prompt_ids: Sequence[int], *, max_prompt_tokens: int = 262144):
+                return [[t + 10000 for t in prompt_ids[:8]]]
+
+        class _FakeReq:
+            def __init__(self, rid: str, prompt: List[int], is_finished: bool = False):
+                self.rid = rid
+                self.origin_input_ids_unpadded = prompt
+                self.output_ids: List[int] = []
+                self._finished = is_finished
+
+            def finished(self) -> bool:
+                return self._finished
+
+        max_reqs = 32
+        suffix = SuffixMatcher(max_requests=max_reqs, max_prompt_tokens=1024, use_native=False)
+        seeder = AsyncShadowSeeder(_QuickProfile(), min_prompt_tokens=4, max_workers=2)
+        tracker = _SglangSuffixLifecycleTracker(
+            suffix,
+            max_reqs=max_reqs,
+            shadow_seeder=seeder,
+            prefill_orphan_ttl=16,
+        )
+        try:
+            # Keep two real decode requests alive and one active chunked prefill alive.
+            live_reqs = [
+                _FakeReq("live_decode_0", [10, 11, 12, 13, 14, 15]),
+                _FakeReq("live_decode_1", [20, 21, 22, 23, 24, 25]),
+            ]
+            chunked_req = _FakeReq("live_chunked", [30, 31, 32, 33, 34, 35])
+            tracker.on_extend_begin(live_reqs)
+            tracker.on_extend_end(live_reqs)
+            tracker.on_decode_step_done([r.rid for r in live_reqs])
+
+            # 1. Simulate 500 prefill-aborted requests that NEVER enter decode,
+            #    interleaved with decode steps and chunked prefill refreshes.
+            for i in range(500):
+                aborted = _FakeReq(f"abort_prefill_{i}", [100 + i, 101 + i, 102 + i, 103 + i])
+                tracker.on_extend_begin([aborted, chunked_req], chunked_req=chunked_req)
+                tracker.on_extend_end([aborted, chunked_req], chunked_req=chunked_req)
+                if i % 5 == 0:
+                    tracker.on_decode_step_done([r.rid for r in live_reqs])
+                # Capacity invariant MUST hold at every single step.
+                self.assertLessEqual(len(tracker.seeded_rids), max_reqs)
+                self.assertEqual(len(tracker.total_appended), len(tracker.seeded_rids))
+                self.assertEqual(len(tracker.cooldown), len(tracker.seeded_rids))
+                self.assertEqual(len(tracker.streak), len(tracker.seeded_rids))
+                self.assertEqual(len(tracker.last_was_verify), len(tracker.seeded_rids))
+                self.assertLessEqual(len(seeder._active_rids), max_reqs)
+
+            # Live decode requests and actively-chunked prefill must survive.
+            self.assertIn("live_decode_0", tracker.seeded_rids)
+            self.assertIn("live_decode_1", tracker.seeded_rids)
+            self.assertIn("live_chunked", tracker.seeded_rids)
+
+            # 2. Simulate 100 max_tokens=1 requests finishing immediately on prefill.
+            for i in range(100):
+                one_tok = _FakeReq(f"fin_prefill_{i}", [500 + i, 501 + i, 502 + i, 503 + i], is_finished=True)
+                tracker.on_extend_begin([one_tok])
+                tracker.on_extend_end([one_tok])
+                self.assertNotIn(one_tok.rid, tracker.seeded_rids)
+                self.assertNotIn(one_tok.rid, tracker.prefill_pending)
+                self.assertNotIn(one_tok.rid, seeder._active_rids)
+
+            # 3. After decode finishes and idle ticks advance past prefill_orphan_ttl,
+            #    ALL orphaned prefill entries and seeder entries drain cleanly to 0.
+            for _ in range(25):
+                tracker.on_idle()
+            self.assertEqual(len(tracker.seeded_rids), 0)
+            self.assertEqual(len(tracker.prefill_pending), 0)
+            self.assertEqual(len(tracker.total_appended), 0)
+            self.assertEqual(len(tracker.cooldown), 0)
+            self.assertEqual(len(tracker.streak), 0)
+            self.assertEqual(len(tracker.last_was_verify), 0)
+            self.assertEqual(len(seeder._active_rids), 0)
+        finally:
+            seeder.shutdown()
+            suffix.close()
+
+    def test_p1_vllm_stale_shadow_queue_and_reduced_k_cap(self) -> None:
+        """Verify vLLM shadow queue discards stale views on slot reuse and reset_state()
+        during tokenization, and verify runtime reduced num_speculative_tokens cap."""
+        pkg_py = REPO_ROOT / "python"
+        if str(pkg_py) not in sys.path:
+            sys.path.insert(0, str(pkg_py))
+        from blackwell_nvfp4.integrations.vllm.suffix_proposer import (
+            _VllmShadowQueue,
+            _resolve_effective_draft_cap,
+        )
+        from blackwell_nvfp4.ops.suffix_shadow import AsyncShadowSeeder
+
+        # --- Part A: Slot reuse during blocked tokenization ---
+        entered_a = threading.Event()
+        release_a = threading.Event()
+        done_b = threading.Event()
+
+        class _ReuseProfile:
+            def build_shadow_views(self, prompt_ids: Sequence[int], *, max_prompt_tokens: int = 262144):
+                if prompt_ids[0] == 10:
+                    entered_a.set()
+                    release_a.wait(timeout=5.0)
+                    return [[10, 11, 12, 13]]
+                done_b.set()
+                return [[20, 21, 22, 23]]
+
+        seeder = AsyncShadowSeeder(_ReuseProfile(), min_prompt_tokens=1, max_workers=2)
+        queue = _VllmShadowQueue()
+        try:
+            queue.submit_slot(seeder, 0, [10, 11, 12, 13])
+            self.assertTrue(entered_a.wait(timeout=3.0))
+            # Reuse slot 0 for a brand new request while worker A is still blocked!
+            queue.submit_slot(seeder, 0, [20, 21, 22, 23])
+            self.assertTrue(done_b.wait(timeout=3.0))
+            seeder.wait(0, timeout=3.0)
+            # Now release stale worker A and drain the executor.
+            release_a.set()
+            seeder._pool.shutdown(wait=True)
+            drained = queue.drain_valid()
+            self.assertEqual(drained, [[20, 21, 22, 23]])
+        finally:
+            seeder.shutdown()
+
+        # --- Part B: reset_state() during blocked tokenization + pre-queued purge ---
+        entered_r = threading.Event()
+        release_r = threading.Event()
+
+        class _ResetProfile:
+            def build_shadow_views(self, prompt_ids: Sequence[int], *, max_prompt_tokens: int = 262144):
+                if prompt_ids[0] == 30:
+                    entered_r.set()
+                    release_r.wait(timeout=5.0)
+                    return [[30, 31, 32, 33]]
+                return [[40, 41, 42, 43]]
+
+        seeder2 = AsyncShadowSeeder(_ResetProfile(), min_prompt_tokens=1, max_workers=2)
+        queue2 = _VllmShadowQueue()
+        try:
+            # First complete slot 1 so it sits already-queued in _ready.
+            queue2.submit_slot(seeder2, 1, [40, 41, 42, 43])
+            seeder2.wait(1, timeout=3.0)
+            self.assertEqual(queue2.pending_count(), 1)
+            # Invalidate slot 1 on reuse -> pre-queued view is immediately purged.
+            queue2.invalidate_slot(1, seeder2)
+            self.assertEqual(queue2.pending_count(), 0)
+            self.assertEqual(queue2.drain_valid(), [])
+
+            # Start blocked worker on slot 2, then call reset_state() (queue.reset).
+            queue2.submit_slot(seeder2, 2, [30, 31, 32, 33])
+            self.assertTrue(entered_r.wait(timeout=3.0))
+            queue2.reset(seeder2)
+            release_r.set()
+            seeder2._pool.shutdown(wait=True)
+            self.assertEqual(queue2.drain_valid(), [])
+        finally:
+            seeder2.shutdown()
+
+        # --- Part C: Runtime reduced num_speculative_tokens cap contract ---
+        self.assertEqual(_resolve_effective_draft_cap(31, None), 31)
+        self.assertEqual(_resolve_effective_draft_cap(31, 8), 8)
+        self.assertEqual(_resolve_effective_draft_cap(31, 0), 0)
+        self.assertEqual(_resolve_effective_draft_cap(31, 64), 31)
+        self.assertEqual(_resolve_effective_draft_cap(31, 16, drafts_width=12), 12)
+        self.assertEqual(_resolve_effective_draft_cap(31, -4), 0)
+
+        import blackwell_nvfp4.integrations.vllm.suffix_proposer as suffix_proposer_mod
+
+        prop_src = Path(suffix_proposer_mod.__file__).read_text(encoding="utf-8")
+        self.assertIn("eff_cap = tl.minimum(tl.maximum(zero64 + max_draft_len, zero64), k64)", prop_src)
+        self.assertIn("write_mask = k_mask & (k_iota < eff_cap)", prop_src)
+        self.assertIn("avail = tl.minimum(anc_end - eff_start, eff_cap)", prop_src)
+        self.assertIn("avail = tl.minimum(cbuf_lim - (jump_pos + 1), eff_cap)", prop_src)
+        self.assertIn("eff_k = _resolve_effective_draft_cap(", prop_src)
+        self.assertIn("mask=write_mask", prop_src)
+
+    def test_p0_5_typed_keys_across_muse_and_sglang_plus_same_id_reuse(self) -> None:
+        """Verify Phase 8 P0 #5:
+        1) Simultaneous 0, 1, '1', 'req_1', True get 5 distinct keys with zero
+           cross-talk across SuffixMatcher, MuseSuffixLookup (Python + ctypes),
+           and _SglangSuffixLifecycleTracker.
+        2) Same-ID reuse before decode cleanup (and after prefill abort) evicts
+           the old request, cancels stale shadows, allocates a fresh key, and
+           re-seeds the new prompt without dropping it or leaking old tokens."""
+        pkg_py = REPO_ROOT / "python"
+        if str(pkg_py) not in sys.path:
+            sys.path.insert(0, str(pkg_py))
+        from blackwell_nvfp4.integrations.sglang.suffix_hooks import (
+            _SglangSuffixLifecycleTracker,
+        )
+        from blackwell_nvfp4.ops.suffix import SuffixMatcher
+        from blackwell_nvfp4.ops.suffix_shadow import AsyncShadowSeeder
+
+        class _FakeReq:
+            def __init__(self, rid, prompt: List[int], is_finished: bool = False):
+                self.rid = rid
+                self.origin_input_ids_unpadded = prompt
+                self.output_ids: List[int] = []
+                self._finished = is_finished
+
+            def finished(self) -> bool:
+                return self._finished
+
+        cases = [
+            (0, [10, 11, 12, 1001, 1002, 10, 11, 12], [1001, 1002]),
+            (1, [10, 11, 12, 2001, 2002, 10, 11, 12], [2001, 2002]),
+            ("1", [10, 11, 12, 3001, 3002, 10, 11, 12], [3001, 3002]),
+            ("req_1", [10, 11, 12, 4001, 4002, 10, 11, 12], [4001, 4002]),
+            (True, [10, 11, 12, 5001, 5002, 10, 11, 12], [5001, 5002]),
+        ]
+
+        # 1A. MuseSuffixLookup (both Python and compiled C++20 ctypes backends)
+        for backend in ("python", "ctypes"):
+            kw = {"lib_path": self.lib_path} if backend == "ctypes" else {}
+            muse = MuseSuffixLookup(max_requests=32, max_prompt_index_tokens=4096, backend=backend, **kw)
+            try:
+                keys = []
+                for rid, prompt, _ in cases:
+                    muse.seed_prompt(rid, prompt)
+                    k = muse.get_req_key(rid)
+                    self.assertIsNotNone(k, f"Muse({backend}) missing key for {rid!r}")
+                    self.assertGreaterEqual(k, 1)
+                    keys.append(k)
+                self.assertEqual(len(set(keys)), 5, f"Muse({backend}) keys collided: {keys}")
+
+                for rid, _, exp in cases:
+                    ml, cont, _, _ = muse.match(rid, max_draft=5, min_match=3)
+                    self.assertEqual(ml, 3, f"Muse({backend}) match len for {rid!r}")
+                    self.assertEqual(cont[:2], exp, f"Muse({backend}) cross-talk for {rid!r}")
+
+                # Erasing int 1 must NOT disturb bool True or str "1"
+                muse.erase(1)
+                self.assertIsNone(muse.get_req_key(1))
+                for rid, _, exp in cases:
+                    if rid == 1 and type(rid) is int:
+                        continue
+                    self.assertIsNotNone(muse.get_req_key(rid))
+                    ml, cont, _, _ = muse.match(rid, max_draft=5, min_match=3)
+                    self.assertEqual((ml, cont[:2]), (3, exp))
+            finally:
+                muse.close()
+
+        # 1B. _SglangSuffixLifecycleTracker + SuffixMatcher
+        suffix = SuffixMatcher(max_requests=32, max_prompt_tokens=4096, use_native=False)
+        tracker = _SglangSuffixLifecycleTracker(suffix, max_reqs=32)
+        try:
+            reqs = [_FakeReq(rid, prompt) for rid, prompt, _ in cases]
+            newly_seeded = tracker.on_extend_begin(reqs)
+            self.assertEqual(newly_seeded, 5)
+            tracker.on_extend_end(reqs)
+            self.assertEqual(len(tracker.seeded_rids), 5)
+            tracker_keys = [tracker.get_req_key(rid) for rid, _, _ in cases]
+            self.assertTrue(all(k is not None and k >= 1 for k in tracker_keys))
+            self.assertEqual(len(set(tracker_keys)), 5, f"Tracker keys collided: {tracker_keys}")
+
+            # Decode step with all 5 distinct typed IDs, then drop ONLY int 1
+            tracker.on_decode_step_done([rid for rid, _, _ in cases])
+            self.assertEqual(len(tracker.prev_decode_rids), 5)
+            tracker.on_decode_step_done([0, "1", "req_1", True])
+            self.assertIsNone(tracker.get_req_key(1))
+            self.assertEqual(len(tracker.seeded_rids), 4)
+            for rid, _, exp in cases:
+                if rid == 1 and type(rid) is int:
+                    continue
+                self.assertIsNotNone(tracker.get_req_key(rid))
+                aligned, ml, cont, _, _ = suffix.match(rid, anchor_id=12, max_draft=5, min_match=3)
+                self.assertTrue(aligned)
+                self.assertEqual((ml, cont[:2]), (3, exp))
+        finally:
+            suffix.close()
+
+        # 2A. Exact Codex same-ID reuse before decode cleanup:
+        #     decode "same" [1, 2, 3, 4] -> extend "same" [7, 8, 9] -> seeded=1,
+        #     old prompt gone, stale shadow canceled, new prompt [7, 8, 9] matched!
+        entered_old = threading.Event()
+        release_old = threading.Event()
+
+        class _ReuseShadowProfile:
+            def build_shadow_views(self, prompt_ids: Sequence[int], *, max_prompt_tokens: int = 262144):
+                if prompt_ids and prompt_ids[0] == 1:
+                    entered_old.set()
+                    release_old.wait(timeout=5.0)
+                    return [[1, 2, 3, 4, 99]]
+                return [[7, 8, 9, 77]]
+
+        suffix2 = SuffixMatcher(max_requests=16, max_prompt_tokens=4096, use_native=False)
+        seeder2 = AsyncShadowSeeder(_ReuseShadowProfile(), min_prompt_tokens=1, max_workers=2)
+        tracker2 = _SglangSuffixLifecycleTracker(suffix2, max_reqs=16, shadow_seeder=seeder2)
+        try:
+            old_req = _FakeReq("same", [1, 2, 3, 4, 1, 2, 3])
+            self.assertEqual(tracker2.on_extend_begin([old_req]), 1)
+            self.assertTrue(entered_old.wait(timeout=3.0))
+            self.assertEqual(tracker2.on_extend_end([old_req]), 0)
+            old_key = tracker2.get_req_key("same")
+            self.assertIsNotNone(old_key)
+            # Request enters decode (so "same" is still in prev_decode_rids!).
+            tracker2.on_decode_step_done(["same"])
+
+            # Before any decode cleanup removes "same", a new extend arrives reusing "same"!
+            new_req = _FakeReq("same", [7, 8, 9, 10, 7, 8, 9])
+            reseeded = tracker2.on_extend_begin([new_req])
+            self.assertEqual(reseeded, 1, "Same-ID reuse on extend MUST evict and re-seed")
+            self.assertEqual(tracker2.on_extend_end([new_req]), 0)
+            new_key = tracker2.get_req_key("same")
+            self.assertIsNotNone(new_key)
+            self.assertNotEqual(old_key, new_key)
+
+            # Release stale shadow worker for the old "same" and drain pool.
+            seeder2.wait("same", timeout=3.0)
+            release_old.set()
+            seeder2._pool.shutdown(wait=True)
+
+            # New "same" matches its own prompt [7, 8, 9] -> [10, ...] (not old [1, 2, 3, 4]!)
+            aligned_new, ml_new, cont_new, _, _ = suffix2.match(
+                "same", anchor_id=9, max_draft=4, min_match=3
+            )
+            self.assertTrue(aligned_new)
+            self.assertEqual(ml_new, 3)
+            self.assertEqual(cont_new[:1], [10])
+
+            # Appending old prompt suffix [1, 2, 3] MUST NOT match old prompt [4] or old shadow [99]!
+            suffix2.append("same", [1, 2, 3])
+            _, ml_old, cont_old, _, _ = suffix2.match(
+                "same", anchor_id=3, max_draft=4, min_match=3
+            )
+            self.assertEqual((ml_old, cont_old), (0, []))
+        finally:
+            seeder2.shutdown()
+            suffix2.close()
+
+        # 2B. Literal Codex repro ("same" [1, 2, 3, 4] decoded -> extend "same" [7, 8, 9])
+        #     plus chunked-prefill continuation vs prefill-abort same-ID reuse.
+        suffix3 = SuffixMatcher(max_requests=16, max_prompt_tokens=4096, use_native=False)
+        tracker3 = _SglangSuffixLifecycleTracker(suffix3, max_reqs=16)
+        try:
+            r_old = _FakeReq("same", [1, 2, 3, 4])
+            self.assertEqual(tracker3.on_extend_begin([r_old]), 1)
+            self.assertEqual(tracker3.on_extend_end([r_old]), 0)
+            k_old = tracker3.get_req_key("same")
+            tracker3.on_decode_step_done(["same"])
+
+            r_new = _FakeReq("same", [7, 8, 9])
+            self.assertEqual(tracker3.on_extend_begin([r_new]), 1)
+            self.assertEqual(tracker3.on_extend_end([r_new]), 0)
+            k_new = tracker3.get_req_key("same")
+            self.assertIsNotNone(k_new)
+            self.assertNotEqual(k_old, k_new)
+            self.assertEqual(suffix3._py_states[k_new].tokens, [7, 8, 9])
+            self.assertNotIn(k_old, suffix3._py_states)
+
+            # Chunked-prefill continuation MUST NOT re-seed AND MUST index new tokens,
+            # while unrelated reuse MUST evict and re-seed!
+            chunk_req = _FakeReq("chunk_rid", [50, 51, 52, 53])
+            self.assertEqual(tracker3.on_extend_begin([chunk_req], chunked_req=chunk_req), 1)
+            self.assertEqual(tracker3.on_extend_end([chunk_req], chunked_req=chunk_req), 0)
+            chunk_key = tracker3.get_req_key("chunk_rid")
+            chunk_req_2 = _FakeReq("chunk_rid", [50, 51, 52, 53, 54, 55])
+            self.assertEqual(tracker3.on_extend_begin([chunk_req_2], chunked_req=None), 0)
+            self.assertEqual(tracker3.get_req_key("chunk_rid"), chunk_key)
+            # Prove [54, 55] were actually indexed into the matcher (not dropped)!
+            suffix3.append("chunk_rid", [51, 52, 53])
+            al_c, ml_c, cont_c, _, _ = suffix3.match(
+                "chunk_rid", anchor_id=53, max_draft=4, min_match=3
+            )
+            self.assertTrue(al_c)
+            self.assertEqual(ml_c, 3)
+            self.assertEqual(cont_c[:2], [54, 55])
+
+            reused_chunk = _FakeReq("chunk_rid", [80, 81, 82, 83])
+            self.assertEqual(tracker3.on_extend_begin([reused_chunk]), 1)
+            self.assertNotEqual(tracker3.get_req_key("chunk_rid"), chunk_key)
+
+            # 2C. Exact Codex middle-diff collision test on active chunked prefill:
+            #     identical first 32 and last 32 tokens, only middle token 101 vs 202 differs!
+            old_mid = [2] * 32 + [55, 56, 57, 101] + [3] * 32
+            new_mid = [2] * 32 + [55, 56, 57, 202] + [3] * 32
+            r_mid_old = _FakeReq("mid_rid", old_mid)
+            self.assertEqual(
+                tracker3.on_extend_begin([r_mid_old], chunked_req=r_mid_old), 1
+            )
+            self.assertEqual(
+                tracker3.on_extend_end([r_mid_old], chunked_req=r_mid_old), 0
+            )
+            k_mid_old = tracker3.get_req_key("mid_rid")
+
+            r_mid_new = _FakeReq("mid_rid", new_mid)
+            self.assertEqual(tracker3.on_extend_begin([r_mid_new], chunked_req=None), 1)
+            self.assertEqual(tracker3.on_extend_end([r_mid_new], chunked_req=None), 0)
+            k_mid_new = tracker3.get_req_key("mid_rid")
+            self.assertIsNotNone(k_mid_new)
+            self.assertNotEqual(k_mid_old, k_mid_new)
+
+            # Querying [55, 56, 57] MUST predict [202] and NEVER [101]!
+            suffix3.append("mid_rid", [55, 56, 57])
+            al_m, ml_m, cont_m, _, _ = suffix3.match(
+                "mid_rid", anchor_id=57, max_draft=4, min_match=3
+            )
+            self.assertTrue(al_m)
+            self.assertGreaterEqual(ml_m, 3)
+            self.assertEqual(cont_m[:1], [202])
+            self.assertNotIn(101, cont_m)
+        finally:
+            suffix3.close()
 
 
 if __name__ == "__main__":

@@ -4178,22 +4178,31 @@ class DFlashWorkerV2(BaseSpecWorker):
         else:
             seq_lens_cpu_backup = batch.seq_lens_cpu
             seq_lens_sum_backup = batch.seq_lens_sum
+            primary_prefix_cpu = None
             if seq_lens_cpu_backup is not None:
+                primary_prefix_cpu = seq_lens_cpu_backup
                 # Verify host bound = committed prefix + one verify block (matches draft).
                 verify_host_seq_lens = seq_lens_cpu_backup + block_size
                 batch.seq_lens_cpu = verify_host_seq_lens
                 batch.seq_lens_sum = int(verify_host_seq_lens.sum())
             elif draft_input.nxt_kv_lens_cpu is not None:
+                primary_prefix_cpu = draft_input.nxt_kv_lens_cpu - block_size
                 batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
                 batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
-            verify_forward_batch, _ = verify_input.prepare_for_verify(
-                batch,
-                self.target_worker,
-                defer_metadata_init=get_parallel().attn_dp_enabled,
-            )
-            batch.seq_lens_cpu = seq_lens_cpu_backup
-            batch.seq_lens_sum = seq_lens_sum_backup
+            if self._muse_hybrid is not None and primary_prefix_cpu is not None:
+                self._muse_hybrid.set_primary_replay_prefix_lens_cpu(primary_prefix_cpu)
+            try:
+                verify_forward_batch, _ = verify_input.prepare_for_verify(
+                    batch,
+                    self.target_worker,
+                    defer_metadata_init=get_parallel().attn_dp_enabled,
+                )
+            finally:
+                if self._muse_hybrid is not None:
+                    self._muse_hybrid.set_primary_replay_prefix_lens_cpu(None)
+                batch.seq_lens_cpu = seq_lens_cpu_backup
+                batch.seq_lens_sum = seq_lens_sum_backup
 
             # Mixed-round guard: an extend rank's raw counts disagree with the
             # verify batch's spec-scaled counts on the DP-gather layout; run

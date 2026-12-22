@@ -15,7 +15,7 @@
 namespace blackwell_nvfp4 {
 namespace spec_tree {
 
-constexpr int MAX_GAMMA = 15;
+constexpr int MAX_GAMMA = 23;
 constexpr int TOP_K = 16;
 constexpr int MAX_V = 64;
 constexpr float NEG_INF = -1e30f;
@@ -64,6 +64,7 @@ __global__ void extract_dflash_tree_kernel(
 
   __shared__ float s_logp[MAX_GAMMA][TOP_K][TOP_K];
   __shared__ int64_t s_cand[MAX_GAMMA][TOP_K];
+  __shared__ float s_edge[MAX_V][TOP_K];
 
   __shared__ int64_t node_tok[MAX_V];
   __shared__ int32_t node_parent[MAX_V];
@@ -79,16 +80,17 @@ __global__ void extract_dflash_tree_kernel(
   const bool pure_suffix = (slen == V - 1) || (candidate_ids == nullptr) || (scores == nullptr);
 
   if (!pure_suffix) {
-    if (tid < gamma * TOP_K) {
-      const int e = tid / TOP_K;
-      const int c = tid % TOP_K;
-      s_cand[e][c] = candidate_ids[(b * gamma + e) * TOP_K + c];
+    const int total_cand = gamma * TOP_K;
+    for (int idx = tid; idx < total_cand; idx += 256) {
+      const int e = idx / TOP_K;
+      const int c = idx % TOP_K;
+      s_cand[e][c] = candidate_ids[(static_cast<int64_t>(b) * gamma + e) * TOP_K + c];
     }
 
     const float inv_tau = 1.0f / fmaxf(tau_sel[b], 1e-4f);
-    if (tid < gamma * TOP_K) {
-      const int e = tid / TOP_K;
-      const int p = tid % TOP_K;
+    for (int idx = tid; idx < total_cand; idx += 256) {
+      const int e = idx / TOP_K;
+      const int p = idx % TOP_K;
       const int64_t base = ((static_cast<int64_t>(b) * gamma + e) * TOP_K + p) * TOP_K;
       float vals[TOP_K];
       float mx = NEG_INF;
@@ -148,6 +150,22 @@ __global__ void extract_dflash_tree_kernel(
       node_logp[idx] = lp;
     }
 
+    if (pure_suffix) {
+      // Deterministically pad any remaining slots [num_nodes .. V-1] when
+      // candidate_ids or scores is absent and suffix_len < V - 1 so Step 4
+      // never reads uninitialized shared memory. Chaining off (idx - 1) keeps
+      // strict topological order (0 <= parent[i] < i), at most one child per
+      // node (distinct sibling tokens), and a valid causal ancestor walk.
+      while (num_nodes < V) {
+        const int idx = num_nodes++;
+        node_tok[idx] = 0;
+        node_parent[idx] = idx - 1;
+        node_depth[idx] = idx;
+        node_cand[idx] = -1;
+        node_logp[idx] = NEG_INF;
+      }
+    }
+
     // 2) Greedy Spine-0 reservation.
     const float sth = spine_thresh[b];
     if (!pure_suffix && sth > 0.0f && num_nodes < V) {
@@ -194,8 +212,37 @@ __global__ void extract_dflash_tree_kernel(
   }
   __syncthreads();
 
-  // 3) Exact Global Best-First Frontier Expansion across 256 threads.
+  // 3) O(V) Incremental Frontier Best-First Expansion across 256 threads.
+  // Precompute valid frontier edge scores once for seeded nodes, then update
+  // only the chosen parent row and newly added child row on each expansion.
   if (!pure_suffix) {
+    {
+      const int init_n = num_nodes;
+      const int init_edges = init_n * TOP_K;
+      for (int edge = tid; edge < init_edges; edge += 256) {
+        const int u = edge / TOP_K;
+        const int c = edge % TOP_K;
+        const int d = node_depth[u];
+        const int pc = node_cand[u];
+        float sc = NEG_INF;
+        if (d < gamma && pc >= 0) {
+          const int64_t tok = s_cand[d][c];
+          bool dup = false;
+          for (int w = u + 1; w < init_n; ++w) {
+            if (node_parent[w] == u && node_tok[w] == tok) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) {
+            sc = node_logp[u] + s_logp[d][pc][c];
+          }
+        }
+        s_edge[u][c] = sc;
+      }
+    }
+    __syncthreads();
+
     while (num_nodes < V) {
       const int cur_n = num_nodes;
       const int total_edges = cur_n * TOP_K;
@@ -203,22 +250,9 @@ __global__ void extract_dflash_tree_kernel(
       int32_t best_key = -1;
 
       for (int edge = tid; edge < total_edges; edge += 256) {
-        const int u = edge / TOP_K;
-        const int c = edge % TOP_K;
-        const int d = node_depth[u];
-        const int pc = node_cand[u];
-        if (d >= gamma || pc < 0) continue;
-        const int64_t tok = s_cand[d][c];
-        bool dup = false;
-        for (int w = u + 1; w < cur_n; ++w) {
-          if (node_parent[w] == u && node_tok[w] == tok) {
-            dup = true;
-            break;
-          }
-        }
-        if (dup) continue;
-        const float sc = node_logp[u] + s_logp[d][pc][c];
-        if (sc > best_sc || (sc == best_sc && (best_key < 0 || edge < best_key))) {
+        const float sc = s_edge[edge / TOP_K][edge % TOP_K];
+        if (sc > NEG_INF &&
+            (sc > best_sc || (sc == best_sc && (best_key < 0 || edge < best_key)))) {
           best_sc = sc;
           best_key = edge;
         }
@@ -259,16 +293,41 @@ __global__ void extract_dflash_tree_kernel(
           node_depth[idx] = 1;
           node_cand[idx] = -1;
           node_logp[idx] = NEG_INF;
+          #pragma unroll
+          for (int c2 = 0; c2 < TOP_K; ++c2) {
+            s_edge[idx][c2] = NEG_INF;
+          }
         } else {
           const int u = g_key / TOP_K;
           const int c = g_key % TOP_K;
           const int d = node_depth[u];
+          const int64_t tok = s_cand[d][c];
           const int idx = num_nodes++;
-          node_tok[idx] = s_cand[d][c];
+          const int nd = d + 1;
+          node_tok[idx] = tok;
           node_parent[idx] = u;
-          node_depth[idx] = d + 1;
+          node_depth[idx] = nd;
           node_cand[idx] = c;
           node_logp[idx] = g_sc;
+          // Invalidate chosen edge and any duplicate-token sibling under u.
+          #pragma unroll
+          for (int c2 = 0; c2 < TOP_K; ++c2) {
+            if (s_cand[d][c2] == tok) {
+              s_edge[u][c2] = NEG_INF;
+            }
+          }
+          // Populate outgoing candidate edges for the newly inserted node idx.
+          if (nd < gamma) {
+            #pragma unroll
+            for (int c2 = 0; c2 < TOP_K; ++c2) {
+              s_edge[idx][c2] = g_sc + s_logp[nd][c][c2];
+            }
+          } else {
+            #pragma unroll
+            for (int c2 = 0; c2 < TOP_K; ++c2) {
+              s_edge[idx][c2] = NEG_INF;
+            }
+          }
         }
       }
       __syncthreads();

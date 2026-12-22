@@ -61,7 +61,7 @@ void fused_rmsnorm_fp4_quant_cuda(
 
   const int64_t M = x.size(0);
   const int64_t H = x.size(1);
-  TORCH_CHECK(M >= 1 && M <= 64, "M must be in [1, 64], got ", M);
+  TORCH_CHECK(M >= 1 && M <= 128, "M must be in [1, 128], got ", M);
   TORCH_CHECK(H % 64 == 0 && H <= 8192, "H must be multiple of 64 and <= 8192, got ", H);
   TORCH_CHECK(norm_w.dim() == 1 && norm_w.size(0) == H, "norm_w shape must be [H]");
   TORCH_CHECK(out_fp4.dim() == 2 && out_fp4.size(0) == M && out_fp4.size(1) == H / 2,
@@ -96,7 +96,7 @@ void bf16_to_fp4_quant_cuda(
 
   const int64_t M = x.size(0);
   const int64_t K = x.size(1);
-  TORCH_CHECK(M >= 1 && M <= 64, "M must be in [1, 64], got ", M);
+  TORCH_CHECK(M >= 1 && M <= 128, "M must be in [1, 128], got ", M);
   TORCH_CHECK(K % 64 == 0, "K must be multiple of 64, got ", K);
   TORCH_CHECK(out_fp4.dim() == 2 && out_fp4.size(0) == M && out_fp4.size(1) == K / 2,
               "out_fp4 shape mismatch");
@@ -137,12 +137,14 @@ void fused_gate_up_swiglu_fp4_cuda(
   const int64_t M = act_fp4.size(0);
   const int64_t K = act_fp4.size(1) * 2;
   const int64_t N_OUT = w_fp4.size(0) / 2;
-  TORCH_CHECK(M >= 1 && M <= 64, "M must be in [1, 64], got ", M);
+  TORCH_CHECK(M >= 1 && M <= 128, "M must be in [1, 128], got ", M);
   TORCH_CHECK(N_OUT % 128 == 0 && K % 256 == 0, "N_OUT % 128 == 0 and K % 256 == 0 required");
   TORCH_CHECK(w_fp4.size(0) == 2 * N_OUT && w_fp4.size(1) == K / 2, "w_fp4 shape mismatch");
   TORCH_CHECK(out_fp4.dim() == 2 && out_fp4.size(0) == M && out_fp4.size(1) == N_OUT / 2,
               "out_fp4 shape mismatch");
   TORCH_CHECK(act_sf.numel() >= 128 * (K / 16), "act_sf too small");
+  TORCH_CHECK(w_sf.numel() >= ((2 * N_OUT + 127) / 128) * 128 * (K / 16),
+              "w_sf too small for 128-row swizzled NVFP4 layout");
   TORCH_CHECK(out_sf.numel() >= 128 * (N_OUT / 16), "out_sf too small");
 
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
@@ -185,9 +187,12 @@ void w4a4_gemm_cuda(
   const int64_t N = out.size(1);
   const int64_t K = act_fp4.size(1) * 2;
   TORCH_CHECK(act_fp4.size(0) == M, "act_fp4 rows must match out rows");
-  TORCH_CHECK(M >= 1 && M <= 64, "M must be in [1, 64], got ", M);
+  TORCH_CHECK(M >= 1 && M <= 128, "M must be in [1, 128], got ", M);
   TORCH_CHECK(N % 64 == 0 && K % 256 == 0, "N % 64 == 0 and K % 256 == 0 required");
   TORCH_CHECK(w_fp4.size(0) == N && w_fp4.size(1) == K / 2, "w_fp4 shape mismatch");
+  TORCH_CHECK(act_sf.numel() >= 128 * (K / 16), "act_sf too small");
+  TORCH_CHECK(w_sf.numel() >= ((N + 127) / 128) * 128 * (K / 16),
+              "w_sf too small for 128-row swizzled NVFP4 layout");
 
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
   C10_CUDA_CHECK(w4a4::launch_w4a4_gemm(
@@ -233,9 +238,12 @@ void w4a4_gemm_res_cuda(
   const int64_t K = act_fp4.size(1) * 2;
   TORCH_CHECK(act_fp4.size(0) == M && residual.size(0) == M && residual.size(1) == N,
               "shape mismatch across act_fp4, residual, and out");
-  TORCH_CHECK(M >= 1 && M <= 64, "M must be in [1, 64], got ", M);
+  TORCH_CHECK(M >= 1 && M <= 128, "M must be in [1, 128], got ", M);
   TORCH_CHECK(N % 64 == 0 && K % 256 == 0, "N % 64 == 0 and K % 256 == 0 required");
   TORCH_CHECK(w_fp4.size(0) == N && w_fp4.size(1) == K / 2, "w_fp4 shape mismatch");
+  TORCH_CHECK(act_sf.numel() >= 128 * (K / 16), "act_sf too small");
+  TORCH_CHECK(w_sf.numel() >= ((N + 127) / 128) * 128 * (K / 16),
+              "w_sf too small for 128-row swizzled NVFP4 layout");
   TORCH_CHECK(partials.numel() >= M * N, "partials must hold at least M * N floats");
 
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
@@ -287,10 +295,13 @@ void w4a4_gemm_postnorm_res_cuda(
   TORCH_CHECK(act_fp4.size(0) == M && residual.size(0) == M && residual.size(1) == H,
               "shape mismatch across act_fp4, residual, and out");
   TORCH_CHECK(norm_w.dim() == 1 && norm_w.size(0) == H, "norm_w must be 1D [H]");
-  TORCH_CHECK(M >= 1 && M <= 64, "M must be in [1, 64], got ", M);
+  TORCH_CHECK(M >= 1 && M <= 128, "M must be in [1, 128], got ", M);
   TORCH_CHECK(H % 64 == 0 && H <= 8192 && K % 256 == 0,
               "H % 64 == 0 (<= 8192) and K % 256 == 0 required");
   TORCH_CHECK(w_fp4.size(0) == H && w_fp4.size(1) == K / 2, "w_fp4 shape mismatch");
+  TORCH_CHECK(act_sf.numel() >= 128 * (K / 16), "act_sf too small");
+  TORCH_CHECK(w_sf.numel() >= ((H + 127) / 128) * 128 * (K / 16),
+              "w_sf too small for 128-row swizzled NVFP4 layout");
   TORCH_CHECK(partials.numel() >= M * H, "partials must hold at least M * H floats");
 
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();

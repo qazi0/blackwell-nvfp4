@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("m", [1, 4, 8, 16, 32, 64])
+@pytest.mark.parametrize("m", [1, 4, 8, 16, 32, 64, 96, 128])
 def test_w4a4_mlp_cuda_graph_capture_replay(m: int):
     dev = torch.device("cuda")
     blackwell_nvfp4.warmup(dev, include_w4a4=True, include_w4a8=False, include_w4a16=False)

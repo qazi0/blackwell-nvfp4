@@ -1,0 +1,155 @@
+{
+  "label": "stock_sglang_tuned_233k_600w",
+  "model_id": "muse-glimmer-1.5",
+  "timestamp": "2026-12-21T19:18:52Z",
+  "gpu": 1,
+  "port": 30001,
+  "temperature": 0.0,
+  "expected_pl_w": 600.0,
+  "config_meta": {
+    "engine": "stock_sglang_tuned",
+    "image": "lmsysorg/sglang:dev-cu13-muse-glimmer-15",
+    "fp4_gemm_backend": "flashinfer_cutedsl",
+    "decode_attention_backend": "trtllm_mha",
+    "prefill_attention_backend": "flashinfer",
+    "kv_cache_dtype": "bf16",
+    "k": 16,
+    "pl": 600,
+    "flags": [
+      "SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION=1",
+      "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1"
+    ]
+  },
+  "results": [
+    {
+      "label": "stock_sglang_tuned_233k_600w",
+      "engine_model_id": "muse-glimmer-1.5",
+      "c": 1,
+      "target_prompt_toks": 240000,
+      "actual_prompt_toks": 233107,
+      "max_tokens": 256,
+      "repeats": 3,
+      "stream_med_tps": 184.05,
+      "stream_all_tps": [
+        159.46,
+        189.58,
+        184.05
+      ],
+      "agg_decode_tps": 184.05,
+      "agg_e2e_tps": 6.85,
+      "ttft_med_s": 35.8998,
+      "prefill_tps": 6493.4,
+      "max_cached_toks": 0,
+      "pwr_med_w": 598.9,
+      "enforced_pl_w": 600.0,
+      "pl_ok": true,
+      "sm_clk_med_mhz": 2280.0,
+      "vram_peak_mib": 84431.0,
+      "any_degenerate": false,
+      "runs": [
+        {
+          "rep": 0,
+          "actual_prompt_toks": 233107,
+          "max_cached_toks": 0,
+          "wall_s": 37.3781,
+          "stream_med_tps": 159.46,
+          "agg_decode_tps": 159.46,
+          "agg_e2e_tps": 6.85,
+          "ttft_med_s": 35.7708,
+          "prefill_tps": 6516.7,
+          "pwr_med_w": 600.0,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2310.0,
+          "vram_peak_mib": 84431.0,
+          "degenerate": false,
+          "streams": [
+            {
+              "slot": 0,
+              "task_idx": 0,
+              "in_tok": 233107,
+              "cached_tok": 0,
+              "out_tok": 256,
+              "chunks": 75,
+              "ttft_s": 35.7708,
+              "gen_s": 1.5991,
+              "wall_s": 37.3699,
+              "decode_tps": 159.46,
+              "e2e_tps": 6.85,
+              "degenerate": false,
+              "server_timings": null
+            }
+          ]
+        },
+        {
+          "rep": 1,
+          "actual_prompt_toks": 233113,
+          "max_cached_toks": 0,
+          "wall_s": 37.2501,
+          "stream_med_tps": 189.58,
+          "agg_decode_tps": 189.58,
+          "agg_e2e_tps": 6.87,
+          "ttft_med_s": 35.8998,
+          "prefill_tps": 6493.4,
+          "pwr_med_w": 598.9,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2280.0,
+          "vram_peak_mib": 84431.0,
+          "degenerate": false,
+          "streams": [
+            {
+              "slot": 0,
+              "task_idx": 1,
+              "in_tok": 233113,
+              "cached_tok": 0,
+              "out_tok": 256,
+              "chunks": 63,
+              "ttft_s": 35.8998,
+              "gen_s": 1.3451,
+              "wall_s": 37.2448,
+              "decode_tps": 189.58,
+              "e2e_tps": 6.87,
+              "degenerate": false,
+              "server_timings": null
+            }
+          ]
+        },
+        {
+          "rep": 2,
+          "actual_prompt_toks": 233107,
+          "max_cached_toks": 0,
+          "wall_s": 38.8296,
+          "stream_med_tps": 184.05,
+          "agg_decode_tps": 184.05,
+          "agg_e2e_tps": 6.59,
+          "ttft_med_s": 37.4401,
+          "prefill_tps": 6226.1,
+          "pwr_med_w": 534.5,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2160.0,
+          "vram_peak_mib": 84431.0,
+          "degenerate": false,
+          "streams": [
+            {
+              "slot": 0,
+              "task_idx": 2,
+              "in_tok": 233107,
+              "cached_tok": 0,
+              "out_tok": 256,
+              "chunks": 65,
+              "ttft_s": 37.4401,
+              "gen_s": 1.3855,
+              "wall_s": 38.8256,
+              "decode_tps": 184.05,
+              "e2e_tps": 6.59,
+              "degenerate": false,
+              "server_timings": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

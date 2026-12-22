@@ -2504,23 +2504,65 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         if hasattr(layer, "input_scale"):
             del layer.input_scale
 
-        if torch.unique(layer.weight_scale_2).numel() != 1:
-            logger.warning(
-                "In NVFP4A16 linear, weight_scale_2 differs across fused "
-                "parallel layers. Accuracy may be degraded."
-            )
-
-        copy_or_rebind_param(
-            layer,
-            "weight_global_scale",
-            layer.weight_scale_2.max().to(torch.float32),
-        )
-        del layer.weight_scale_2
-
         if self.quant_config.group_size != 16:
             raise ValueError(
                 f"NVFP4A16 Marlin requires group_size=16, got {self.quant_config.group_size}."
             )
+
+        scale_2 = layer.weight_scale_2.detach().to(torch.float32).reshape(-1)
+        if int(torch.unique(scale_2).numel()) != 1:
+            logical_widths = list(getattr(layer, "logical_widths", []))
+            if (
+                len(logical_widths) != scale_2.numel()
+                or sum(logical_widths) != layer.output_size_per_partition
+            ):
+                raise ValueError(
+                    "In NVFP4A16 linear, weight_scale_2 differs across fused parallel "
+                    f"layers ({scale_2.tolist()}) and logical_widths ({logical_widths}) "
+                    "cannot be split into unfused partitions."
+                )
+            # Reject single-global-scale fused kernels (T4B/T4C/fused Marlin) and fall back
+            # to exact unfused per-partition Marlin so each partition keeps its own scale.
+            parts = torch.nn.ModuleList()
+            row_start = 0
+            for width, part_scale in zip(logical_widths, scale_2):
+                part = torch.nn.Module()
+                part.quant_config = self.quant_config
+                part.output_size_per_partition = int(width)
+                part.input_size_per_partition = layer.input_size_per_partition
+                part.params_dtype = layer.params_dtype
+                part.weight = torch.nn.Parameter(
+                    layer.weight.data[row_start : row_start + width].contiguous(),
+                    requires_grad=False,
+                )
+                part.weight_scale = torch.nn.Parameter(
+                    layer.weight_scale.data[row_start : row_start + width].contiguous(),
+                    requires_grad=False,
+                )
+                part.weight_global_scale = torch.nn.Parameter(
+                    part_scale.clone(), requires_grad=False
+                )
+                prepare_nvfp4_layer_for_marlin(part)
+                parts.append(part)
+                row_start += width
+            layer._unfused_marlin_parts = parts
+            del layer.weight_scale_2
+            layer.weight = torch.nn.Parameter(
+                torch.empty((0,), dtype=layer.weight.dtype, device=layer.weight.device),
+                requires_grad=False,
+            )
+            layer.weight_scale = torch.nn.Parameter(
+                torch.empty((0,), dtype=layer.weight_scale.dtype, device=layer.weight_scale.device),
+                requires_grad=False,
+            )
+            return
+
+        copy_or_rebind_param(
+            layer,
+            "weight_global_scale",
+            scale_2[0].clone(),
+        )
+        del layer.weight_scale_2
         # Preserve raw NVFP4 slices temporarily when Tier 2.2 / 2.3 overlays request them
         # (consumers immediately delete these attributes after building hot_head / fused KV).
         if (
@@ -2552,6 +2594,10 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
             t4c_elig = use_t4c and (
                 (n_part == 6656 and k_part == 4096)
                 or (n_part == 8704 and k_part == 6656)
+                or (n_part == 6144 and k_part == 6656)
+                or (n_part == 6656 and k_part == 19968)
+                or (n_part == 39936 and k_part == 6656)
+                or (n_part == 6656 and k_part == 33280)
                 or (n_part >= 100000 and k_part == 6656 and inc_lm)
             )
             if t4b_elig or t4c_elig:
@@ -2579,13 +2625,27 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
             if t4c_elig:
                 from sglang.srt.models.muse_sm120_t4c import warmup_t4c
 
-                # Strict per-shape M windows where clean-RO L2 microbench proved T4C beats Marlin:
+                t4c_max_m = min(64, int(os.environ.get("MUSE_TURBO_T4C_MAX_M", "64")))
+                # Strict per-shape M windows where 600 W clean-RO 256 MiB L2 and 52L CUDA Graph
+                # proved exact BF16 T4C v3 beats both Marlin and T4B W4A8:
                 if n_part == 6656 and k_part == 4096:
-                    layer._t4c_range = (1, 32)   # o_proj: 1.11-1.50x (1.90-2.46x fused!)
+                    # Fused 2-kernel PDL o_proj+postnorm+res beats Marlin (-0.75 ms/52L) and
+                    # unfused 5-kernel T4B (-0.10 ms/52L in 52L CUDA Graph) across M=1..64.
+                    layer._t4c_range = (1, t4c_max_m)
                 elif n_part == 8704 and k_part == 6656:
-                    layer._t4c_range = (17, 32)  # qkv_gate: 1.12x @ M=32 (Marlin ties/wins M<=16)
+                    layer._t4c_range = (1, t4c_max_m)     # qkv_gate: fused -2.1 to -8.2 us @ M=1..64
+                elif n_part == 6144 and k_part == 6656:
+                    layer._t4c_range = (1, t4c_max_m)     # draft qkv_proj: 1.39x @ M=24..64
+                elif n_part == 6656 and k_part == 19968:
+                    if t4c_max_m >= 17:
+                        layer._t4c_range = (17, t4c_max_m)  # draft down_proj: 1.11-1.13x @ M=24..32, wins @ M=64
                 elif n_part >= 100000 and k_part == 6656:
-                    layer._t4c_range = (1, 8)    # lm_head: 1.01x @ M=1..8 (1,484 GB/s)
+                    # 600 W cold-L2 lm_head: Marlin wins M=1..47 (516-549 us);
+                    # T4C v3 wins M=48..64 (661.5 us vs Marlin 694.3 us vs T4B 745.5 us, exact BF16).
+                    if t4c_max_m >= 48:
+                        layer._t4c_range = (48, t4c_max_m)
+                # Note: draft gate_up (39936, 6656) and draft fc (6656, 33280) stash _t4b_w/_ws/_wgs
+                # for fused DFlashMLP (M<=16) and project_target_hidden (M=17..32) without unfused routing.
                 warmup_t4c(layer.weight.device)
         layer.quant_config = self.quant_config
         prepare_nvfp4_layer_for_marlin(layer)
@@ -2596,6 +2656,24 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if hasattr(layer, "_unfused_marlin_parts"):
+            outs = [
+                apply_fp4_marlin_linear(
+                    input=x,
+                    weight=part.weight,
+                    weight_scale=part.weight_scale,
+                    weight_global_scale=part.weight_global_scale,
+                    workspace=part.workspace,
+                    size_n=part.output_size_per_partition,
+                    size_k=part.input_size_per_partition,
+                    bias=None,
+                )
+                for part in layer._unfused_marlin_parts
+            ]
+            out = torch.cat(outs, dim=-1)
+            if bias is not None:
+                out = out + bias
+            return out
         if hasattr(layer, "_t4b_w") and x.dtype == torch.bfloat16:
             x_2d = x.reshape(-1, x.shape[-1])
             m = x_2d.shape[0]

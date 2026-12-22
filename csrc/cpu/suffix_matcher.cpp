@@ -35,40 +35,42 @@ size_t FlatGram3Map::next_pow2(size_t n) noexcept {
 
 void FlatGram3Map::rehash(size_t new_capacity) {
   new_capacity = next_pow2(new_capacity);
-  std::unique_ptr<uint64_t[]> new_keys(new uint64_t[new_capacity]);
-  std::unique_ptr<Ring16[]> new_rings(new Ring16[new_capacity]);
-  std::memset(new_keys.get(), 0xFF, new_capacity * sizeof(uint64_t));
+  std::unique_ptr<Bucket[]> new_buckets(new Bucket[new_capacity]);
+  // 0xFF fills key = kEmptyKey (~0ULL), first_pos = -1, overflow_idx = -1.
+  std::memset(new_buckets.get(), 0xFF, new_capacity * sizeof(Bucket));
 
   const size_t new_mask = new_capacity - 1u;
   if (capacity_ > 0 && size_ > 0) {
-    const uint64_t* old_keys = keys_.get();
-    const Ring16* old_rings = rings_.get();
+    const Bucket* old_buckets = buckets_.get();
     for (size_t i = 0; i < capacity_; ++i) {
-      const uint64_t k = old_keys[i];
-      if (k == kEmptyKey) {
+      const Bucket& src = old_buckets[i];
+      if (src.key == kEmptyKey) {
         continue;
       }
-      size_t idx = static_cast<size_t>(splitmix64_mix(k)) & new_mask;
-      while (new_keys[idx] != kEmptyKey) {
+      size_t idx = static_cast<size_t>(splitmix64_mix(src.key)) & new_mask;
+      while (new_buckets[idx].key != kEmptyKey) {
         idx = (idx + 1u) & new_mask;
       }
-      new_keys[idx] = k;
-      const Ring16& src = old_rings[i];
-      Ring16& dst = new_rings[idx];
-      dst.head = src.head;
-      dst.count = src.count;
-      const uint8_t ncopy = src.count;
-      for (uint8_t j = 0; j < ncopy; ++j) {
-        dst.pos[j] = src.pos[j];
-      }
+      new_buckets[idx] = src;
     }
   }
 
-  keys_ = std::move(new_keys);
-  rings_ = std::move(new_rings);
+  buckets_ = std::move(new_buckets);
   capacity_ = new_capacity;
   mask_ = new_mask;
   grow_threshold_ = (new_capacity * 7u) / 10u;
+}
+
+void FlatGram3Map::promote_or_push(Bucket& b, int32_t pos) {
+  if (b.overflow_idx < 0) {
+    const int32_t ridx = static_cast<int32_t>(rings_.size());
+    Ring16 ring{};
+    ring.init_pair(b.first_pos, pos);
+    rings_.push_back(ring);
+    b.overflow_idx = ridx;
+  } else {
+    rings_[static_cast<size_t>(b.overflow_idx)].push(pos);
+  }
 }
 
 void FlatGram3Map::reserve_for_insert(size_t extra_items) {
@@ -87,23 +89,20 @@ void FlatGram3Map::reserve_for_insert(size_t extra_items) {
   rehash(new_cap);
 }
 
-void FlatGram3Map::insert(uint64_t key, int32_t pos) {
-  if (size_ >= grow_threshold_) {
-    rehash(capacity_ == 0 ? 64u : capacity_ * 2u);
-  }
-  uint64_t* keys = keys_.get();
-  Ring16* rings = rings_.get();
+void FlatGram3Map::insert_reserved(uint64_t key, int32_t pos) {
+  Bucket* buckets = buckets_.get();
   const size_t mask = mask_;
   size_t idx = static_cast<size_t>(splitmix64_mix(key)) & mask;
   while (true) {
-    const uint64_t cur = keys[idx];
-    if (cur == key) {
-      rings[idx].push(pos);
+    Bucket& b = buckets[idx];
+    if (b.key == key) {
+      promote_or_push(b, pos);
       return;
     }
-    if (cur == kEmptyKey) {
-      keys[idx] = key;
-      rings[idx].init(pos);
+    if (b.key == kEmptyKey) {
+      b.key = key;
+      b.first_pos = pos;
+      b.overflow_idx = -1;
       ++size_;
       return;
     }
@@ -111,20 +110,135 @@ void FlatGram3Map::insert(uint64_t key, int32_t pos) {
   }
 }
 
-const Ring16* FlatGram3Map::find(uint64_t key) const noexcept {
-  if (size_ == 0) {
-    return nullptr;
+void FlatGram3Map::insert_bulk_reserved(const int32_t* base, size_t p0,
+                                        size_t end) {
+  Bucket* buckets = buckets_.get();
+  const size_t mask = mask_;
+  const size_t n = end - p0;
+  if (n < 64u) {
+    for (size_t p = p0; p < end; ++p) {
+      const uint64_t key = pack3_tokens(base[p - 2], base[p - 1], base[p]);
+      size_t idx = static_cast<size_t>(splitmix64_mix(key)) & mask;
+      while (true) {
+        Bucket& b = buckets[idx];
+        if (b.key == key) {
+          promote_or_push(b, static_cast<int32_t>(p));
+          break;
+        }
+        if (b.key == kEmptyKey) {
+          b.key = key;
+          b.first_pos = static_cast<int32_t>(p);
+          b.overflow_idx = -1;
+          ++size_;
+          break;
+        }
+        idx = (idx + 1u) & mask;
+      }
+    }
+    return;
   }
-  const uint64_t* keys = keys_.get();
+
+  // Software-prefetched 16-ahead pipeline with single 16B bucket cacheline fetch.
+  constexpr size_t kPrefetchDist = 16u;
+  uint64_t pipe_key[kPrefetchDist];
+  size_t pipe_idx[kPrefetchDist];
+  int32_t pipe_pos[kPrefetchDist];
+
+  for (size_t i = 0; i < kPrefetchDist; ++i) {
+    const size_t p = p0 + i;
+    const uint64_t key = pack3_tokens(base[p - 2], base[p - 1], base[p]);
+    const size_t idx = static_cast<size_t>(splitmix64_mix(key)) & mask;
+    pipe_key[i] = key;
+    pipe_idx[i] = idx;
+    pipe_pos[i] = static_cast<int32_t>(p);
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(&buckets[idx], 1, 1);
+#endif
+  }
+
+  size_t slot = 0;
+  for (size_t p = p0 + kPrefetchDist; p < end; ++p) {
+    const uint64_t key = pipe_key[slot];
+    size_t idx = pipe_idx[slot];
+    const int32_t pos = pipe_pos[slot];
+    while (true) {
+      Bucket& b = buckets[idx];
+      if (b.key == key) {
+        promote_or_push(b, pos);
+        break;
+      }
+      if (b.key == kEmptyKey) {
+        b.key = key;
+        b.first_pos = pos;
+        b.overflow_idx = -1;
+        ++size_;
+        break;
+      }
+      idx = (idx + 1u) & mask;
+    }
+
+    const uint64_t nkey = pack3_tokens(base[p - 2], base[p - 1], base[p]);
+    const size_t nidx = static_cast<size_t>(splitmix64_mix(nkey)) & mask;
+    pipe_key[slot] = nkey;
+    pipe_idx[slot] = nidx;
+    pipe_pos[slot] = static_cast<int32_t>(p);
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(&buckets[nidx], 1, 1);
+#endif
+    slot = (slot + 1u) & (kPrefetchDist - 1u);
+  }
+
+  for (size_t i = 0; i < kPrefetchDist; ++i) {
+    const uint64_t key = pipe_key[slot];
+    size_t idx = pipe_idx[slot];
+    const int32_t pos = pipe_pos[slot];
+    while (true) {
+      Bucket& b = buckets[idx];
+      if (b.key == key) {
+        promote_or_push(b, pos);
+        break;
+      }
+      if (b.key == kEmptyKey) {
+        b.key = key;
+        b.first_pos = pos;
+        b.overflow_idx = -1;
+        ++size_;
+        break;
+      }
+      idx = (idx + 1u) & mask;
+    }
+    slot = (slot + 1u) & (kPrefetchDist - 1u);
+  }
+}
+
+void FlatGram3Map::insert(uint64_t key, int32_t pos) {
+  if (size_ >= grow_threshold_) {
+    rehash(capacity_ == 0 ? 64u : capacity_ * 2u);
+  }
+  insert_reserved(key, pos);
+}
+
+FlatGram3Map::LookupResult FlatGram3Map::find(uint64_t key) const noexcept {
+  LookupResult out{};
+  if (size_ == 0) {
+    return out;
+  }
+  const Bucket* buckets = buckets_.get();
   const size_t mask = mask_;
   size_t idx = static_cast<size_t>(splitmix64_mix(key)) & mask;
   while (true) {
-    const uint64_t cur = keys[idx];
-    if (cur == key) {
-      return &rings_[idx];
+    const Bucket& b = buckets[idx];
+    if (b.key == key) {
+      out.found = true;
+      if (b.overflow_idx >= 0) {
+        out.ring = &rings_[static_cast<size_t>(b.overflow_idx)];
+      } else {
+        out.single_pos = b.first_pos;
+      }
+      return out;
     }
-    if (cur == kEmptyKey) {
-      return nullptr;
+    if (b.key == kEmptyKey) {
+      return out;
     }
     idx = (idx + 1u) & mask;
   }
@@ -132,17 +246,20 @@ const Ring16* FlatGram3Map::find(uint64_t key) const noexcept {
 
 void FlatGram3Map::clear_and_maybe_shrink(size_t max_retained_capacity) {
   size_ = 0;
+  rings_.clear();
+  if (rings_.capacity() > max_retained_capacity) {
+    std::vector<Ring16>().swap(rings_);
+  }
   if (capacity_ == 0) {
     return;
   }
   if (capacity_ > max_retained_capacity) {
-    keys_.reset();
-    rings_.reset();
+    buckets_.reset();
     capacity_ = 0;
     mask_ = 0;
     grow_threshold_ = 0;
   } else {
-    std::memset(keys_.get(), 0xFF, capacity_ * sizeof(uint64_t));
+    std::memset(buckets_.get(), 0xFF, capacity_ * sizeof(Bucket));
   }
 }
 
@@ -341,9 +458,111 @@ void SuffixMatcherEngine::erase(int64_t req_key) {
   erase_nolock(req_key);
 }
 
+namespace {
+
+inline bool ends_with_pattern(const int32_t* data, size_t end_exclusive,
+                              const std::vector<int32_t>& pat) noexcept {
+  const size_t plen = pat.size();
+  if (plen == 0 || end_exclusive < plen) {
+    return false;
+  }
+  const int32_t* tail = data + (end_exclusive - plen);
+  if (tail[plen - 1] != pat[plen - 1]) {
+    return false;
+  }
+  for (size_t i = 0; i + 1 < plen; ++i) {
+    if (tail[i] != pat[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+void SuffixMatcherEngine::configure_markers(
+    const int64_t* json_open_flat, int64_t json_open_flat_len,
+    const int32_t* json_open_lens, int64_t num_json_open,
+    const int64_t* divider_flat, int64_t divider_flat_len,
+    const int32_t* divider_lens, int64_t num_dividers,
+    const int64_t* newline_ids, int64_t num_newline_ids,
+    const int64_t* newline_pairs, int64_t num_newline_pairs) {
+  MarkerConfig cfg{};
+  if (json_open_flat != nullptr && json_open_lens != nullptr && num_json_open > 0) {
+    int64_t off = 0;
+    for (int64_t p = 0; p < num_json_open; ++p) {
+      const int32_t plen = json_open_lens[p];
+      if (plen <= 0 || off + plen > json_open_flat_len) {
+        if (plen > 0) {
+          off += plen;
+        }
+        continue;
+      }
+      TokenPattern tp{};
+      tp.tokens.resize(static_cast<size_t>(plen));
+      for (int32_t j = 0; j < plen; ++j) {
+        tp.tokens[static_cast<size_t>(j)] = static_cast<int32_t>(json_open_flat[off + j]);
+      }
+      off += plen;
+      cfg.json_open_patterns.push_back(std::move(tp));
+    }
+  }
+  if (divider_flat != nullptr && divider_lens != nullptr && num_dividers > 0) {
+    int64_t off = 0;
+    for (int64_t p = 0; p < num_dividers; ++p) {
+      const int32_t plen = divider_lens[p];
+      if (plen <= 0 || off + plen > divider_flat_len) {
+        if (plen > 0) {
+          off += plen;
+        }
+        continue;
+      }
+      TokenPattern tp{};
+      tp.tokens.resize(static_cast<size_t>(plen));
+      for (int32_t j = 0; j < plen; ++j) {
+        tp.tokens[static_cast<size_t>(j)] = static_cast<int32_t>(divider_flat[off + j]);
+      }
+      off += plen;
+      cfg.divider_patterns.push_back(std::move(tp));
+    }
+  }
+  if (newline_ids != nullptr && num_newline_ids > 0) {
+    int32_t max_id = -1;
+    for (int64_t i = 0; i < num_newline_ids; ++i) {
+      const int64_t id = newline_ids[i];
+      if (id >= 0 && id <= static_cast<int64_t>(kSuffixTokenMask)) {
+        max_id = std::max<int32_t>(max_id, static_cast<int32_t>(id));
+      }
+    }
+    if (max_id >= 0) {
+      cfg.max_newline_id = max_id;
+      cfg.newline_bitmap.assign(static_cast<size_t>(max_id >> 6) + 1u, uint64_t{0});
+      for (int64_t i = 0; i < num_newline_ids; ++i) {
+        const int64_t id = newline_ids[i];
+        if (id >= 0 && id <= static_cast<int64_t>(max_id)) {
+          const size_t u = static_cast<size_t>(id);
+          cfg.newline_bitmap[u >> 6] |= (uint64_t{1} << (u & 63u));
+        }
+      }
+    }
+  }
+  if (newline_pairs != nullptr && num_newline_pairs > 0) {
+    cfg.newline_pairs.reserve(static_cast<size_t>(num_newline_pairs));
+    for (int64_t i = 0; i < num_newline_pairs; ++i) {
+      const int32_t a = static_cast<int32_t>(newline_pairs[2 * i]);
+      const int32_t b = static_cast<int32_t>(newline_pairs[2 * i + 1]);
+      if (a >= 0 && b >= 0) {
+        cfg.newline_pairs.emplace_back(a, b);
+      }
+    }
+  }
+  std::lock_guard<std::mutex> lk(mu_);
+  marker_cfg_ = std::move(cfg);
+}
+
 template <typename IntT>
 void SuffixMatcherEngine::append_slot_nolock(RequestSlot& slot, const IntT* tokens,
-                                             int64_t num_tokens) {
+                                             int64_t num_tokens, bool is_output) {
   if (num_tokens <= 0 || tokens == nullptr) {
     return;
   }
@@ -361,16 +580,89 @@ void SuffixMatcherEngine::append_slot_nolock(RequestSlot& slot, const IntT* toke
     dst[i] = static_cast<int32_t>(tokens[i]);
   }
 
-  if (end < 3u) {
+  if (end >= 3u) {
+    const size_t p0 = start < 2u ? 2u : start;
+    const size_t new_grams = end - p0;
+    slot.gram3.reserve_for_insert(new_grams);
+    slot.gram3.insert_bulk_reserved(toks.data(), p0, end);
+  }
+
+  if (!is_output) {
     return;
   }
-  const size_t p0 = start < 2u ? 2u : start;
-  const size_t new_grams = end - p0;
-  slot.gram3.reserve_for_insert(new_grams);
+
+  // Update cursor jump miss backoff and advance cursor across accepted bursts.
+  if (slot.last_match_was_cursor_jump) {
+    if (add <= 1u) {
+      slot.cursor_miss_count += 1;
+    } else {
+      slot.cursor_miss_count = 0;
+    }
+    slot.last_match_was_cursor_jump = false;
+  }
+  if (slot.cursor_active && slot.last_step_matched && add > 1u) {
+    slot.cursor_pos += static_cast<int32_t>(add - 1u);
+  }
+
+  // Promote active copied span on multi-token accepted bursts ONLY when the
+  // preceding step actually had a live suffix match (excluding the trailing
+  // bonus token, which is often the closing quote or block divider).
+  if (slot.last_step_matched && slot.cur_span_output_start >= slot.prompt_len &&
+      add >= 2u) {
+    const int32_t matched_end = static_cast<int32_t>(start + add - 1u);
+    if (matched_end > slot.cur_span_output_start) {
+      slot.cur_span_len = matched_end - slot.cur_span_output_start;
+      slot.cur_span_miss_tokens = 0;
+      if (slot.cur_span_len >= kSuffixAnchorMinSpan) {
+        if (slot.anchor_output_start != slot.cur_span_output_start) {
+          slot.anchor_consumed = false;
+          slot.anchor_triggered = false;
+        }
+        slot.anchor_output_start = slot.cur_span_output_start;
+        slot.anchor_output_end = matched_end;
+      }
+    }
+  }
+  slot.last_step_matched = false;
+
+  // Track recent RFC 8259 JSON key-value open boundary (zero hard-coded names)
+  // so anchor_output_start snaps cleanly to token 0 of a copied JSON string,
+  // and detect general sibling-string / block-divider triggers at the tip.
   const int32_t* base = toks.data();
-  for (size_t p = p0; p < end; ++p) {
-    const uint64_t key = pack3_tokens(base[p - 2], base[p - 1], base[p]);
-    slot.gram3.insert(key, static_cast<int32_t>(p));
+  if (!marker_cfg_.json_open_patterns.empty()) {
+    for (size_t pos = start; pos < end; ++pos) {
+      for (const auto& pat : marker_cfg_.json_open_patterns) {
+        if (ends_with_pattern(base, pos + 1u, pat.tokens)) {
+          slot.last_json_open_end = static_cast<int32_t>(pos + 1u);
+          break;
+        }
+      }
+    }
+  }
+
+  if (!slot.anchor_consumed && slot.anchor_output_start >= 0 &&
+      slot.anchor_output_end > slot.anchor_output_start) {
+    const int32_t gap = static_cast<int32_t>(end) - slot.anchor_output_end;
+    if (gap >= 1 && gap <= 48) {
+      bool triggered = false;
+      for (const auto& pat : marker_cfg_.divider_patterns) {
+        if (ends_with_pattern(base, end, pat.tokens)) {
+          triggered = true;
+          break;
+        }
+      }
+      if (!triggered && gap >= 2 && gap <= 32) {
+        for (const auto& pat : marker_cfg_.json_open_patterns) {
+          if (ends_with_pattern(base, end, pat.tokens)) {
+            triggered = true;
+            break;
+          }
+        }
+      }
+      if (triggered) {
+        slot.anchor_triggered = true;
+      }
+    }
   }
 }
 
@@ -385,9 +677,90 @@ void SuffixMatcherEngine::seed_nolock(int64_t req_key, const IntT* tokens,
   if (num_tokens > 0 && tokens != nullptr && max_prompt_tokens_ > 0) {
     const int64_t use_len = std::min(num_tokens, max_prompt_tokens_);
     const IntT* start_ptr = tokens + (num_tokens - use_len);
-    append_slot_nolock(slot, start_ptr, use_len);
+    append_slot_nolock(slot, start_ptr, use_len, /*is_output=*/false);
+    slot.prompt_len = static_cast<int32_t>(slot.tokens.size());
   }
   slot.prompt_seeded = true;
+}
+
+template <typename IntT>
+void SuffixMatcherEngine::seed_shadow_impl(int64_t req_key, const IntT* tokens,
+                                           int64_t num_tokens) {
+  if (num_tokens <= 0 || tokens == nullptr || max_prompt_tokens_ <= 0) {
+    return;
+  }
+  // Snapshot slot identity under lock; abort if request does not exist or was erased.
+  uint32_t slot_idx = kInvalidSlot;
+  uint64_t gen = 0;
+  size_t existing_arenas = 0;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    slot_idx = find_slot_nolock(req_key);
+    if (slot_idx == kInvalidSlot) {
+      return;
+    }
+    gen = slots_[slot_idx].slot_generation;
+    existing_arenas = slots_[slot_idx].shadow_arenas.size();
+  }
+  if (existing_arenas >= static_cast<size_t>(kSuffixMaxShadowArenas)) {
+    return;
+  }
+
+  // Split input on negative sentinels (-1) so one call can pass 1 or N views,
+  // and build each ShadowArena completely outside mu_ (lock-free indexing).
+  const int64_t per_arena_cap = max_prompt_tokens_ + 32768;
+  std::vector<ShadowArena> built;
+  int64_t seg_start = 0;
+  while (seg_start < num_tokens &&
+         existing_arenas + built.size() < static_cast<size_t>(kSuffixMaxShadowArenas)) {
+    while (seg_start < num_tokens && static_cast<int64_t>(tokens[seg_start]) < 0) {
+      ++seg_start;
+    }
+    if (seg_start >= num_tokens) {
+      break;
+    }
+    int64_t seg_end = seg_start;
+    while (seg_end < num_tokens && static_cast<int64_t>(tokens[seg_end]) >= 0) {
+      ++seg_end;
+    }
+    const int64_t seg_len = seg_end - seg_start;
+    if (seg_len >= 3) {
+      const int64_t use_len = std::min(seg_len, per_arena_cap);
+      const IntT* src = tokens + (seg_end - use_len);
+      ShadowArena arena{};
+      arena.tokens.resize(static_cast<size_t>(use_len) + 2u);
+      arena.tokens[0] = -1;
+      for (int64_t i = 0; i < use_len; ++i) {
+        arena.tokens[static_cast<size_t>(i) + 1u] = static_cast<int32_t>(src[i]);
+      }
+      arena.tokens[static_cast<size_t>(use_len) + 1u] = -1;
+      const size_t p0 = 3u;  // indices 1, 2, 3 -> first valid 3-gram ends at 3
+      const size_t pend = static_cast<size_t>(use_len) + 1u;
+      arena.gram3.reserve_for_insert(pend - p0);
+      arena.gram3.insert_bulk_reserved(arena.tokens.data(), p0, pend);
+      built.push_back(std::move(arena));
+    }
+    seg_start = seg_end;
+  }
+
+  if (built.empty()) {
+    return;
+  }
+
+  // Atomic O(1) swap into slot only if the same request generation is still live.
+  std::lock_guard<std::mutex> lk(mu_);
+  const uint32_t cur_slot = find_slot_nolock(req_key);
+  if (cur_slot != slot_idx || !slots_[cur_slot].in_use ||
+      slots_[cur_slot].slot_generation != gen) {
+    return;
+  }
+  auto& dst_arenas = slots_[cur_slot].shadow_arenas;
+  for (auto& a : built) {
+    if (dst_arenas.size() >= static_cast<size_t>(kSuffixMaxShadowArenas)) {
+      break;
+    }
+    dst_arenas.push_back(std::move(a));
+  }
 }
 
 void SuffixMatcherEngine::seed_i64(int64_t req_key, const int64_t* tokens,
@@ -402,6 +775,16 @@ void SuffixMatcherEngine::seed_i32(int64_t req_key, const int32_t* tokens,
   seed_nolock(req_key, tokens, num_tokens);
 }
 
+void SuffixMatcherEngine::seed_shadow_i64(int64_t req_key, const int64_t* tokens,
+                                          int64_t num_tokens) {
+  seed_shadow_impl(req_key, tokens, num_tokens);
+}
+
+void SuffixMatcherEngine::seed_shadow_i32(int64_t req_key, const int32_t* tokens,
+                                          int64_t num_tokens) {
+  seed_shadow_impl(req_key, tokens, num_tokens);
+}
+
 void SuffixMatcherEngine::append_i64(int64_t req_key, const int64_t* tokens,
                                      int64_t num_tokens) {
   if (num_tokens <= 0 || tokens == nullptr) {
@@ -409,7 +792,7 @@ void SuffixMatcherEngine::append_i64(int64_t req_key, const int64_t* tokens,
   }
   std::lock_guard<std::mutex> lk(mu_);
   const uint32_t slot_idx = get_or_create_slot_nolock(req_key);
-  append_slot_nolock(slots_[slot_idx], tokens, num_tokens);
+  append_slot_nolock(slots_[slot_idx], tokens, num_tokens, /*is_output=*/true);
 }
 
 void SuffixMatcherEngine::append_i32(int64_t req_key, const int32_t* tokens,
@@ -419,7 +802,7 @@ void SuffixMatcherEngine::append_i32(int64_t req_key, const int32_t* tokens,
   }
   std::lock_guard<std::mutex> lk(mu_);
   const uint32_t slot_idx = get_or_create_slot_nolock(req_key);
-  append_slot_nolock(slots_[slot_idx], tokens, num_tokens);
+  append_slot_nolock(slots_[slot_idx], tokens, num_tokens, /*is_output=*/true);
 }
 
 void SuffixMatcherEngine::record_outcome_nolock(int64_t req_key, int32_t mode_id,
@@ -479,7 +862,7 @@ MatchResult SuffixMatcherEngine::match_one_nolock(int64_t req_key, int64_t ancho
     return res;
   }
   touch_lru_nolock(slot_idx);
-  const RequestSlot& st = slots_[slot_idx];
+  RequestSlot& st = slots_[slot_idx];
   res.cooldown = st.stage0_cooldown;
   res.streak = st.stage0_streak;
 
@@ -500,55 +883,344 @@ MatchResult SuffixMatcherEngine::match_one_nolock(int64_t req_key, int64_t ancho
 
   const int32_t* data = toks.data();
   const int32_t last_idx = n - 1;
+
+  // Mechanism 2: General sibling-string / block-divider Step-0 jump into the
+  // start of the most recent long copied block (zero hard-coded field names).
+  if (st.anchor_triggered && !st.anchor_consumed && st.anchor_output_start >= 0 &&
+      st.anchor_output_end > st.anchor_output_start &&
+      st.anchor_output_end <= n) {
+    st.anchor_triggered = false;
+    st.anchor_consumed = true;
+    int32_t start = st.anchor_output_start;
+    const int32_t limit = st.anchor_output_end;
+    // When triggered by a newline-terminated block divider (e.g. `=======\n`),
+    // skip any leading newline captured from the opening header (`<<<<<<< SEARCH\n`)
+    // so we never emit a spurious double newline on token 0 of the replacement.
+    if (marker_cfg_.is_line_end_at(data, last_idx)) {
+      while (start < limit && marker_cfg_.is_newline_tok(data[start])) {
+        ++start;
+      }
+    }
+    const int32_t cont_len = std::min<int32_t>(max_draft, limit - start);
+    if (cont_len > 0) {
+      if (out_cont_tokens != nullptr) {
+        for (int32_t i = 0; i < cont_len; ++i) {
+          out_cont_tokens[i] = static_cast<int64_t>(data[start + i]);
+        }
+      }
+      st.cursor_active = true;
+      st.cursor_arena = -1;
+      st.cursor_pos = start;
+      st.cursor_last_output_len = n;
+      st.cursor_miss_count = 0;
+      st.last_match_was_cursor_jump = false;
+      st.last_step_matched = false;
+      st.cur_span_len = 0;
+      st.cur_span_output_start = -1;
+      res.best_match_len = kSuffixAnchorJumpMatchLen;
+      res.cont_len = cont_len;
+      return res;
+    }
+  }
+
   const int32_t t0 = data[last_idx - 2];
   const int32_t t1 = data[last_idx - 1];
   const int32_t t2 = data[last_idx];
   const uint64_t key = pack3_tokens(t0, t1, t2);
-  const Ring16* candidates = st.gram3.find(key);
-  if (candidates == nullptr || candidates->count == 0) {
-    return res;
-  }
 
   int32_t best_len = 0;
   int32_t best_pos = -1;
-  const uint8_t cnt = candidates->count;
-  // Scan newest positions first so ties prefer the most recent occurrence.
-  for (uint8_t k = 0; k < cnt; ++k) {
-    const int32_t pos = candidates->newest(k);
-    if (pos >= last_idx || pos < 2) {
-      continue;
-    }
-    if (data[pos] != t2 || data[pos - 1] != t1 || data[pos - 2] != t0) {
-      continue;
-    }
-    int32_t mlen = 3;
-    const int32_t max_mlen = std::min<int32_t>(kSuffixMaxBackMatch, pos + 1);
-    while (mlen < max_mlen && data[pos - mlen] == data[last_idx - mlen]) {
-      ++mlen;
-    }
-    if (mlen > best_len) {
-      best_len = mlen;
-      best_pos = pos;
-      if (best_len >= kSuffixMaxBackMatch) {
-        break;
+  int32_t best_arena = -1;  // -1 = raw tokens, >=0 = shadow_arenas[best_arena]
+
+  // 1. Search raw prompt + generated output first (wins ties over shadow views).
+  const FlatGram3Map::LookupResult raw_lookup = st.gram3.find(key);
+  if (raw_lookup.found) {
+    if (raw_lookup.ring == nullptr) {
+      const int32_t pos = raw_lookup.single_pos;
+      if (pos < last_idx && pos >= 2 && data[pos] == t2 && data[pos - 1] == t1 &&
+          data[pos - 2] == t0) {
+        int32_t mlen = 3;
+        const int32_t max_mlen = std::min<int32_t>(kSuffixMaxBackMatch, pos + 1);
+        while (mlen < max_mlen && data[pos - mlen] == data[last_idx - mlen]) {
+          ++mlen;
+        }
+        best_len = mlen;
+        best_pos = pos;
+        best_arena = -1;
+      }
+    } else {
+      const Ring16* candidates = raw_lookup.ring;
+      const uint8_t cnt = candidates->count;
+      // Scan newest positions first so ties prefer the most recent occurrence.
+      for (uint8_t k = 0; k < cnt; ++k) {
+        const int32_t pos = candidates->newest(k);
+        if (pos >= last_idx || pos < 2) {
+          continue;
+        }
+        if (data[pos] != t2 || data[pos - 1] != t1 || data[pos - 2] != t0) {
+          continue;
+        }
+        int32_t mlen = 3;
+        const int32_t max_mlen = std::min<int32_t>(kSuffixMaxBackMatch, pos + 1);
+        while (mlen < max_mlen && data[pos - mlen] == data[last_idx - mlen]) {
+          ++mlen;
+        }
+        if (mlen > best_len) {
+          best_len = mlen;
+          best_pos = pos;
+          best_arena = -1;
+          if (best_len >= kSuffixMaxBackMatch) {
+            break;
+          }
+        }
       }
     }
   }
 
-  if (best_len < min_match || best_pos < 0) {
+  // 2. Mechanism 1: Search format-aware shadow arenas (strict > preserves raw priority).
+  if (best_len < kSuffixMaxBackMatch && !st.shadow_arenas.empty()) {
+    const int32_t num_arenas = static_cast<int32_t>(st.shadow_arenas.size());
+    const int32_t first_arena =
+        (st.cursor_arena >= 0 && st.cursor_arena < num_arenas) ? st.cursor_arena : 0;
+
+    auto search_shadow_arena = [&](int32_t a_idx) {
+      const ShadowArena& arena = st.shadow_arenas[static_cast<size_t>(a_idx)];
+      const FlatGram3Map::LookupResult sh_lookup = arena.gram3.find(key);
+      if (!sh_lookup.found) {
+        return;
+      }
+      const int32_t* sdata = arena.tokens.data();
+      const int32_t slen = static_cast<int32_t>(arena.tokens.size());
+      auto eval_pos = [&](int32_t pos) {
+        if (pos < 3 || pos >= slen - 1) {
+          return;
+        }
+        if (sdata[pos] != t2 || sdata[pos - 1] != t1 || sdata[pos - 2] != t0) {
+          return;
+        }
+        int32_t mlen = 3;
+        const int32_t max_mlen =
+            std::min<int32_t>(kSuffixMaxBackMatch, std::min<int32_t>(pos, last_idx + 1));
+        while (mlen < max_mlen && sdata[pos - mlen] >= 0 &&
+               sdata[pos - mlen] == data[last_idx - mlen]) {
+          ++mlen;
+        }
+        if (mlen > best_len) {
+          best_len = mlen;
+          best_pos = pos;
+          best_arena = a_idx;
+        }
+      };
+      if (sh_lookup.ring == nullptr) {
+        eval_pos(sh_lookup.single_pos);
+      } else {
+        const Ring16* candidates = sh_lookup.ring;
+        const uint8_t cnt = candidates->count;
+        for (uint8_t k = 0; k < cnt; ++k) {
+          eval_pos(candidates->newest(k));
+          if (best_len >= kSuffixMaxBackMatch) {
+            break;
+          }
+        }
+      }
+    };
+
+    search_shadow_arena(first_arena);
+    for (int32_t a = 0; a < num_arenas && best_len < kSuffixMaxBackMatch; ++a) {
+      if (a != first_arena) {
+        search_shadow_arena(a);
+      }
+    }
+  }
+
+  if (best_len >= min_match && best_pos >= 0) {
+    // Update long-copied-span tracker for general sibling-string / divider jump.
+    const int32_t out_start_candidate = n - best_len;
+    if (st.cur_span_len == 0) {
+      int32_t snapped_start = out_start_candidate;
+      if (st.last_json_open_end >= st.prompt_len &&
+          st.last_json_open_end <= out_start_candidate &&
+          out_start_candidate - st.last_json_open_end <= 6) {
+        snapped_start = st.last_json_open_end;
+      }
+      if (snapped_start >= st.prompt_len) {
+        st.cur_span_output_start = snapped_start;
+        st.cur_span_len = n - snapped_start;
+      }
+    } else if (st.cur_span_output_start >= st.prompt_len) {
+      st.cur_span_len = n - st.cur_span_output_start;
+    }
+    st.cur_span_miss_tokens = 0;
+    if (st.cur_span_len >= kSuffixAnchorMinSpan &&
+        st.cur_span_output_start >= st.prompt_len) {
+      if (st.anchor_output_start != st.cur_span_output_start) {
+        st.anchor_consumed = false;
+        st.anchor_triggered = false;
+      }
+      st.anchor_output_start = st.cur_span_output_start;
+      st.anchor_output_end = n;
+    }
+
+    // Activate / refresh cursor tracker only on strong edit matches (>= 12 tokens
+    // or active >= 16-token span) so short boilerplate during fresh code gen never
+    // arms speculative cursor jumps.
+    if ((best_len >= kSuffixCursorMinActivateMatch &&
+         st.cur_span_len >= kSuffixCursorMinActivateSpan) ||
+        (st.cursor_active && best_len >= min_match)) {
+      st.cursor_active = true;
+      st.cursor_arena = best_arena;
+      st.cursor_pos = best_pos;
+      st.cursor_last_output_len = n;
+      st.cursor_miss_count = 0;
+      st.last_match_was_cursor_jump = false;
+    }
+
+    int32_t cont_len = 0;
+    if (best_arena < 0) {
+      const int32_t start = best_pos + 1;
+      const int32_t end = std::min<int32_t>(start + max_draft, n);
+      cont_len = end - start;
+      if (out_cont_tokens != nullptr && cont_len > 0) {
+        for (int32_t i = 0; i < cont_len; ++i) {
+          out_cont_tokens[i] = static_cast<int64_t>(data[start + i]);
+        }
+      }
+    } else {
+      const auto& stoks = st.shadow_arenas[static_cast<size_t>(best_arena)].tokens;
+      const int32_t* sdata = stoks.data();
+      const int32_t slen = static_cast<int32_t>(stoks.size());
+      const int32_t start = best_pos + 1;
+      const int32_t max_end = std::min<int32_t>(start + max_draft, slen);
+      while (start + cont_len < max_end && sdata[start + cont_len] >= 0) {
+        if (out_cont_tokens != nullptr) {
+          out_cont_tokens[cont_len] = static_cast<int64_t>(sdata[start + cont_len]);
+        }
+        ++cont_len;
+      }
+    }
+    res.best_match_len = best_len;
+    res.cont_len = cont_len;
+    st.last_step_matched = (cont_len > 0);
     return res;
   }
 
-  const int32_t start = best_pos + 1;
-  const int32_t end = std::min<int32_t>(start + max_draft, n);
-  const int32_t cont_len = end - start;
-  if (out_cont_tokens != nullptr && cont_len > 0) {
-    for (int32_t i = 0; i < cont_len; ++i) {
-      out_cont_tokens[i] = static_cast<int64_t>(data[start + i]);
+  // Exact 3-gram missed: track miss distance for span reset.
+  st.last_step_matched = false;
+  st.cur_span_miss_tokens += 1;
+  if (st.cur_span_miss_tokens > 8) {
+    st.cur_span_len = 0;
+    st.cur_span_output_start = -1;
+  }
+
+  // 3. Mechanism 3: Cursor-tracked next-line re-acquisition after localized edits
+  //    or line deletions, bounded by max_misses=2 so fresh prose/code pays 0 overhead.
+  if (st.cursor_active && st.cursor_miss_count < kSuffixCursorMaxMisses &&
+      st.cursor_pos >= 0 && (n - st.cursor_last_output_len) <= kSuffixCursorMaxDrift &&
+      marker_cfg_.has_newline_markers()) {
+    const int32_t* cbuf = nullptr;
+    int32_t cbuf_limit = 0;
+    if (st.cursor_arena < 0) {
+      cbuf = data;
+      // Stay strictly before the current output tail so we never chase ourselves.
+      cbuf_limit = std::max<int32_t>(0, last_idx - 2);
+    } else if (st.cursor_arena < static_cast<int32_t>(st.shadow_arenas.size())) {
+      const auto& stoks = st.shadow_arenas[static_cast<size_t>(st.cursor_arena)].tokens;
+      cbuf = stoks.data();
+      cbuf_limit = static_cast<int32_t>(stoks.size());
+    }
+
+    if (cbuf != nullptr && st.cursor_pos < cbuf_limit) {
+      int32_t jump_pos = -1;
+      int32_t jump_mlen = min_match;
+
+      // Case 3A: 2-token re-acquire [line_end, cur_tok] (catches 1..N line deletions
+      // and first token of next unchanged line with high precision).
+      if (last_idx >= 1 && marker_cfg_.is_line_end_at(data, last_idx - 1)) {
+        const int32_t prev_nl = data[last_idx - 1];
+        const int32_t cur_tok = data[last_idx];
+        const int32_t scan_lo = std::max<int32_t>(1, st.cursor_pos);
+        const int32_t scan_hi = std::min<int32_t>(cbuf_limit - 1, st.cursor_pos + 256);
+        int32_t fallback_pos = -1;
+        for (int32_t p = scan_lo; p < scan_hi; ++p) {
+          if (cbuf[p] < 0) {
+            break;
+          }
+          if (cbuf[p] == cur_tok && marker_cfg_.is_line_end_at(cbuf, p - 1)) {
+            if (cbuf[p - 1] == prev_nl) {
+              jump_pos = p;
+              break;
+            }
+            if (fallback_pos < 0) {
+              fallback_pos = p;
+            }
+          }
+        }
+        if (jump_pos < 0) {
+          jump_pos = fallback_pos;
+        }
+        // Keep jump_mlen at min_match (3) so hybrid controllers (e.g. Muse) route
+        // speculative cursor jumps to Tier-B hybrid graft instead of blind Tier-A.
+        if (jump_pos >= 0) {
+          jump_mlen = min_match;
+        }
+      }
+
+      // Case 3B: 1-token line-boundary jump right after finishing an edited line
+      // (single-shot inside an active replacement block so fresh lines never thrash).
+      if (jump_pos < 0 && st.cursor_miss_count == 0 && st.anchor_consumed &&
+          marker_cfg_.is_line_end_at(data, last_idx)) {
+        const int32_t nl_tok = data[last_idx];
+        const bool is_pair =
+            !marker_cfg_.is_newline_tok(nl_tok) && last_idx >= 1 &&
+            marker_cfg_.is_newline_pair(data[last_idx - 1], nl_tok);
+        const int32_t nl_prev = is_pair ? data[last_idx - 1] : -1;
+        const int32_t scan_lo = st.cursor_pos + 1;
+        const int32_t scan_hi = std::min<int32_t>(cbuf_limit - 1, st.cursor_pos + 160);
+        const int32_t any_hi = std::min<int32_t>(cbuf_limit - 1, st.cursor_pos + 96);
+        int32_t fallback_any = -1;
+        for (int32_t p = scan_lo; p < scan_hi; ++p) {
+          if (cbuf[p] < 0) {
+            break;
+          }
+          if (is_pair) {
+            if (p >= 1 && cbuf[p - 1] == nl_prev && cbuf[p] == nl_tok) {
+              jump_pos = p;
+              break;
+            }
+          } else if (cbuf[p] == nl_tok) {
+            jump_pos = p;
+            break;
+          }
+          if (fallback_any < 0 && p < any_hi && marker_cfg_.is_line_end_at(cbuf, p)) {
+            fallback_any = p;
+          }
+        }
+        if (jump_pos < 0) {
+          jump_pos = fallback_any;
+        }
+      }
+
+      if (jump_pos >= 0) {
+        const int32_t start = jump_pos + 1;
+        const int32_t max_end = std::min<int32_t>(start + max_draft, cbuf_limit);
+        int32_t cont_len = 0;
+        while (start + cont_len < max_end && cbuf[start + cont_len] >= 0) {
+          if (out_cont_tokens != nullptr) {
+            out_cont_tokens[cont_len] = static_cast<int64_t>(cbuf[start + cont_len]);
+          }
+          ++cont_len;
+        }
+        if (cont_len > 0) {
+          st.cursor_pos = jump_pos;
+          st.last_match_was_cursor_jump = true;
+          res.best_match_len = jump_mlen;
+          res.cont_len = cont_len;
+          return res;
+        }
+      }
     }
   }
-  res.best_match_len = best_len;
-  res.cont_len = cont_len;
+
   return res;
 }
 
@@ -610,7 +1282,7 @@ void SuffixMatcherEngine::sync_and_match_batch(
           std::min<int64_t>(static_cast<int64_t>(prev_len), prev_tokens_stride);
       const uint32_t slot_idx = get_or_create_slot_nolock(req_key);
       append_slot_nolock(slots_[slot_idx], prev_tokens + b * prev_tokens_stride,
-                         n_append);
+                         n_append, /*is_output=*/true);
     }
 
     const int64_t anchor_id = anchor_ids != nullptr ? anchor_ids[b] : -1;
@@ -640,6 +1312,15 @@ int64_t SuffixMatcherEngine::request_len(int64_t req_key) const {
     return -1;
   }
   return static_cast<int64_t>(slots_[slot_idx].tokens.size());
+}
+
+int64_t SuffixMatcherEngine::shadow_arena_count(int64_t req_key) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  const uint32_t slot_idx = find_slot_nolock(req_key);
+  if (slot_idx == kInvalidSlot) {
+    return 0;
+  }
+  return static_cast<int64_t>(slots_[slot_idx].shadow_arenas.size());
 }
 
 // ---------------------------------------------------------------------------
@@ -731,6 +1412,39 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_seed_i32(int64_t store_id, int64_t req_
   }
 }
 
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_seed_shadow_i64(int64_t store_id,
+                                                         int64_t req_key,
+                                                         const int64_t* tokens,
+                                                         int64_t num_tokens) {
+  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+    eng->seed_shadow_i64(req_key, tokens, num_tokens);
+  }
+}
+
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_seed_shadow_i32(int64_t store_id,
+                                                         int64_t req_key,
+                                                         const int32_t* tokens,
+                                                         int64_t num_tokens) {
+  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+    eng->seed_shadow_i32(req_key, tokens, num_tokens);
+  }
+}
+
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_configure_markers(
+    int64_t store_id, const int64_t* json_open_flat, int64_t json_open_flat_len,
+    const int32_t* json_open_lens, int64_t num_json_open,
+    const int64_t* divider_flat, int64_t divider_flat_len,
+    const int32_t* divider_lens, int64_t num_dividers,
+    const int64_t* newline_ids, int64_t num_newline_ids,
+    const int64_t* newline_pairs, int64_t num_newline_pairs) {
+  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+    eng->configure_markers(json_open_flat, json_open_flat_len, json_open_lens,
+                           num_json_open, divider_flat, divider_flat_len, divider_lens,
+                           num_dividers, newline_ids, num_newline_ids, newline_pairs,
+                           num_newline_pairs);
+  }
+}
+
 BWNVFP4_EXPORT void bwnvfp4_suffix_store_append_i64(int64_t store_id, int64_t req_key,
                                                     const int64_t* tokens,
                                                     int64_t num_tokens) {
@@ -801,6 +1515,12 @@ BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_request_len(int64_t store_id,
   return eng ? eng->request_len(req_key) : -1;
 }
 
+BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_shadow_count(int64_t store_id,
+                                                         int64_t req_key) {
+  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  return eng ? eng->shadow_arena_count(req_key) : 0;
+}
+
 }  // extern "C"
 
 // ---------------------------------------------------------------------------
@@ -840,6 +1560,54 @@ void torch_suffix_store_seed(int64_t store_id, int64_t req_key,
     at::Tensor t64 = t.to(at::kLong).contiguous();
     eng->seed_i64(req_key, t64.data_ptr<int64_t>(), t64.numel());
   }
+}
+
+void torch_suffix_store_seed_shadow(int64_t store_id, int64_t req_key,
+                                    const at::Tensor& shadow_tokens_cpu) {
+  TORCH_CHECK(shadow_tokens_cpu.device().is_cpu(),
+              "shadow_tokens_cpu must be a CPU tensor");
+  auto eng = suffix_store_get(store_id);
+  TORCH_CHECK(eng != nullptr, "Invalid suffix store_id: ", store_id);
+  at::Tensor t = shadow_tokens_cpu.contiguous();
+  if (t.scalar_type() == at::kLong) {
+    eng->seed_shadow_i64(req_key, t.data_ptr<int64_t>(), t.numel());
+  } else if (t.scalar_type() == at::kInt) {
+    eng->seed_shadow_i32(req_key, t.data_ptr<int32_t>(), t.numel());
+  } else {
+    at::Tensor t64 = t.to(at::kLong).contiguous();
+    eng->seed_shadow_i64(req_key, t64.data_ptr<int64_t>(), t64.numel());
+  }
+}
+
+void torch_suffix_store_configure_markers(
+    int64_t store_id, const at::Tensor& json_open_flat_cpu,
+    const at::Tensor& json_open_lens_cpu, const at::Tensor& divider_flat_cpu,
+    const at::Tensor& divider_lens_cpu, const at::Tensor& newline_ids_cpu,
+    const at::Tensor& newline_pairs_cpu) {
+  TORCH_CHECK(json_open_flat_cpu.device().is_cpu(), "json_open_flat_cpu must be CPU");
+  TORCH_CHECK(json_open_lens_cpu.device().is_cpu(), "json_open_lens_cpu must be CPU");
+  TORCH_CHECK(divider_flat_cpu.device().is_cpu(), "divider_flat_cpu must be CPU");
+  TORCH_CHECK(divider_lens_cpu.device().is_cpu(), "divider_lens_cpu must be CPU");
+  TORCH_CHECK(newline_ids_cpu.device().is_cpu(), "newline_ids_cpu must be CPU");
+  TORCH_CHECK(newline_pairs_cpu.device().is_cpu(), "newline_pairs_cpu must be CPU");
+  auto eng = suffix_store_get(store_id);
+  TORCH_CHECK(eng != nullptr, "Invalid suffix store_id: ", store_id);
+
+  at::Tensor jflat = json_open_flat_cpu.to(at::kLong).contiguous().view({-1});
+  at::Tensor jlens = json_open_lens_cpu.to(at::kInt).contiguous().view({-1});
+  at::Tensor dflat = divider_flat_cpu.to(at::kLong).contiguous().view({-1});
+  at::Tensor dlens = divider_lens_cpu.to(at::kInt).contiguous().view({-1});
+  at::Tensor nlids = newline_ids_cpu.to(at::kLong).contiguous().view({-1});
+  at::Tensor nlpairs = newline_pairs_cpu.to(at::kLong).contiguous().view({-1});
+  const int64_t num_pairs = nlpairs.numel() / 2;
+
+  eng->configure_markers(
+      jflat.numel() > 0 ? jflat.data_ptr<int64_t>() : nullptr, jflat.numel(),
+      jlens.numel() > 0 ? jlens.data_ptr<int32_t>() : nullptr, jlens.numel(),
+      dflat.numel() > 0 ? dflat.data_ptr<int64_t>() : nullptr, dflat.numel(),
+      dlens.numel() > 0 ? dlens.data_ptr<int32_t>() : nullptr, dlens.numel(),
+      nlids.numel() > 0 ? nlids.data_ptr<int64_t>() : nullptr, nlids.numel(),
+      num_pairs > 0 ? nlpairs.data_ptr<int64_t>() : nullptr, num_pairs);
 }
 
 void torch_suffix_store_append(int64_t store_id, int64_t req_key,
@@ -1022,6 +1790,14 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
   m.def("suffix_store_destroy(int store_id) -> ()");
   m.def("suffix_store_erase(int store_id, int req_key) -> ()");
   m.def("suffix_store_seed(int store_id, int req_key, Tensor tokens_cpu) -> ()");
+  m.def(
+      "suffix_store_seed_shadow(int store_id, int req_key, "
+      "Tensor shadow_tokens_cpu) -> ()");
+  m.def(
+      "suffix_store_configure_markers(int store_id, Tensor json_open_flat_cpu, "
+      "Tensor json_open_lens_cpu, Tensor divider_flat_cpu, "
+      "Tensor divider_lens_cpu, Tensor newline_ids_cpu, "
+      "Tensor newline_pairs_cpu) -> ()");
   m.def("suffix_store_append(int store_id, int req_key, Tensor tokens_cpu) -> ()");
   m.def(
       "suffix_store_record_outcome(int store_id, int req_key, int mode_id, "
@@ -1047,6 +1823,9 @@ TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m) {
 
 TORCH_LIBRARY_IMPL(blackwell_nvfp4, CPU, m) {
   m.impl("suffix_store_seed", &blackwell_nvfp4::torch_suffix_store_seed);
+  m.impl("suffix_store_seed_shadow", &blackwell_nvfp4::torch_suffix_store_seed_shadow);
+  m.impl("suffix_store_configure_markers",
+         &blackwell_nvfp4::torch_suffix_store_configure_markers);
   m.impl("suffix_store_append", &blackwell_nvfp4::torch_suffix_store_append);
   m.impl("suffix_store_match_batch", &blackwell_nvfp4::torch_suffix_store_match_batch);
   m.impl("suffix_store_sync_and_match_batch",

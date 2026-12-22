@@ -826,8 +826,19 @@ class DFlashMLP(nn.Module):
             and isinstance(self.gate_up_proj.quant_method, UnquantizedLinearMethod)
             and tuple(self.gate_up_proj.weight.shape) in _GFX950_HIPBLASLT_WEIGHTS
         )
+        self._use_t4c = os.environ.get("MUSE_TURBO_SM120_W4A16_T4C", "0") == "1"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._use_t4c and isinstance(self.act_fn, SiluAndMul):
+            from sglang.srt.models.muse_sm120_t4c import (
+                can_run_t4c_gate_up_swiglu,
+                run_t4c_gate_up_swiglu,
+            )
+
+            if can_run_t4c_gate_up_swiglu(self.gate_up_proj, x):
+                x = run_t4c_gate_up_swiglu(self.gate_up_proj, x)
+                x, _ = self.down_proj(x)
+                return x
         if self.gate_up_on_hipblaslt and x.shape[0] in _GFX950_HIPBLASLT_ROWS:
             gate_up = F.linear(x, self.gate_up_proj.weight)
         else:
@@ -1472,6 +1483,7 @@ class DFlashDraftModel(nn.Module):
                 bias=False,
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        self._use_t4c = os.environ.get("MUSE_TURBO_SM120_W4A16_T4C", "0") == "1"
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -1575,6 +1587,14 @@ class DFlashDraftModel(nn.Module):
                 "the draft checkpoint/config expects."
             )
         if self.quantizable:
+            if self._use_t4c and type(self.hidden_norm) is RMSNorm:
+                from sglang.srt.models.muse_sm120_t4c import (
+                    can_run_t4c_fc_norm,
+                    run_t4c_gemm_rmsnorm,
+                )
+
+                if can_run_t4c_fc_norm(self.fc, self.hidden_norm, target_hidden):
+                    return run_t4c_gemm_rmsnorm(self.fc, self.hidden_norm, target_hidden)
             projected = self.fc(target_hidden)[0]
         elif self.fc_tp_columns is not None:
             projected = self._gather_fc_columns(self.fc(target_hidden))

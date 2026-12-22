@@ -100,12 +100,13 @@ def test_w4a8_default_and_mxf8_parity(m: int):
     assert _cosine(y_mxf8, y_f8) > 0.99999
 
 
-def test_w4a4_linear_and_mlp_parity():
+@pytest.mark.parametrize("m", [16, 65, 96, 128])
+def test_w4a4_linear_and_mlp_parity(m: int):
     dev = torch.device("cuda")
     blackwell_nvfp4.warmup(dev, include_w4a4=True, include_w4a8=False, include_w4a16=False)
 
-    torch.manual_seed(11)
-    m, h, i_dim = 16, 512, 1024
+    torch.manual_seed(11 + m)
+    h, i_dim = 512, 1024
     x = torch.randn((m, h), dtype=torch.bfloat16, device=dev) * 0.2
     w_fp4 = torch.randint(0, 256, (h, h // 2), dtype=torch.uint8, device=dev)
     sf_vals = torch.empty((h, h // 16), dtype=torch.float32, device=dev).uniform_(0.25, 1.5)

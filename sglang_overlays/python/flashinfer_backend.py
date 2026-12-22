@@ -999,7 +999,7 @@ class FlashInferAttnBackend(AttentionBackend):
             # out-of-graph against capture-stable wrappers; captured kernels
             # read the refreshed state at replay. Must stay below the
             # target-verify / draft-extend / dllm branches (also is_extend()).
-            # Split-kv must stay on — its block_valid_mask is the only
+            # Split-kv must stay on because its block_valid_mask is the only
             # early-exit for the captured fixed grid's padded/stale tiles.
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
@@ -1434,7 +1434,7 @@ class FlashInferAttnBackend(AttentionBackend):
           tmp_v      = num_qo_heads * padded * cta_tile_q * head_dim * fp32
           tmp_s      = num_qo_heads * padded * cta_tile_q * fp32
 
-        Split-kv must stay enabled for these wrappers — its
+        Split-kv must stay enabled for these wrappers because its
         block_valid_mask is what lets the padded/stale tiles of the fixed
         captured grid exit early at replay; without it every replay
         re-runs capture-sized attention (measured ~6.5 ms/layer). If a

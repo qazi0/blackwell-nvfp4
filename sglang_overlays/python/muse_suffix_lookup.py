@@ -23,6 +23,7 @@ from __future__ import annotations
 import array
 import ctypes
 import os
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -67,10 +68,25 @@ def _is_torch_tensor(obj: Any) -> bool:
     return hasattr(obj, "data_ptr") and hasattr(obj, "numel") and hasattr(obj, "dtype")
 
 
+def _canonical_rid(rid: Any) -> Tuple[str, Any]:
+    """Separate bool, int, str, and arbitrary request ID namespaces cleanly."""
+    if isinstance(rid, bool):
+        return ("bool", rid)
+    if isinstance(rid, int):
+        return ("int", int(rid))
+    if isinstance(rid, str):
+        return ("str", rid)
+    return (type(rid).__qualname__, rid)
+
+
 @dataclass
 class RequestSuffixState:
+    req_key: int = 0
     tokens: List[int] = field(default_factory=list)
     gram3: Dict[int, List[int]] = field(default_factory=dict)
+    shadow_arenas: List[Tuple[List[int], Dict[int, List[int]]]] = field(
+        default_factory=list
+    )
     prompt_seeded: bool = False
     synced_output_len: int = 0
     stage0_cooldown: int = 0
@@ -95,6 +111,36 @@ class RequestSuffixState:
                 if len(lst) >= _MAX_POS_PER_3GRAM:
                     del lst[0]
                 lst.append(p)
+
+    def add_shadow_tokens(self, shadow_tokens: Sequence[int], max_cap: int) -> None:
+        seg: List[int] = []
+
+        def _commit(chunk: List[int]) -> None:
+            if len(chunk) < 3 or len(self.shadow_arenas) >= 8:
+                return
+            if max_cap > 0 and len(chunk) > max_cap:
+                chunk = chunk[-max_cap:]
+            framed = [-1] + chunk + [-1]
+            g3: Dict[int, List[int]] = {}
+            for p in range(3, len(framed) - 1):
+                key = _pack3(framed[p - 2], framed[p - 1], framed[p])
+                lst = g3.get(key)
+                if lst is None:
+                    g3[key] = [p]
+                else:
+                    if len(lst) >= _MAX_POS_PER_3GRAM:
+                        del lst[0]
+                    lst.append(p)
+            self.shadow_arenas.append((framed, g3))
+
+        for t in shadow_tokens:
+            ti = int(t)
+            if ti < 0:
+                _commit(seg)
+                seg = []
+            else:
+                seg.append(ti)
+        _commit(seg)
 
 
 @dataclass
@@ -175,6 +221,33 @@ def _configure_ctypes_signatures(lib: ctypes.CDLL) -> None:
 
     lib.bwnvfp4_suffix_store_seed_i32.argtypes = [c_i64, c_i64, c_i32_p, c_i64]
     lib.bwnvfp4_suffix_store_seed_i32.restype = None
+
+    if hasattr(lib, "bwnvfp4_suffix_store_seed_shadow_i64"):
+        lib.bwnvfp4_suffix_store_seed_shadow_i64.argtypes = [c_i64, c_i64, c_i64_p, c_i64]
+        lib.bwnvfp4_suffix_store_seed_shadow_i64.restype = None
+    if hasattr(lib, "bwnvfp4_suffix_store_seed_shadow_i32"):
+        lib.bwnvfp4_suffix_store_seed_shadow_i32.argtypes = [c_i64, c_i64, c_i32_p, c_i64]
+        lib.bwnvfp4_suffix_store_seed_shadow_i32.restype = None
+    if hasattr(lib, "bwnvfp4_suffix_store_configure_markers"):
+        lib.bwnvfp4_suffix_store_configure_markers.argtypes = [
+            c_i64,
+            c_i64_p,
+            c_i64,
+            c_i32_p,
+            c_i64,
+            c_i64_p,
+            c_i64,
+            c_i32_p,
+            c_i64,
+            c_i64_p,
+            c_i64,
+            c_i64_p,
+            c_i64,
+        ]
+        lib.bwnvfp4_suffix_store_configure_markers.restype = None
+    if hasattr(lib, "bwnvfp4_suffix_store_shadow_count"):
+        lib.bwnvfp4_suffix_store_shadow_count.argtypes = [c_i64, c_i64]
+        lib.bwnvfp4_suffix_store_shadow_count.restype = c_i64
 
     lib.bwnvfp4_suffix_store_append_i64.argtypes = [c_i64, c_i64, c_i64_p, c_i64]
     lib.bwnvfp4_suffix_store_append_i64.restype = None
@@ -340,6 +413,35 @@ class _TorchSuffixBackend:
         if t.numel() > self.max_prompt_tokens and self.max_prompt_tokens > 0:
             t = t[-self.max_prompt_tokens :].contiguous()
         self._ops.suffix_store_seed(self.store_id, int(req_key), t)
+
+    def seed_shadow(self, req_key: int, tokens: Any) -> None:
+        if not hasattr(self._ops, "suffix_store_seed_shadow"):
+            return
+        t = self._to_1d_cpu_tensor(tokens)
+        if t.numel() > 0:
+            self._ops.suffix_store_seed_shadow(self.store_id, int(req_key), t)
+
+    def configure_markers(
+        self,
+        json_open_flat: Sequence[int],
+        json_open_lens: Sequence[int],
+        divider_flat: Sequence[int],
+        divider_lens: Sequence[int],
+        newline_ids: Sequence[int],
+        newline_pairs_flat: Sequence[int],
+    ) -> None:
+        if not hasattr(self._ops, "suffix_store_configure_markers"):
+            return
+        torch = self._torch
+        self._ops.suffix_store_configure_markers(
+            self.store_id,
+            torch.tensor(list(json_open_flat), dtype=torch.int64),
+            torch.tensor(list(json_open_lens), dtype=torch.int32),
+            torch.tensor(list(divider_flat), dtype=torch.int64),
+            torch.tensor(list(divider_lens), dtype=torch.int32),
+            torch.tensor(list(newline_ids), dtype=torch.int64),
+            torch.tensor(list(newline_pairs_flat), dtype=torch.int64),
+        )
 
     def append(self, req_key: int, tokens: Any) -> None:
         if tokens is None or len(tokens) == 0:
@@ -666,6 +768,54 @@ class _CtypesSuffixBackend:
             return
         self.seed(req_key, tokens_cpu)
 
+    def seed_shadow(self, req_key: int, tokens: Any) -> None:
+        if not hasattr(self._lib, "bwnvfp4_suffix_store_seed_shadow_i64"):
+            return
+        if tokens is None or len(tokens) == 0:
+            return
+        ptr, n, _keep = self._seq_to_c_i64(tokens)
+        self._lib.bwnvfp4_suffix_store_seed_shadow_i64(self.store_id, int(req_key), ptr, n)
+
+    def configure_markers(
+        self,
+        json_open_flat: Sequence[int],
+        json_open_lens: Sequence[int],
+        divider_flat: Sequence[int],
+        divider_lens: Sequence[int],
+        newline_ids: Sequence[int],
+        newline_pairs_flat: Sequence[int],
+    ) -> None:
+        if not hasattr(self._lib, "bwnvfp4_suffix_store_configure_markers"):
+            return
+        j_ptr, j_n, _k1 = self._seq_to_c_i64(json_open_flat)
+        jl_ptr, jl_k = _buffer_ptr_i32(list(json_open_lens)) if json_open_lens else (None, None)
+        d_ptr, d_n, _k2 = self._seq_to_c_i64(divider_flat)
+        dl_ptr, dl_k = _buffer_ptr_i32(list(divider_lens)) if divider_lens else (None, None)
+        nl_ptr, nl_n, _k3 = self._seq_to_c_i64(newline_ids)
+        np_ptr, np_n, _k4 = self._seq_to_c_i64(newline_pairs_flat)
+        self._lib.bwnvfp4_suffix_store_configure_markers(
+            self.store_id,
+            j_ptr,
+            j_n,
+            jl_ptr,
+            len(json_open_lens),
+            d_ptr,
+            d_n,
+            dl_ptr,
+            len(divider_lens),
+            nl_ptr,
+            nl_n,
+            np_ptr,
+            np_n // 2,
+        )
+        if _k1 or jl_k or _k2 or dl_k or _k3 or _k4:
+            pass
+
+    def shadow_count(self, req_key: int) -> int:
+        if not hasattr(self._lib, "bwnvfp4_suffix_store_shadow_count"):
+            return 0
+        return int(self._lib.bwnvfp4_suffix_store_shadow_count(self.store_id, int(req_key)))
+
     def append(self, req_key: int, tokens: Any) -> None:
         if tokens is None:
             return
@@ -955,14 +1105,16 @@ class MuseSuffixLookup:
         self,
         *,
         max_requests: int = 256,
-        max_prompt_index_tokens: int = 65536,
+        max_prompt_index_tokens: int = 262144,
         backend: str = "auto",
         lib_path: Optional[str] = None,
     ) -> None:
         self.max_requests = max(1, int(max_requests))
         self.max_prompt_index_tokens = max(0, int(max_prompt_index_tokens))
-        self._states: "OrderedDict[str, RequestSuffixState]" = OrderedDict()
-        self._native_reqs: "OrderedDict[str, _NativeReqMeta]" = OrderedDict()
+        self._lock = threading.RLock()
+        self._states: "OrderedDict[Tuple[str, Any], RequestSuffixState]" = OrderedDict()
+        self._py_key_to_state: Dict[int, RequestSuffixState] = {}
+        self._native_reqs: "OrderedDict[Tuple[str, Any], _NativeReqMeta]" = OrderedDict()
         self._next_req_key: int = 1
         self._native: Optional[Any] = None
 
@@ -1023,64 +1175,91 @@ class MuseSuffixLookup:
         except Exception:
             pass
 
-    def _get_or_create(self, rid: str) -> RequestSuffixState:
-        st = self._states.get(rid)
-        if st is not None:
-            self._states.move_to_end(rid)
+    def _get_or_create(self, rid: Any) -> RequestSuffixState:
+        ck = _canonical_rid(rid)
+        with self._lock:
+            st = self._states.get(ck)
+            if st is not None:
+                self._states.move_to_end(ck)
+                return st
+            key = self._next_req_key
+            self._next_req_key += 1
+            st = RequestSuffixState(req_key=key)
+            self._states[ck] = st
+            self._py_key_to_state[key] = st
+            while len(self._states) > self.max_requests:
+                _, evicted = self._states.popitem(last=False)
+                self._py_key_to_state.pop(evicted.req_key, None)
             return st
-        st = RequestSuffixState()
-        self._states[rid] = st
-        while len(self._states) > self.max_requests:
-            self._states.popitem(last=False)
-        return st
 
-    def _get_or_create_native(self, rid: str) -> _NativeReqMeta:
-        meta = self._native_reqs.get(rid)
-        if meta is not None:
-            self._native_reqs.move_to_end(rid)
+    def _get_or_create_native(self, rid: Any) -> _NativeReqMeta:
+        ck = _canonical_rid(rid)
+        with self._lock:
+            meta = self._native_reqs.get(ck)
+            if meta is not None:
+                self._native_reqs.move_to_end(ck)
+                return meta
+            key = self._next_req_key
+            self._next_req_key += 1
+            meta = _NativeReqMeta(req_key=key)
+            self._native_reqs[ck] = meta
+            while len(self._native_reqs) > self.max_requests:
+                _, evicted = self._native_reqs.popitem(last=False)
+                self._native.erase(evicted.req_key)
             return meta
-        key = self._next_req_key
-        self._next_req_key += 1
-        meta = _NativeReqMeta(req_key=key)
-        self._native_reqs[rid] = meta
-        while len(self._native_reqs) > self.max_requests:
-            _, evicted = self._native_reqs.popitem(last=False)
-            self._native.erase(evicted.req_key)
-        return meta
 
-    def get_req_meta(self, rid: str) -> Optional[_NativeReqMeta]:
-        if self._native is not None:
-            return self._native_reqs.get(rid)
-        return None
+    def get_req_key(self, rid: Any) -> Optional[int]:
+        """Return the immutable monotonic request handle currently bound to `rid`."""
+        ck = _canonical_rid(rid)
+        with self._lock:
+            if self._native is not None:
+                meta = self._native_reqs.get(ck)
+                return None if meta is None else int(meta.req_key)
+            st = self._states.get(ck)
+            return None if st is None else int(st.req_key)
 
-    def ensure_native_meta(self, rid: str) -> _NativeReqMeta:
+    def get_req_meta(self, rid: Any) -> Optional[_NativeReqMeta]:
+        ck = _canonical_rid(rid)
+        with self._lock:
+            if self._native is not None:
+                return self._native_reqs.get(ck)
+            return None
+
+    def ensure_native_meta(self, rid: Any) -> _NativeReqMeta:
         return self._get_or_create_native(rid)
 
-    def append_tokens(self, rid: str, new_tokens: Any) -> None:
+    def append_tokens(self, rid: Any, new_tokens: Any) -> None:
         if new_tokens is None:
             return
         if self._native is not None:
             meta = self._get_or_create_native(rid)
             self._native.append(meta.req_key, new_tokens)
             return
-        st = self._get_or_create(rid)
         seq = new_tokens.tolist() if _is_torch_tensor(new_tokens) else new_tokens
-        st.append_tokens(seq)
+        with self._lock:
+            st = self._get_or_create(rid)
+            st.append_tokens(seq)
 
-    def erase(self, rid: str) -> None:
-        if self._native is not None:
-            meta = self._native_reqs.pop(rid, None)
-            if meta is not None:
-                self._native.erase(meta.req_key)
-            return
-        self._states.pop(rid, None)
+    def erase(self, rid: Any) -> None:
+        ck = _canonical_rid(rid)
+        with self._lock:
+            if self._native is not None:
+                meta = self._native_reqs.pop(ck, None)
+                if meta is not None:
+                    self._native.erase(meta.req_key)
+                return
+            st = self._states.pop(ck, None)
+            if st is not None:
+                self._py_key_to_state.pop(st.req_key, None)
 
     def clear(self) -> None:
-        if self._native is not None:
-            self._native_reqs.clear()
-            self._native.reset_store()
-            return
-        self._states.clear()
+        with self._lock:
+            if self._native is not None:
+                self._native_reqs.clear()
+                self._native.reset_store()
+                return
+            self._states.clear()
+            self._py_key_to_state.clear()
 
     def seed_prompt(self, rid: str, prompt_tokens: Sequence[int]) -> None:
         if self._native is not None:
@@ -1127,6 +1306,64 @@ class MuseSuffixLookup:
         else:
             seq = prompt_tokens_cpu
         self.seed_prompt(rid, seq)
+
+    def seed_shadow_for_key(self, req_key: int, shadow_tokens: Sequence[int]) -> None:
+        """Append 1..N `-1`-delimited shadow token arenas to an exact monotonic `req_key`."""
+        if req_key <= 0:
+            return
+        native = self._native
+        if native is not None:
+            if hasattr(native, "seed_shadow"):
+                native.seed_shadow(int(req_key), shadow_tokens)
+            return
+        with self._lock:
+            st = self._py_key_to_state.get(int(req_key))
+            if st is None:
+                return
+            st.add_shadow_tokens(shadow_tokens, self.max_prompt_index_tokens + 32768)
+
+    def seed_shadow(self, rid: str, shadow_tokens: Sequence[int]) -> None:
+        """Append 1..N `-1`-delimited shadow token arenas for a live request."""
+        key = self.get_req_key(rid)
+        if key is None:
+            return
+        self.seed_shadow_for_key(key, shadow_tokens)
+
+    def configure_markers(
+        self,
+        json_open_flat: Sequence[int],
+        json_open_lens: Sequence[int],
+        divider_flat: Sequence[int],
+        divider_lens: Sequence[int],
+        newline_ids: Sequence[int],
+        newline_pairs_flat: Sequence[int],
+    ) -> None:
+        if self._native is not None and hasattr(self._native, "configure_markers"):
+            self._native.configure_markers(
+                json_open_flat,
+                json_open_lens,
+                divider_flat,
+                divider_lens,
+                newline_ids,
+                newline_pairs_flat,
+            )
+
+    def configure_markers_from_profile(self, profile: Any) -> None:
+        j_flat, j_lens, d_flat, d_lens, nl_ids, nl_pairs = (
+            profile.flattened_marker_args()
+        )
+        self.configure_markers(j_flat, j_lens, d_flat, d_lens, nl_ids, nl_pairs)
+
+    def shadow_arena_count(self, rid: Any) -> int:
+        ck = _canonical_rid(rid)
+        with self._lock:
+            if self._native is not None and hasattr(self._native, "shadow_count"):
+                meta = self._native_reqs.get(ck)
+                if meta is None:
+                    return 0
+                return int(self._native.shadow_count(meta.req_key))
+            st = self._states.get(ck)
+            return 0 if st is None else len(st.shadow_arenas)
 
     def sync_request(
         self,
@@ -1193,7 +1430,7 @@ class MuseSuffixLookup:
 
     def match(
         self,
-        rid: str,
+        rid: Any,
         *,
         max_draft: int = 63,
         min_match: int = 3,
@@ -1203,58 +1440,101 @@ class MuseSuffixLookup:
         Returns:
             (best_match_len, continuation_tokens, stage0_cooldown, stage0_streak)
         """
+        ck = _canonical_rid(rid)
         if self._native is not None:
-            meta = self._native_reqs.get(rid)
-            if meta is None:
-                return 0, [], 0, 0
-            self._native_reqs.move_to_end(rid)
+            with self._lock:
+                meta = self._native_reqs.get(ck)
+                if meta is None:
+                    return 0, [], 0, 0
+                self._native_reqs.move_to_end(ck)
+                req_key = meta.req_key
             _, mls, conts, cds, streaks = self._native.match_batch(
-                [meta.req_key], [-1], int(max_draft), int(min_match)
+                [req_key], [-1], int(max_draft), int(min_match)
             )
             return mls[0], conts[0], cds[0], streaks[0]
 
-        st = self._states.get(rid)
-        if st is None:
-            return 0, [], 0, 0
-        self._states.move_to_end(rid)
-        toks = st.tokens
-        n = len(toks)
-        if n < 4 or max_draft <= 0:
-            return 0, [], st.stage0_cooldown, st.stage0_streak
+        with self._lock:
+            st = self._states.get(ck)
+            if st is None:
+                return 0, [], 0, 0
+            self._states.move_to_end(ck)
+            toks = st.tokens
+            n = len(toks)
+            if n < 4 or max_draft <= 0:
+                return 0, [], st.stage0_cooldown, st.stage0_streak
 
-        last_idx = n - 1
-        key = _pack3(toks[last_idx - 2], toks[last_idx - 1], toks[last_idx])
-        candidates = st.gram3.get(key)
-        if not candidates:
-            return 0, [], st.stage0_cooldown, st.stage0_streak
+            last_idx = n - 1
+            key = _pack3(toks[last_idx - 2], toks[last_idx - 1], toks[last_idx])
+            best_len = 0
+            best_pos = -1
+            best_arena = -1  # -1 = raw prompt+output, >=0 = shadow_arenas[best_arena]
 
-        best_len = 0
-        best_pos = -1
-        # Scan newest positions first so ties prefer the most recent occurrence.
-        for pos in reversed(candidates):
-            if pos >= last_idx:
-                continue
-            # Need at least 1 continuation token after pos.
-            mlen = 3
-            while (
-                mlen < _MAX_BACK_MATCH
-                and pos - mlen >= 0
-                and toks[pos - mlen] == toks[last_idx - mlen]
-            ):
-                mlen += 1
-            if mlen > best_len:
-                best_len = mlen
-                best_pos = pos
-                if best_len >= _MAX_BACK_MATCH:
+            candidates = st.gram3.get(key)
+            if candidates:
+                # Scan newest positions first so ties prefer the most recent occurrence.
+                for pos in reversed(candidates):
+                    if pos >= last_idx:
+                        continue
+                    # Need at least 1 continuation token after pos.
+                    mlen = 3
+                    while (
+                        mlen < _MAX_BACK_MATCH
+                        and pos - mlen >= 0
+                        and toks[pos - mlen] == toks[last_idx - mlen]
+                    ):
+                        mlen += 1
+                    if mlen > best_len:
+                        best_len = mlen
+                        best_pos = pos
+                        best_arena = -1
+                        if best_len >= _MAX_BACK_MATCH:
+                            break
+
+            if best_len < _MAX_BACK_MATCH and st.shadow_arenas:
+                for a_idx, (stoks, sg3) in enumerate(st.shadow_arenas):
+                    scands = sg3.get(key)
+                    if not scands:
+                        continue
+                    slen = len(stoks)
+                    for pos in reversed(scands):
+                        if pos < 3 or pos >= slen - 1:
+                            continue
+                        mlen = 3
+                        while (
+                            mlen < _MAX_BACK_MATCH
+                            and pos - mlen >= 0
+                            and last_idx - mlen >= 0
+                            and stoks[pos - mlen] >= 0
+                            and stoks[pos - mlen] == toks[last_idx - mlen]
+                        ):
+                            mlen += 1
+                        if mlen > best_len:
+                            best_len = mlen
+                            best_pos = pos
+                            best_arena = a_idx
+                            if best_len >= _MAX_BACK_MATCH:
+                                break
+                    if best_len >= _MAX_BACK_MATCH:
+                        break
+
+            if best_len < min_match or best_pos < 0:
+                return 0, [], st.stage0_cooldown, st.stage0_streak
+
+            if best_arena < 0:
+                start = best_pos + 1
+                end = min(start + max_draft, n)
+                cont = toks[start:end]
+                return best_len, cont, st.stage0_cooldown, st.stage0_streak
+
+            stoks = st.shadow_arenas[best_arena][0]
+            start = best_pos + 1
+            end = min(start + max_draft, len(stoks))
+            cont = []
+            for p in range(start, end):
+                if stoks[p] < 0:
                     break
-
-        if best_len < min_match or best_pos < 0:
-            return 0, [], st.stage0_cooldown, st.stage0_streak
-
-        start = best_pos + 1
-        end = min(start + max_draft, n)
-        cont = toks[start:end]
-        return best_len, cont, st.stage0_cooldown, st.stage0_streak
+                cont.append(stoks[p])
+            return best_len, cont, st.stage0_cooldown, st.stage0_streak
 
     def _record_outcome_py(
         self, st: RequestSuffixState, mode_id: int, accept_len: int
@@ -1287,7 +1567,7 @@ class MuseSuffixLookup:
 
     def record_outcome(
         self,
-        rid: str,
+        rid: Any,
         *,
         mode: str,
         accept_len: int,
@@ -1297,21 +1577,25 @@ class MuseSuffixLookup:
 
         mode in {"tier_e", "tier_d", "tier_c", "tier_a", "tier_b", "stage1", "fallback"}.
         """
+        ck = _canonical_rid(rid)
         if self._native is not None:
-            meta = self._native_reqs.get(rid)
-            if meta is None:
-                return
-            self._native_reqs.move_to_end(rid)
+            with self._lock:
+                meta = self._native_reqs.get(ck)
+                if meta is None:
+                    return
+                self._native_reqs.move_to_end(ck)
+                req_key = meta.req_key
             self._native.record_outcome(
-                meta.req_key, mode_to_id(mode), int(match_len), int(accept_len)
+                req_key, mode_to_id(mode), int(match_len), int(accept_len)
             )
             return
 
-        st = self._states.get(rid)
-        if st is None:
-            return
-        self._states.move_to_end(rid)
-        self._record_outcome_py(st, mode_to_id(mode), int(accept_len))
+        with self._lock:
+            st = self._states.get(ck)
+            if st is None:
+                return
+            self._states.move_to_end(ck)
+            self._record_outcome_py(st, mode_to_id(mode), int(accept_len))
 
     def sync_and_match_tensors(
         self,
@@ -1344,19 +1628,21 @@ class MuseSuffixLookup:
             if req_keys_cpu is not None:
                 if bs == 1:
                     rid0 = rids[0]
-                    meta0 = reqs.get(rid0)
+                    ck0 = _canonical_rid(rid0)
+                    meta0 = reqs.get(ck0)
                     if meta0 is None:
                         meta0 = self._get_or_create_native(rid0)
                     elif len(reqs) > 1:
-                        reqs.move_to_end(rid0)
+                        reqs.move_to_end(ck0)
                     req_keys_cpu[0] = meta0.req_key
                 else:
                     for i, rid in enumerate(rids):
-                        meta = reqs.get(rid)
+                        ck = _canonical_rid(rid)
+                        meta = reqs.get(ck)
                         if meta is None:
                             meta = self._get_or_create_native(rid)
                         elif len(reqs) > 1:
-                            reqs.move_to_end(rid)
+                            reqs.move_to_end(ck)
                         req_keys_cpu[i] = meta.req_key
                 req_keys = None
             else:
@@ -1411,14 +1697,15 @@ class MuseSuffixLookup:
 
         for i in range(bs):
             rid = rids[i]
+            ck = _canonical_rid(rid)
             plen = int(prev_lens_cpu[i].item()) if _is_torch_tensor(prev_lens_cpu) else int(prev_lens_cpu[i])
             mid = int(prev_mode_ids_cpu[i].item()) if _is_torch_tensor(prev_mode_ids_cpu) else int(prev_mode_ids_cpu[i])
             anc = int(anchor_ids_cpu[i].item()) if _is_torch_tensor(anchor_ids_cpu) else int(anchor_ids_cpu[i])
 
             if mid != MODE_NONE:
-                st_existing = self._states.get(rid)
+                st_existing = self._states.get(ck)
                 if st_existing is not None:
-                    self._states.move_to_end(rid)
+                    self._states.move_to_end(ck)
                     self._record_outcome_py(st_existing, mid, plen)
 
             if prev_tokens_cpu is not None and stride > 0 and plen > 0:
@@ -1430,11 +1717,11 @@ class MuseSuffixLookup:
                     base = i * stride
                     st.append_tokens(prev_tokens_cpu[base : base + n_app])
 
-            st = self._states.get(rid)
+            st = self._states.get(ck)
             if st is None:
                 al, ml, cont, cd, streak = 0, 0, [], 0, 0
             else:
-                self._states.move_to_end(rid)
+                self._states.move_to_end(ck)
                 aligned = (anc == -1) or (len(st.tokens) > 0 and st.tokens[-1] == anc)
                 if aligned:
                     ml, cont, cd, streak = self.match(

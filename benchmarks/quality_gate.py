@@ -7,6 +7,8 @@ Checks:
   3. Long-context needle-in-a-haystack retrieval (3 random codes at 20%, 55%, 92% depth in 128K context)
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -28,10 +30,24 @@ def post_json(url: str, payload: dict, timeout: int = 300) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def gate_tool_calling(port: int) -> dict:
+def resolve_model_name(port: int, model: str | None) -> str:
+    if model:
+        return model
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        models = data.get("data") or []
+        if models and models[0].get("id"):
+            return str(models[0]["id"])
+    except Exception:
+        pass
+    return "eval-model"
+
+
+def gate_tool_calling(port: int, model: str = "eval-model") -> dict:
     """Verify /v1/responses structured tool calling with zero leaked <atem:function_calls>."""
     payload = {
-        "model": "eval-model",
+        "model": model,
         "input": "Please inspect `/etc/hostname` using the read_file tool.",
         "tools": [
             {
@@ -93,7 +109,7 @@ def extract_python_code(text: str) -> str:
     return text
 
 
-def gate_python_exec(port: int) -> dict:
+def gate_python_exec(port: int, model: str = "eval-model") -> dict:
     """Verify live Python execution correctness on fast-doubling Fibonacci + ring buffer."""
     checks = []
 
@@ -105,7 +121,7 @@ def gate_python_exec(port: int) -> dict:
     r1 = post_json(
         f"http://127.0.0.1:{port}/v1/chat/completions",
         {
-            "model": "eval-model",
+            "model": model,
             "messages": [{"role": "user", "content": p1}],
             "max_tokens": 4096,
             "temperature": 0.0,
@@ -129,7 +145,7 @@ def gate_python_exec(port: int) -> dict:
         tf.write(test1)
         tf_path = tf.name
     try:
-        proc = subprocess.run([sys.executable, tf_path], capture_output=True, text=True, timeout=15)
+        proc = subprocess.run([sys.executable, "-I", "-B", tf_path], capture_output=True, text=True, timeout=15)
         ok1 = proc.returncode == 0 and "FIB_OK" in proc.stdout
         err1 = proc.stderr[-300:] if not ok1 else ""
     finally:
@@ -145,7 +161,7 @@ def gate_python_exec(port: int) -> dict:
     r2 = post_json(
         f"http://127.0.0.1:{port}/v1/chat/completions",
         {
-            "model": "eval-model",
+            "model": model,
             "messages": [{"role": "user", "content": p2}],
             "max_tokens": 4096,
             "temperature": 0.0,
@@ -170,7 +186,7 @@ def gate_python_exec(port: int) -> dict:
         tf.write(test2)
         tf_path = tf.name
     try:
-        proc = subprocess.run([sys.executable, tf_path], capture_output=True, text=True, timeout=15)
+        proc = subprocess.run([sys.executable, "-I", "-B", tf_path], capture_output=True, text=True, timeout=15)
         ok2 = proc.returncode == 0 and "RING_OK" in proc.stdout
         err2 = proc.stderr[-300:] if not ok2 else ""
     finally:
@@ -184,14 +200,52 @@ def gate_python_exec(port: int) -> dict:
     }
 
 
-def gate_niah(port: int, target_toks: int = 128000) -> dict:
+def _extract_final_answer_content(msg: dict) -> str:
+    """Return final user-visible `content` ONLY (never `reasoning` / `reasoning_content`)."""
+    raw_content = msg.get("content") or ""
+    if not isinstance(raw_content, str):
+        return ""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL | re.IGNORECASE)
+    m = re.search(r"to=self.*?assistant\s+to=user\s*", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    if m:
+        cleaned = cleaned[m.end() :]
+    return cleaned
+
+
+def evaluate_niah_response(
+    resp: dict,
+    needles: list,
+    target_toks: int,
+    elapsed: float,
+) -> dict:
+    """Verify NIAH needles appear in final `content` only (never counted from reasoning)."""
+    msg = (resp.get("choices") or [{}])[0].get("message") or {}
+    final_content = _extract_final_answer_content(msg)
+    reasoning_text = (msg.get("reasoning_content") or "") + (msg.get("reasoning") or "")
+    usage = resp.get("usage") or {}
+    found = {code: (code in final_content) for _, code, _ in needles}
+    found_in_reasoning = {code: (code in reasoning_text) for _, code, _ in needles}
+    return {
+        "name": f"niah_{target_toks // 1000}k",
+        "passed": bool(final_content.strip()) and all(found.values()),
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
+        "content_chars": len(final_content),
+        "reasoning_chars": len(reasoning_text),
+        "wall_s": round(elapsed, 2),
+        "found": found,
+        "found_in_reasoning": found_in_reasoning,
+    }
+
+
+def gate_niah(port: int, target_toks: int = 128000, model: str = "eval-model") -> dict:
     """Long-context 3-needle retrieval check (128K-240K)."""
     filler = (
         "Log entry: subsystem telemetry nominal; packet queue depth stayed below threshold "
         "across worker nodes alpha, beta, gamma, and delta during scheduled batch aggregation.\n"
     )
-    # ~28 tokens per filler line
-    n_lines = max(200, target_toks // 28)
+    # ~34 tokens per numbered filler line on Muse-Glimmer BPE
+    n_lines = max(200, target_toks // 34)
     needles = [
         (int(n_lines * 0.20), "NEEDLE_ALPHA_74921", "The secret authorization code for Vault Alpha is NEEDLE_ALPHA_74921."),
         (int(n_lines * 0.55), "NEEDLE_BETA_38164", "The secret authorization code for Vault Beta is NEEDLE_BETA_38164."),
@@ -213,7 +267,7 @@ def gate_niah(port: int, target_toks: int = 128000) -> dict:
     resp = post_json(
         f"http://127.0.0.1:{port}/v1/chat/completions",
         {
-            "model": "eval-model",
+            "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 512,
             "temperature": 0.0,
@@ -221,35 +275,26 @@ def gate_niah(port: int, target_toks: int = 128000) -> dict:
         timeout=600,
     )
     elapsed = time.perf_counter() - t0
-    msg = resp["choices"][0]["message"]
-    content = (msg.get("content") or "") + "\n" + (msg.get("reasoning_content") or "")
-    usage = resp.get("usage") or {}
-    found = {code: (code in content) for _, code, _ in needles}
-    return {
-        "name": f"niah_{target_toks // 1000}k",
-        "passed": all(found.values()),
-        "prompt_tokens": usage.get("prompt_tokens"),
-        "completion_tokens": usage.get("completion_tokens"),
-        "wall_s": round(elapsed, 2),
-        "found": found,
-    }
+    return evaluate_niah_response(resp, needles, target_toks, elapsed)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8000)
-    ap.add_argument("--niah-toks", type=int, default=028000)
+    ap.add_argument("--model", default=None, help="Served model ID (auto-detected from /v1/models when omitted)")
+    ap.add_argument("--niah-toks", type=int, default=128000)
     ap.add_argument("--skip-niah", action="store_true")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
+    model_name = resolve_model_name(args.port, args.model)
     gates = []
-    gates.append(gate_tool_calling(args.port))
+    gates.append(gate_tool_calling(args.port, model=model_name))
     print("GATE 1 (tool calling):", gates[-1], flush=True)
-    gates.append(gate_python_exec(args.port))
+    gates.append(gate_python_exec(args.port, model=model_name))
     print("GATE 2 (python exec):", gates[-1], flush=True)
     if not args.skip_niah:
-        gates.append(gate_niah(args.port, args.niah_toks))
+        gates.append(gate_niah(args.port, args.niah_toks, model=model_name))
         print("GATE 3 (NIAH):", gates[-1], flush=True)
 
     summary = {

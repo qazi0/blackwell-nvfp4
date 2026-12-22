@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import logging
 import os
+import statistics
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -45,10 +47,15 @@ from sglang.srt.speculative.eagle_utils import eagle_prepare_for_verify
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
 from sglang.srt.speculative.muse_kv_compact import TargetKVCompactor
 from sglang.srt.speculative.muse_suffix_lookup import MuseSuffixLookup, mode_to_id
-from sglang.srt.speculative.muse_tree_extractor import MuseTreeBuilder
+from sglang.srt.speculative.muse_tree_extractor import (
+    MuseTreeBuilder,
+    pack_local_tree_mask_into,
+)
 from sglang.srt.speculative.muse_tree_graph_runner import (
+    MuseDirectMaskVerifyInput,
     MuseLinearStage0CudaGraphRunner,
     MuseTreeDecodeCudaGraphRunner,
+    install_primary_k16_sync_free_plan,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,7 +70,22 @@ class MuseHybridSpecController:
         self.stage0_suffix = os.environ.get("MUSE_TURBO_STAGE0_SUFFIX", "1") == "1"
         self.stage1_tree = os.environ.get("MUSE_TURBO_STAGE1_TREE", "1") == "1"
         self.tier_c_k128 = os.environ.get("MUSE_TURBO_TIER_C_K128", "1") == "1"
-        self.tree_v = int(os.environ.get("MUSE_TURBO_TREE_V", "32"))
+        self.tree_v = int(
+            os.environ.get("MUSE_HYBRID_TREE_V")
+            or os.environ.get("MUSE_TURBO_TREE_V", "64")
+        )
+        # At long context (>=16K), stock K=16 linear DFlash-2 uses 1 FlashInfer Q-tile
+        # pass over the 233K KV cache (vs 2-4x for V=32/64) at 0 MB extra VRAM, while
+        # Stage-0 256K C++ suffix still fires K=64/128/256/512 on codebase edits.
+        self.long_ctx_linear_k16 = (
+            os.environ.get("MUSE_HYBRID_LONG_CTX_LINEAR_K16", "1") == "1"
+        )
+        self.long_ctx_thresh = int(
+            os.environ.get("MUSE_HYBRID_LONG_CTX_THRESH", "16384")
+        )
+        self.direct_tree_mask = (
+            os.environ.get("MUSE_TURBO_DIRECT_TREE_MASK", "1") == "1"
+        )
         self.mega_k = int(os.environ.get("MUSE_TURBO_MAX_VERIFY_TOKENS", "512"))
         self.max_bs = int(os.environ.get("MUSE_TURBO_HYBRID_MAX_BS", "2"))
         self.greedy_tau = float(os.environ.get("MUSE_TURBO_TREE_TAU", "0.65"))
@@ -78,11 +100,63 @@ class MuseHybridSpecController:
             )
         )
 
-        self.suffix_lookup = MuseSuffixLookup() if self.stage0_suffix else None
+        self.suffix_max_prompt = int(
+            os.environ.get("MUSE_TURBO_SUFFIX_MAX_PROMPT", "262144")
+        )
+        self.suffix_lookup = (
+            MuseSuffixLookup(max_prompt_index_tokens=self.suffix_max_prompt)
+            if self.stage0_suffix
+            else None
+        )
+        self._shadow_seeder = None
+        if self.suffix_lookup is not None:
+            try:
+                from blackwell_nvfp4.ops.suffix_shadow import (
+                    AsyncShadowSeeder,
+                    load_shadow_profile,
+                    shadow_enabled,
+                )
+
+                if shadow_enabled():
+                    s_args = getattr(worker, "server_args", None) or getattr(
+                        getattr(worker, "target_worker", None), "server_args", None
+                    )
+                    tok_src = (
+                        getattr(s_args, "tokenizer_path", None)
+                        or getattr(s_args, "model_path", None)
+                    )
+                    if tok_src is None:
+                        mc = getattr(
+                            getattr(
+                                getattr(worker, "target_worker", None),
+                                "model_runner",
+                                None,
+                            ),
+                            "model_config",
+                            None,
+                        )
+                        tok_src = getattr(mc, "path", None)
+                    prof = load_shadow_profile(tok_src, trust_remote_code=True)
+                    if prof is not None:
+                        self.suffix_lookup.configure_markers_from_profile(prof)
+                        self._shadow_seeder = AsyncShadowSeeder(
+                            prof, max_prompt_tokens=self.suffix_max_prompt
+                        )
+            except Exception as exc:
+                logger.warning(
+                    "MuseHybridSpecController shadow seeder disabled: %s", exc
+                )
         self.tree_builder: Optional[MuseTreeBuilder] = None
         self.tree_graph_runner: Optional[MuseTreeDecodeCudaGraphRunner] = None
+        self._primary_replay_prefix_lens_cpu: Optional[torch.Tensor] = None
+        self._primary_sync_free_wrappers: int = 0
         self.linear_graph_runners: Dict[int, MuseLinearStage0CudaGraphRunner] = {}
         self.kv_compactor: Optional[TargetKVCompactor] = None
+        self._draft_block_deps = None
+        self._cached_embed_module = None
+        self._bs_arange = torch.arange(
+            self.max_bs, dtype=torch.int64, device=self.device
+        )
 
         # 2-slot rid-keyed pinned host staging ring for zero-stall overlap readback.
         self._stage_slot = 0
@@ -101,6 +175,9 @@ class MuseHybridSpecController:
         # rid -> (slot, row_idx, mode, match_len)
         self._prev_staged: Dict[str, Tuple[int, int, str, int]] = {}
         self._active_rids: set[str] = set()
+        self._prefill_pending: Dict[str, int] = {}
+        self._lifecycle_step: int = 0
+        self._prefill_orphan_ttl: int = 128
 
         # Preallocated tiny helper tensors
         self._arange_mega = torch.arange(
@@ -143,20 +220,60 @@ class MuseHybridSpecController:
         }
         self._linear_cg_hits: Dict[int, int] = {}
         self._linear_eager_hits: Dict[int, int] = {}
+        self._profile_steps = os.environ.get("MUSE_TURBO_PROFILE_STEPS", "0") == "1"
+        self._prof_last_t: Optional[float] = None
+        self._prof_ring: List[Tuple[Any, ...]] = []
+        self._prof_window = int(os.environ.get("MUSE_TURBO_PROFILE_WINDOW", "25"))
+        self._prof_events: List[Tuple[torch.cuda.Event, ...]] = (
+            [
+                tuple(torch.cuda.Event(enable_timing=True) for _ in range(8))
+                for _ in range(self._prof_window + 4)
+            ]
+            if self._profile_steps
+            else []
+        )
+        self._prof_ev_idx = 0
 
+        lm_head = getattr(worker, "_sampling_lm_head", None)
+        lm_head_w = getattr(lm_head, "weight", None)
+        lm_head_desc = (
+            f"{type(lm_head).__name__}(shape={tuple(lm_head_w.shape)},dtype={lm_head_w.dtype})"
+            if lm_head_w is not None
+            else str(type(lm_head).__name__)
+        )
+        draft_model = getattr(worker, "draft_model", None)
+        draft_lm = getattr(draft_model, "lm_head", None)
+        draft_lm_w = getattr(draft_lm, "weight", None)
+        draft_lm_desc = (
+            f"{type(draft_lm).__name__}(shape={tuple(draft_lm_w.shape)},dtype={draft_lm_w.dtype})"
+            if draft_lm_w is not None
+            else str(type(draft_lm).__name__)
+        )
         logger.info(
             "MuseHybridSpecController initialized: stage0=%s suffix_backend=%s "
-            "stage1_tree=%s tier_c_k128=%s V=%d mega_K=%d max_bs=%d tau=%.2f spine=%.2f",
+            "stage1_tree=%s tier_c_k128=%s V=%d long_k16=%s@%d direct_mask=%s mega_K=%d max_bs=%d tau=%.2f spine=%.2f "
+            "sampling_lm_head=%s draft_lm_head=%s profile=%s",
             self.stage0_suffix,
             self.suffix_lookup.backend_name if self.suffix_lookup is not None else "disabled",
             self.stage1_tree,
             self.tier_c_k128,
             self.tree_v,
+            self.long_ctx_linear_k16,
+            self.long_ctx_thresh,
+            self.direct_tree_mask,
             self.mega_k,
             self.max_bs,
             self.greedy_tau,
             self.spine_thresh,
+            lm_head_desc,
+            draft_lm_desc,
+            self._profile_steps,
         )
+
+    def set_primary_replay_prefix_lens_cpu(
+        self, prefix_lens_cpu: Optional[torch.Tensor]
+    ) -> None:
+        self._primary_replay_prefix_lens_cpu = prefix_lens_cpu
 
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool) -> None:
         self.tree_builder = MuseTreeBuilder(
@@ -186,6 +303,62 @@ class MuseHybridSpecController:
                 exc_info=True,
             )
             self.tree_graph_runner = None
+
+        if os.environ.get("MUSE_TURBO_FAST_VERIFY_PLAN", "1") == "1":
+            try:
+                self._primary_sync_free_wrappers = install_primary_k16_sync_free_plan(
+                    primary_runner,
+                    get_prefix_lens_cpu=lambda: self._primary_replay_prefix_lens_cpu,
+                )
+                logger.info(
+                    "MuseHybridSpecController primary K=%d sync-free verify wrappers hooked: %d",
+                    int(getattr(primary_runner, "captured_req_width", 0)),
+                    self._primary_sync_free_wrappers,
+                )
+            except Exception as e:
+                logger.warning("Primary K=16 sync-free plan hook skipped: %s", e)
+
+        if self.direct_tree_mask and self.tree_builder is not None:
+            # Pre-compile direct Triton mask packer for Global & SWA so first request pays 0 JIT latency.
+            try:
+                sw_sz = getattr(target_runner, "sliding_window_size", None)
+                V = self.tree_v
+                dummy_pl = torch.zeros((1,), dtype=torch.int64, device=self.device)
+                dummy_kvi = torch.tensor([0, V], dtype=torch.int32, device=self.device)
+                dummy_pi = torch.tensor(
+                    [0, (V * V + 7) // 8], dtype=torch.int32, device=self.device
+                )
+                dummy_out = torch.empty(
+                    ((V * V + 7) // 8 + 16,), dtype=torch.uint8, device=self.device
+                )
+                pack_local_tree_mask_into(
+                    local_mask=self.tree_builder.local_mask[:1],
+                    positions_2d=self.tree_builder.positions[:1],
+                    prefix_lens_gpu=dummy_pl,
+                    kv_indptr=dummy_kvi,
+                    packed_indptr=dummy_pi,
+                    output=dummy_out,
+                    batch_size=1,
+                    verify_width=V,
+                    max_kv_len=V,
+                    window_size=-1,
+                )
+                if sw_sz is not None and int(sw_sz) > 0:
+                    pack_local_tree_mask_into(
+                        local_mask=self.tree_builder.local_mask[:1],
+                        positions_2d=self.tree_builder.positions[:1],
+                        prefix_lens_gpu=dummy_pl,
+                        kv_indptr=dummy_kvi,
+                        packed_indptr=dummy_pi,
+                        output=dummy_out,
+                        batch_size=1,
+                        verify_width=V,
+                        max_kv_len=V,
+                        window_size=int(sw_sz),
+                    )
+                torch.cuda.synchronize(self.device)
+            except Exception as e:
+                logger.warning("Direct tree mask Triton warmup skipped: %s", e)
 
         if self.stage0_suffix:
             primary_max_tokens = int(getattr(primary_runner, "max_num_token", 0))
@@ -237,20 +410,74 @@ class MuseHybridSpecController:
             self.kv_compactor = TargetKVCompactor(pool)
         return self.kv_compactor
 
+    def _evict_request_state(self, rid: str) -> None:
+        if self._shadow_seeder is not None:
+            self._shadow_seeder.cancel(rid)
+        if self.suffix_lookup is not None:
+            self.suffix_lookup.erase(rid)
+        self._prev_staged.pop(rid, None)
+        self._prefill_pending.pop(rid, None)
+
+    def _reap_prefill_orphans(self, active_rids: set) -> None:
+        if not self._prefill_pending:
+            return
+        cutoff = self._lifecycle_step - self._prefill_orphan_ttl
+        stale = [
+            rid
+            for rid, step in self._prefill_pending.items()
+            if rid not in active_rids and rid not in self._active_rids and step < cutoff
+        ]
+        for rid in stale:
+            self._evict_request_state(rid)
+
+    def _submit_shadow_seed(self, rid: str, prompt_ids: Any) -> None:
+        seeder = self._shadow_seeder
+        lookup = self.suffix_lookup
+        if seeder is None or lookup is None:
+            return
+        req_key = lookup.get_req_key(rid)
+        if req_key is None:
+            return
+        ids_seq = (
+            prompt_ids.detach().to("cpu").view(-1).tolist()
+            if isinstance(prompt_ids, torch.Tensor)
+            else prompt_ids
+        )
+
+        def _on_ready(_rid: str, views: List[List[int]], _key: int = int(req_key)) -> None:
+            packed: List[int] = []
+            for idx, v in enumerate(views):
+                if idx > 0:
+                    packed.append(-1)
+                packed.extend(v)
+            if packed:
+                lookup.seed_shadow_for_key(_key, packed)
+
+        seeder.submit(rid, ids_seq, _on_ready)
+
     def on_prefill_before_publish(
         self, batch: ScheduleBatch, next_token_ids: torch.Tensor
     ) -> None:
+        if self._profile_steps and self._prof_ring:
+            self._prof_flush()
         if self.suffix_lookup is None or batch.forward_mode.is_idle():
             return
+        self._lifecycle_step += 1
         bs = len(batch.reqs)
+        cur_batch_rids = {req.rid for req in batch.reqs}
         for req in batch.reqs:
             if req is batch.chunked_req:
+                if req.rid in self._prefill_pending:
+                    self._prefill_pending[req.rid] = self._lifecycle_step
                 continue
             prompt_ids = req.origin_input_ids_unpadded
             if isinstance(prompt_ids, torch.Tensor):
                 self.suffix_lookup.seed_prompt_tensor(req.rid, prompt_ids)
             else:
                 self.suffix_lookup.seed_prompt(req.rid, prompt_ids)
+            self._prefill_pending[req.rid] = self._lifecycle_step
+            self._submit_shadow_seed(req.rid, prompt_ids)
+        self._reap_prefill_orphans(cur_batch_rids)
         if bs <= self.max_bs:
             slot = self._stage_slot
             self._stage_slot ^= 1
@@ -303,12 +530,15 @@ class MuseHybridSpecController:
         if self.suffix_lookup is None:
             return [False] * bs, [0] * bs, [[] for _ in range(bs)], [0] * bs, [0] * bs
 
+        self._lifecycle_step += 1
         cur_rids = {req.rid for req in batch.reqs}
+        for rid in cur_rids:
+            self._prefill_pending.pop(rid, None)
         departed = self._active_rids - cur_rids
         for rid in departed:
-            self.suffix_lookup.erase(rid)
-            self._prev_staged.pop(rid, None)
+            self._evict_request_state(rid)
         self._active_rids = cur_rids
+        self._reap_prefill_orphans(cur_rids)
 
         # Zero-copy native tensor fast path: pass already-allocated pinned CPU
         # tensors straight into torch.ops.blackwell_nvfp4.suffix_store_sync_and_match_batch
@@ -331,6 +561,7 @@ class MuseHybridSpecController:
                         self.suffix_lookup.seed_prompt_tensor(rid, prompt_ids)
                     else:
                         self.suffix_lookup.seed_prompt(rid, prompt_ids)
+                    self._submit_shadow_seed(rid, prompt_ids)
 
                 cur_out_len = len(req.output_ids)
                 if cur_out_len > meta.synced_output_len:
@@ -673,6 +904,7 @@ class MuseHybridSpecController:
         batch.seq_lens_sum = int(verify_host_seq_lens.sum().item())
         try:
             if linear_runner is not None:
+                linear_runner.set_replay_prefix_lens_cpu(prefix_lens_cpu)
                 target_runner.decode_cuda_graph_runner = linear_runner
             verify_forward_batch, _ = verify_input.prepare_for_verify(
                 batch, worker.target_worker, defer_metadata_init=False
@@ -684,6 +916,8 @@ class MuseHybridSpecController:
                 is_verify=True,
             )
         finally:
+            if linear_runner is not None:
+                linear_runner.set_replay_prefix_lens_cpu(None)
             target_runner.decode_cuda_graph_runner = orig_graph_runner
             batch.seq_lens_cpu = seq_lens_cpu_backup
             batch.seq_lens_sum = seq_lens_sum_backup
@@ -798,18 +1032,40 @@ class MuseHybridSpecController:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run the stock block_size=16 DFlash-2 draft CUDA graph and return
         (candidate_ids[bs, 15, 16], scores[bs, 15, 16, 16])."""
-        from sglang.srt.model_executor.forward_batch_info import (
+        if self._draft_block_deps is None:
+            from sglang.srt.model_executor.forward_batch_info import (
+                ForwardBatch,
+                enable_num_token_non_padded,
+            )
+            from sglang.srt.speculative.dflash_worker_v2 import (
+                _prepare_dflash_draft_block_unchecked,
+                _resolve_dflash_embedding_module,
+                _selector_lattice,
+                draft_tp_context,
+                unwrap_lora_layer,
+            )
+            from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+            self._draft_block_deps = (
+                ForwardBatch,
+                enable_num_token_non_padded,
+                _prepare_dflash_draft_block_unchecked,
+                _resolve_dflash_embedding_module,
+                _selector_lattice,
+                draft_tp_context,
+                unwrap_lora_layer,
+                SpeculativeAlgorithm,
+            )
+        (
             ForwardBatch,
             enable_num_token_non_padded,
-        )
-        from sglang.srt.speculative.dflash_worker_v2 import (
             _prepare_dflash_draft_block_unchecked,
             _resolve_dflash_embedding_module,
             _selector_lattice,
             draft_tp_context,
             unwrap_lora_layer,
-        )
-        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+            SpeculativeAlgorithm,
+        ) = self._draft_block_deps
 
         worker = self.worker
         bs = len(batch.seq_lens)
@@ -849,16 +1105,17 @@ class MuseHybridSpecController:
             )
             verify_out_cache_loc_2d.copy_(loc.view(bs, block_size))
 
-        target_model = worker.target_worker.model_runner.model
-        embed_module = unwrap_lora_layer(
-            _resolve_dflash_embedding_module(worker.draft_model, target_model)
-        )
         if worker._full_embed_gpu is not None:
             noise_embedding = torch.nn.functional.embedding(
                 block_ids, worker._full_embed_gpu
             )
         else:
-            noise_embedding = embed_module(block_ids)
+            if self._cached_embed_module is None:
+                target_model = worker.target_worker.model_runner.model
+                self._cached_embed_module = unwrap_lora_layer(
+                    _resolve_dflash_embedding_module(worker.draft_model, target_model)
+                )
+            noise_embedding = self._cached_embed_module(block_ids)
         if worker._noise_embed_scale != 1.0:
             noise_embedding = noise_embedding * worker._noise_embed_scale
         input_embeds = worker._condition_draft_embeds(
@@ -966,6 +1223,96 @@ class MuseHybridSpecController:
             )
         return candidate_ids, scores
 
+    def _prof_flush(self) -> None:
+        if not self._prof_ring:
+            return
+        torch.cuda.synchronize(self.device)
+        wall_rounds = []
+        wall_insides = []
+        suffix_ms = []
+        draft_ms = []
+        tree_ms = []
+        prep_ms = []
+        verify_ms = []
+        accept_ms = []
+        compact_ms = []
+        draftkv_ms = []
+        gpu_tot_ms = []
+        host_bubble_ms = []
+        taus = []
+        cg_hits = 0
+        modes_seen: Dict[str, int] = {}
+        last_plen = 0
+        for rec in self._prof_ring:
+            (
+                mode_tag,
+                plen,
+                wall_r,
+                wall_in,
+                suf_m,
+                cg_ok,
+                acc_len_t,
+                evs,
+            ) = rec
+            e0, e1, e2, e3, e4, e5, e6, e7 = evs
+            modes_seen[mode_tag] = modes_seen.get(mode_tag, 0) + 1
+            last_plen = plen
+            if cg_ok:
+                cg_hits += 1
+            d_ms = e0.elapsed_time(e1)
+            tr_ms = e1.elapsed_time(e2)
+            pr_ms = e2.elapsed_time(e3)
+            vr_ms = e3.elapsed_time(e4)
+            ac_ms = e4.elapsed_time(e5)
+            cm_ms = e5.elapsed_time(e6)
+            dk_ms = e6.elapsed_time(e7)
+            gt_ms = e0.elapsed_time(e7)
+            draft_ms.append(d_ms)
+            tree_ms.append(tr_ms)
+            prep_ms.append(pr_ms)
+            verify_ms.append(vr_ms)
+            accept_ms.append(ac_ms)
+            compact_ms.append(cm_ms)
+            draftkv_ms.append(dk_ms)
+            gpu_tot_ms.append(gt_ms)
+            wall_insides.append(wall_in)
+            suffix_ms.append(suf_m)
+            taus.append(float(acc_len_t.item()))
+            if wall_r is not None:
+                wall_rounds.append(wall_r)
+                host_bubble_ms.append(wall_r - gt_ms)
+        med = statistics.median
+        avg_tau = statistics.mean(taus)
+        med_wall = med(wall_rounds) if wall_rounds else med(gpu_tot_ms)
+        eff_tps = (avg_tau / max(med_wall * 1e-3, 1e-6)) if med_wall > 0 else 0.0
+        logger.info(
+            "[MUSE_STEP_PROF] n=%d plen~%d modes=%s cg=%d/%d avg_tau=%.3f eff_tps=%.1f | "
+            "wall_round=%.3fms wall_in=%.3fms gpu_tot=%.3fms host_bubble=%.3fms suffix=%.3fms | "
+            "draft=%.3fms tree=%.3fms prep=%.3fms verify=%.3fms accept=%.3fms compact=%.3fms draftkv=%.3fms",
+            len(self._prof_ring),
+            last_plen,
+            modes_seen,
+            cg_hits,
+            len(self._prof_ring),
+            avg_tau,
+            eff_tps,
+            med_wall,
+            med(wall_insides),
+            med(gpu_tot_ms),
+            med(host_bubble_ms) if host_bubble_ms else 0.0,
+            med(suffix_ms),
+            med(draft_ms),
+            med(tree_ms),
+            med(prep_ms),
+            med(verify_ms),
+            med(accept_ms),
+            med(compact_ms),
+            med(draftkv_ms),
+        )
+        self._prof_ring.clear()
+        self._prof_ev_idx = 0
+        self._prof_last_t = None
+
     def try_hybrid_decode(
         self,
         batch: ScheduleBatch,
@@ -987,15 +1334,27 @@ class MuseHybridSpecController:
         ):
             return None
 
+        prof = self._profile_steps
+        t_enter = time.perf_counter() if prof else 0.0
+        wall_round_ms = (
+            (t_enter - self._prof_last_t) * 1e3
+            if (prof and self._prof_last_t is not None)
+            else None
+        )
+        if prof:
+            self._prof_last_t = t_enter
+
         prefix_lens = batch.seq_lens
         prefix_lens_cpu, prefix_lens_sum = self._resolve_prefix_lens_cpu(
             batch, draft_input, prefix_lens
         )
 
         # Step 1: Sync Stage-0 suffix history and query longest matches.
+        t_suf0 = time.perf_counter() if prof else 0.0
         aligned, match_lens, conts, cooldowns, streaks = self._sync_and_query_suffix(
             batch
         )
+        suf_ms = (time.perf_counter() - t_suf0) * 1e3 if prof else 0.0
 
         # Step 2: Check bs==1 pure causal Stage-0 tiers (K=512, K=256, K=128, K=64).
         # Native FlashInfer causal path (custom_mask=None) skips both DFlash-2 draft
@@ -1100,7 +1459,30 @@ class MuseHybridSpecController:
             self._step_counters["fallback"] += 1
             return None
 
+        # At long context (>=16K) without a Stage-0 linear match, delegate to the
+        # sync-free primary K=16 linear DFlash-2 CUDA graph (1 Q-tile pass over the
+        # 233K KV cache vs 4 passes for V=64, at 0 MB extra VRAM). Stage-0 256K C++
+        # suffix remains live via stage_decode_before_publish and immediately triggers
+        # K=64/128/256/512 when a codebase edit matches.
+        if (
+            not all_tier_a
+            and self.long_ctx_linear_k16
+            and bs == 1
+            and int(prefix_lens_cpu[0].item()) >= self.long_ctx_thresh
+        ):
+            self._step_counters["fallback"] += 1
+            return None
+
         V = self.tree_v
+        active_builder = self.tree_builder
+        active_runner = self.tree_graph_runner
+        active_graft_max = min(self.hybrid_graft_max, max(1, V // 2))
+        prof_evs = None
+        if prof:
+            prof_evs = self._prof_events[self._prof_ev_idx]
+            self._prof_ev_idx += 1
+            prof_evs[0].record()
+
         if all_tier_a:
             # Pure Stage-0 causal chain of length V=64 (skip DFlash-2 draft completely!).
             suffix_chains = []
@@ -1135,7 +1517,7 @@ class MuseHybridSpecController:
                     and match_lens[i] >= 3
                     and len(conts[i]) >= 1
                 ):
-                    graft = conts[i][: self.hybrid_graft_max]
+                    graft = conts[i][:active_graft_max]
                     if isinstance(graft, torch.Tensor):
                         graft = graft.tolist()
                     suffix_chains.append(graft)
@@ -1161,6 +1543,8 @@ class MuseHybridSpecController:
             )
 
         # Step 4: Per-row calibration temperature and greedy spine threshold.
+        if prof_evs is not None:
+            prof_evs[1].record()
         taus: List[float] = []
         spine_thresholds: List[float] = []
         all_greedy = bool(batch.sampling_info.facts.all_greedy)
@@ -1173,7 +1557,16 @@ class MuseHybridSpecController:
                 taus.append(max(0.75, temp))
                 spine_thresholds.append(0.0)
 
-        # Step 5: Build V=64 prefix tree + custom_mask on GPU in ~20 us.
+        use_direct_mask = (
+            self.direct_tree_mask
+            and active_runner is not None
+            and active_runner.supports_direct_mask(bs)
+            and not batch.forward_mode.is_idle()
+            and bool(getattr(batch, "can_run_decode_cuda_graph", True))
+        )
+        prefix_lens_cpu_list = prefix_lens_cpu.tolist()
+
+        # Step 5: Build V-node prefix tree on GPU in ~20 us (skip flat bool mask when direct-packing).
         (
             verify_input_ids,
             verify_positions,
@@ -1181,18 +1574,21 @@ class MuseHybridSpecController:
             retrieve_next_token,
             retrieve_next_sibling,
             custom_mask,
-        ) = self.tree_builder.build(
+        ) = active_builder.build(
             anchor_ids=draft_input.bonus_tokens[:bs],
             prefix_lens=prefix_lens,
-            prefix_lens_cpu=prefix_lens_cpu.tolist(),
+            prefix_lens_cpu=prefix_lens_cpu_list,
             candidate_ids=candidate_ids,
             scores=scores,
             suffix_chains=suffix_chains,
             taus=taus,
             spine_thresholds=spine_thresholds,
+            expand_mask=not use_direct_mask,
         )
 
-        # Step 6: Allocate V=64 verify KV slots and run unified V=64 CUDA graph!
+        # Step 6: Allocate V verify KV slots and run unified V CUDA graph!
+        if prof_evs is not None:
+            prof_evs[2].record()
         verify_out_cache_loc = assign_extend_cache_locs_func(
             req_pool_indices=batch.req_pool_indices,
             req_to_token=worker.model_runner.req_to_token_pool.req_to_token,
@@ -1209,7 +1605,8 @@ class MuseHybridSpecController:
             write_virtual=verify_out_cache_loc,
             read_extent=V,
         )
-        eagle_verify_input = EagleVerifyInput(
+        verify_cls = MuseDirectMaskVerifyInput if use_direct_mask else EagleVerifyInput
+        eagle_verify_input = verify_cls(
             draft_token=verify_input_ids,
             custom_mask=custom_mask,
             positions=verify_positions,
@@ -1226,6 +1623,20 @@ class MuseHybridSpecController:
             prepared_out_cache_loc=verify_out_cache_loc,
             iteration_ids=verify_iteration_ids,
         )
+        direct_ctx = None
+        if use_direct_mask:
+            p_gpu_i64 = prefix_lens[:bs].to(torch.int64)
+            eagle_verify_input.attach_direct_mask(
+                runner=active_runner,
+                builder=active_builder,
+                prefix_lens_gpu=p_gpu_i64,
+                prefix_lens_cpu=prefix_lens_cpu_list,
+            )
+            direct_ctx = (
+                active_builder.local_mask[:bs],
+                active_builder.positions[:bs],
+                p_gpu_i64,
+            )
 
         verify = worker.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.tree(eagle_verify_input, full_mask=True)
@@ -1242,20 +1653,32 @@ class MuseHybridSpecController:
             batch.seq_lens_cpu = prefix_lens_cpu
             batch.seq_lens_sum = prefix_lens_sum
             batch.spec_info = eagle_verify_input
-            if self.tree_graph_runner is not None:
-                target_runner.decode_cuda_graph_runner = self.tree_graph_runner
+            if active_runner is not None:
+                active_runner.set_replay_prefix_lens_cpu(
+                    prefix_lens_cpu, direct_mask_ctx=direct_ctx
+                )
+                target_runner.decode_cuda_graph_runner = active_runner
             verify_forward_batch, _ = eagle_prepare_for_verify(
                 eagle_verify_input,
                 worker.model_runner.req_to_token_pool,
                 batch,
                 worker.target_worker,
             )
+            if active_runner is not None:
+                # Clear before forward_batch_generation so any eager fallback expands full custom_mask.
+                active_runner.set_replay_prefix_lens_cpu(None, direct_mask_ctx=None)
+            if prof_evs is not None:
+                prof_evs[3].record()
             target_out = worker.target_worker.forward_batch_generation(
                 batch=None,
                 forward_batch=verify_forward_batch,
                 is_verify=True,
             )
+            if prof_evs is not None:
+                prof_evs[4].record()
         finally:
+            if active_runner is not None:
+                active_runner.set_replay_prefix_lens_cpu(None, direct_mask_ctx=None)
             target_runner.decode_cuda_graph_runner = orig_graph_runner
             batch.seq_lens_cpu = seq_lens_cpu_backup
             batch.seq_lens_sum = seq_lens_sum_backup
@@ -1296,12 +1719,12 @@ class MuseHybridSpecController:
         # accept_index[b, k] is global node index in [0, bs*V), or -1 for k >= accept_lens[b].
         out_tokens_2d = predict[accept_index.clamp(min=0)].to(torch.int64)
         last_col = (accept_lens - 1).clamp(min=0).to(torch.int64)
-        bonus_tokens = out_tokens_2d[
-            torch.arange(bs, device=self.device), last_col
-        ]
+        bonus_tokens = out_tokens_2d[self._bs_arange[:bs], last_col]
         new_seq_lens = prefix_lens + accept_lens.to(prefix_lens.dtype)
 
         # Step 7: Race-free target KV compaction (skipped automatically on linear Tier A).
+        if prof_evs is not None:
+            prof_evs[5].record()
         if not is_linear_chain:
             self._ensure_kv_compactor().compact(
                 out_cache_loc=verify_out_cache_loc,
@@ -1310,6 +1733,8 @@ class MuseHybridSpecController:
                 verify_width=V,
                 is_linear_chain=False,
             )
+        if prof_evs is not None:
+            prof_evs[6].record()
 
         # Step 8: Stage pinned D2H right before on_publish (0 us extra GPU stall).
         self.stage_decode_before_publish(
@@ -1332,6 +1757,24 @@ class MuseHybridSpecController:
             commit_width=max_tree_depth,
         )
         logits_output.hidden_states = None
+
+        if prof_evs is not None:
+            prof_evs[7].record()
+            wall_in_ms = (time.perf_counter() - t_enter) * 1e3
+            self._prof_ring.append(
+                (
+                    modes[0] if modes else "unknown",
+                    int(prefix_lens_cpu[0].item()),
+                    wall_round_ms,
+                    wall_in_ms,
+                    suf_ms,
+                    bool(target_out.can_run_cuda_graph),
+                    accept_lens[0].detach().clone(),
+                    prof_evs,
+                )
+            )
+            if len(self._prof_ring) >= self._prof_window:
+                self._prof_flush()
 
         next_draft_input = worker._make_next_draft_input_decode(
             bonus_tokens=bonus_tokens,

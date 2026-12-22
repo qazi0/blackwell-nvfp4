@@ -1,0 +1,288 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-22T12:21:17Z",
+  "host": {
+    "platform": "macOS-26.6.2-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_model": "Apple M5 Pro",
+    "python_version": "3.12.13",
+    "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+    "compiler_flags": [
+      "-O3",
+      "-std=c++20",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-shared",
+      "-fPIC"
+    ]
+  },
+  "source_provenance": {
+    "suffix_matcher_cpp_sha256": "6b2dd1e55dcd653beb1ea2ed7f4ad810fa9d442ef8027ff795bc1ef2d9e75773",
+    "suffix_matcher_hpp_sha256": "77c7217fc99df7443d97187d404c40421798732971f6e93960046aab4ba09255",
+    "suffix_shadow_py_sha256": "b4dda3482e3667b6ffa1bfe1ccbcd86c97bc35f3dc3876648141ad0575fcd8fb"
+  },
+  "cpp_matcher_benchmarks": {
+    "seed_latency": {
+      "64k": {
+        "prompt_tokens": 65536,
+        "cpp_seed_cold_ms": 0.707,
+        "cpp_seed_median_ms": 0.584,
+        "cpp_seed_min_ms": 0.537,
+        "python_seed_median_ms": 21.835,
+        "speedup_vs_python_x": 37.37
+      },
+      "256k": {
+        "prompt_tokens": 262144,
+        "cpp_seed_cold_ms": 1.963,
+        "cpp_seed_median_ms": 2.085,
+        "cpp_seed_min_ms": 1.933,
+        "python_seed_median_ms": 87.79,
+        "speedup_vs_python_x": 42.11
+      }
+    },
+    "raw_sync_and_match_batch": {
+      "steps": 50000,
+      "batches": 50,
+      "prompt_tokens": 16384,
+      "median_us_per_step": 0.847,
+      "p95_us_per_step": 0.99,
+      "mean_us_per_step": 0.865
+    },
+    "shadow_4x16k_append_match": {
+      "steps": 5000,
+      "shadow_arenas": 4,
+      "tokens_per_arena": 16384,
+      "shadow_index_4x16k_ms": 0.738,
+      "median_us_per_step": 2.896,
+      "p95_us_per_step": 3.478,
+      "mean_us_per_step": 3.06
+    },
+    "zero_copy_16k_repetitive": {
+      "steps": 2000,
+      "prompt_tokens": 16384,
+      "python_us_per_step": 5.708,
+      "cpp_zero_copy_us_per_step": 1.378,
+      "speedup_vs_python_x": 4.14
+    }
+  },
+  "bpe_shadow_hit_rate_benchmarks": {
+    "source_file": "src/telemetry_router.py (bench_hybrid_spec.MODULE_ROUTER)",
+    "source_chars": 6708,
+    "source_lines": 200,
+    "source_sha256": "679cfabbd740866bf1695839028e353d58afc79bbe81c9aea76e389b18c775d3",
+    "target_slice_lines": "11..90 (80 lines)",
+    "tokenizers": {
+      "qwen3_bpe_151k": {
+        "label": "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit (Qwen3 151K byte-level BPE)",
+        "is_fast": true,
+        "vocab_size": 151676,
+        "raw_prompt_tokens": 1582,
+        "shadow_view_count": 4,
+        "shadow_encode_ms": 3.66,
+        "marker_counts": {
+          "json_open": 2,
+          "dividers": 2,
+          "newlines": 2179,
+          "newline_pairs": 1
+        },
+        "json_edit_file_trigram": {
+          "raw_only": {
+            "hits": 410,
+            "total_positions": 731,
+            "hit_rate_pct": 56.09
+          },
+          "raw_plus_shadow": {
+            "hits": 708,
+            "total_positions": 731,
+            "hit_rate_pct": 96.85
+          },
+          "recovery_delta_pp": 40.76
+        },
+        "json_edit_file_cpp_next_token": {
+          "raw_only": {
+            "total_positions": 731,
+            "matched_positions": 496,
+            "exact_next_token_hits": 375,
+            "exact_next_token_pct": 51.3
+          },
+          "raw_plus_shadow": {
+            "total_positions": 731,
+            "matched_positions": 708,
+            "exact_next_token_hits": 706,
+            "exact_next_token_pct": 96.58
+          },
+          "recovery_delta_pp": 45.28
+        },
+        "unified_diff_trigram": {
+          "raw_only": {
+            "hits": 494,
+            "total_positions": 785,
+            "hit_rate_pct": 62.93
+          },
+          "raw_plus_shadow": {
+            "hits": 711,
+            "total_positions": 785,
+            "hit_rate_pct": 90.57
+          },
+          "recovery_delta_pp": 27.64
+        },
+        "unified_diff_cpp_next_token": {
+          "raw_only": {
+            "total_positions": 785,
+            "matched_positions": 553,
+            "exact_next_token_hits": 438,
+            "exact_next_token_pct": 55.8
+          },
+          "raw_plus_shadow": {
+            "total_positions": 785,
+            "matched_positions": 733,
+            "exact_next_token_hits": 678,
+            "exact_next_token_pct": 86.37
+          },
+          "recovery_delta_pp": 30.57
+        }
+      },
+      "llama3_bpe_128k": {
+        "label": "unsloth/Llama-3.2-1B (Llama-3 128K byte-level BPE)",
+        "is_fast": true,
+        "vocab_size": 128256,
+        "raw_prompt_tokens": 1561,
+        "shadow_view_count": 4,
+        "shadow_encode_ms": 2.85,
+        "marker_counts": {
+          "json_open": 2,
+          "dividers": 2,
+          "newlines": 2256,
+          "newline_pairs": 1
+        },
+        "json_edit_file_trigram": {
+          "raw_only": {
+            "hits": 397,
+            "total_positions": 718,
+            "hit_rate_pct": 55.29
+          },
+          "raw_plus_shadow": {
+            "hits": 695,
+            "total_positions": 718,
+            "hit_rate_pct": 96.8
+          },
+          "recovery_delta_pp": 41.51
+        },
+        "json_edit_file_cpp_next_token": {
+          "raw_only": {
+            "total_positions": 718,
+            "matched_positions": 481,
+            "exact_next_token_hits": 361,
+            "exact_next_token_pct": 50.28
+          },
+          "raw_plus_shadow": {
+            "total_positions": 718,
+            "matched_positions": 695,
+            "exact_next_token_hits": 693,
+            "exact_next_token_pct": 96.52
+          },
+          "recovery_delta_pp": 46.24
+        },
+        "unified_diff_trigram": {
+          "raw_only": {
+            "hits": 480,
+            "total_positions": 767,
+            "hit_rate_pct": 62.58
+          },
+          "raw_plus_shadow": {
+            "hits": 697,
+            "total_positions": 767,
+            "hit_rate_pct": 90.87
+          },
+          "recovery_delta_pp": 28.29
+        },
+        "unified_diff_cpp_next_token": {
+          "raw_only": {
+            "total_positions": 767,
+            "matched_positions": 537,
+            "exact_next_token_hits": 422,
+            "exact_next_token_pct": 55.02
+          },
+          "raw_plus_shadow": {
+            "total_positions": 767,
+            "matched_positions": 717,
+            "exact_next_token_hits": 662,
+            "exact_next_token_pct": 86.31
+          },
+          "recovery_delta_pp": 31.29
+        }
+      },
+      "smollm2_bpe_49k": {
+        "label": "HuggingFaceTB/SmolLM2-135M (49K byte-level BPE)",
+        "is_fast": true,
+        "vocab_size": 49152,
+        "raw_prompt_tokens": 1853,
+        "shadow_view_count": 4,
+        "shadow_encode_ms": 2.71,
+        "marker_counts": {
+          "json_open": 2,
+          "dividers": 3,
+          "newlines": 10,
+          "newline_pairs": 1
+        },
+        "json_edit_file_trigram": {
+          "raw_only": {
+            "hits": 480,
+            "total_positions": 890,
+            "hit_rate_pct": 53.93
+          },
+          "raw_plus_shadow": {
+            "hits": 863,
+            "total_positions": 890,
+            "hit_rate_pct": 96.97
+          },
+          "recovery_delta_pp": 43.04
+        },
+        "json_edit_file_cpp_next_token": {
+          "raw_only": {
+            "total_positions": 890,
+            "matched_positions": 634,
+            "exact_next_token_hits": 476,
+            "exact_next_token_pct": 53.48
+          },
+          "raw_plus_shadow": {
+            "total_positions": 890,
+            "matched_positions": 863,
+            "exact_next_token_hits": 829,
+            "exact_next_token_pct": 93.15
+          },
+          "recovery_delta_pp": 39.67
+        },
+        "unified_diff_trigram": {
+          "raw_only": {
+            "hits": 584,
+            "total_positions": 905,
+            "hit_rate_pct": 64.53
+          },
+          "raw_plus_shadow": {
+            "hits": 827,
+            "total_positions": 905,
+            "hit_rate_pct": 91.38
+          },
+          "recovery_delta_pp": 26.85
+        },
+        "unified_diff_cpp_next_token": {
+          "raw_only": {
+            "total_positions": 905,
+            "matched_positions": 657,
+            "exact_next_token_hits": 531,
+            "exact_next_token_pct": 58.67
+          },
+          "raw_plus_shadow": {
+            "total_positions": 905,
+            "matched_positions": 847,
+            "exact_next_token_hits": 789,
+            "exact_next_token_pct": 87.18
+          },
+          "recovery_delta_pp": 28.51
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,272 @@
+{
+  "schema_version": "track5a_universal_suffix_v1",
+  "model": "AxionML/Qwen3.5-9B-NVFP4",
+  "engine": "sglang",
+  "long_ctx_k": 224,
+  "config_notes": "SGLang flashinfer_cutedsl, --context-length 245760, --disable-radix-cache, K=64 vs K=64 at 221,164 prompt tokens.",
+  "comparisons": {
+    "stock_suffix_vs_stock_ar": {
+      "panels": {
+        "LONG_edit": {
+          "base_mean_tps": 100.12,
+          "cand_mean_tps": 86.37,
+          "mean_speedup_x": 0.863,
+          "base_weighted_tps": 100.12,
+          "cand_weighted_tps": 86.37,
+          "weighted_speedup_x": 0.863,
+          "exact_sha_matches": 1,
+          "total_prompts": 1,
+          "per_prompt": {
+            "long_224k_edit": {
+              "base_tps": 100.12,
+              "cand_tps": 86.37,
+              "speedup_x": 0.863,
+              "exact_sha_match": true,
+              "prefix_match_ratio": 1.0,
+              "base_ast": true,
+              "cand_ast": true,
+              "base_eos": true,
+              "cand_eos": true
+            }
+          }
+        }
+      },
+      "all_sha_match": true,
+      "fresh_regression": false
+    },
+    "blackwell_suffix_vs_stock_ar": {
+      "panels": {
+        "LONG_edit": {
+          "base_mean_tps": 100.12,
+          "cand_mean_tps": 1256.49,
+          "mean_speedup_x": 12.55,
+          "base_weighted_tps": 100.12,
+          "cand_weighted_tps": 1256.52,
+          "weighted_speedup_x": 12.55,
+          "exact_sha_matches": 1,
+          "total_prompts": 1,
+          "per_prompt": {
+            "long_224k_edit": {
+              "base_tps": 100.12,
+              "cand_tps": 1256.49,
+              "speedup_x": 12.55,
+              "exact_sha_match": true,
+              "prefix_match_ratio": 1.0,
+              "base_ast": true,
+              "cand_ast": true,
+              "base_eos": true,
+              "cand_eos": true
+            }
+          }
+        }
+      },
+      "all_sha_match": true,
+      "fresh_regression": false
+    },
+    "blackwell_suffix_vs_stock_suffix": {
+      "panels": {
+        "LONG_edit": {
+          "base_mean_tps": 86.37,
+          "cand_mean_tps": 1256.49,
+          "mean_speedup_x": 14.548,
+          "base_weighted_tps": 86.37,
+          "cand_weighted_tps": 1256.52,
+          "weighted_speedup_x": 14.548,
+          "exact_sha_matches": 1,
+          "total_prompts": 1,
+          "per_prompt": {
+            "long_224k_edit": {
+              "base_tps": 86.37,
+              "cand_tps": 1256.49,
+              "speedup_x": 14.548,
+              "exact_sha_match": true,
+              "prefix_match_ratio": 1.0,
+              "base_ast": true,
+              "cand_ast": true,
+              "base_eos": true,
+              "cand_eos": true
+            }
+          }
+        }
+      },
+      "all_sha_match": true,
+      "fresh_regression": false
+    }
+  },
+  "arms": {
+    "stock_ar": {
+      "label": "qwen3.5-9b_sglang_stock_ar_224k",
+      "model": "/model",
+      "port": 30000,
+      "timestamp": "2026-12-21T23:59:30Z",
+      "panels": {
+        "LONG_edit": {
+          "mean_decode_tps": 100.12,
+          "median_decode_tps": 100.12,
+          "min_decode_tps": 100.12,
+          "max_decode_tps": 100.12,
+          "weighted_decode_tps": 100.12,
+          "median_ttft_s": 15.592,
+          "ast_pass_count": 1,
+          "eos_reached_count": 1,
+          "echo_detected_count": 0,
+          "max_cached_tokens": 0,
+          "total_runs": 1,
+          "metrics_before": {},
+          "metrics_after": {},
+          "gpu": {
+            "power_mean_w": 448.49,
+            "power_limit_w": 600.0,
+            "pl_ok": true,
+            "vram_max_mib": 81775.0,
+            "sm_clock_median_mhz": 2381.0
+          },
+          "runs": [
+            {
+              "prompt_tokens": 221164,
+              "completion_tokens": 1712,
+              "cached_tokens": 0,
+              "cached_tokens_reported": false,
+              "chunks": 1711,
+              "finish_reason": "stop",
+              "ttft_s": 15.592,
+              "decode_s": 17.089,
+              "total_s": 32.6811,
+              "decode_tps": 100.12,
+              "e2e_tps": 52.39,
+              "text_sha256": "b8c7e485f1ec91644a445425a1484bb766e2bbdaa126e63d8c13657f8353a94c",
+              "content_sha256": "93a0a1fc43db016d3a543dca56d982b4906a8b6085905f95d3fb52208856613d",
+              "content_chars": 6758,
+              "reasoning_chars": 0,
+              "eos_reached": true,
+              "ast_ok": true,
+              "echo_detected": false,
+              "ast_lines": 201,
+              "ast_error": null,
+              "text": "\n<<<CONTENT>>>\n```python\n\"\"\"Asynchronous telemetry router with bounded queues, batching, and retry backoff.\"\"\"\n\nfrom __future__ import annotations\n\nimport asyncio\nimport hashlib\nimport json\nimport logging\nimport time\nfrom collections import deque\nfrom dataclasses import dataclass, field\nfrom typing import Callable, Deque, Dict, Iterable, List, Optional, Tuple\n\nlogger = logging.getLogger(\"telemetry.router\")\n\n\n@dataclass(slots=True)\nclass TelemetryEvent:\n    tenant_id: str\n    device_id: str\n    metric_name: str\n    timestamp_ms: int\n    value: float\n    tags: Dict[str, str] = field(default_factory=dict)\n\n    def routing_key(self) -> str:\n        raw = f\"{self.tenant_id}:{self.device_id}:{self.metric_name}\"\n        return hashlib.blake2b(raw.encode(\"utf-8\"), digest_size=8).hexdigest()\n\n    def to_wire_dict(self) -> Dict[str, object]:\n        return {\n            \"tenant\": self.tenant_id,\n            \"device\": self.device_id,\n            \"metric\": self.metric_name,\n            \"ts\": self.timestamp_ms,\n            \"val\": self.value,\n            \"tags\": dict(self.tags),\n        }\n\n\n@dataclass(slots=True)\nclass SinkConfig:\n    sink_id: str\n    endpoint: str\n    max_batch_size: int = 128\n    flush_interval_ms: int = 250\n    max_retries: int = 4\n    base_backoff_ms: int = 50\n    timeout_s: float = 5.0\n\n\nclass PartitionBuffer:\n    \"\"\"Maintains an ordered ring of events awaiting upstream delivery.\"\"\"\n\n    def __init__(self, partition_id: int, capacity: int = 4096) -> None:\n        self.partition_id = partition_id\n        self.capacity = capacity\n        self._items: Deque[TelemetryEvent] = deque()\n        self._dropped_count: int = 0\n        self._enqueued_count: int = 0\n        self._last_flush_ms: int = int(time.monotonic() * 1000)\n\n    @property\n    def depth(self) -> int:\n        return len(self._items)\n\n    @property\n    def dropped_count(self) -> int:\n        return self._dropped_count\n\n    def push(self, event: TelemetryEvent) -> bool:\n        if len(self._items) >= self.capacity:\n            self._items.popleft()\n            self._dropped_count += 1\n        self._items.append(event)\n        self._enqueued_count += 1\n        return True\n\n    def pop_batch(self, limit: int) -> List[TelemetryEvent]:\n        count = min(limit, len(self._items))\n        batch = [self._items.popleft() for _ in range(count)]\n        if batch:\n            self._last_flush_ms = int(time.monotonic() * 1000)\n        return batch\n\n    def ms_since_flush(self, now_ms: Optional[int] = None) -> int:\n        current = int(time.monotonic() * 1000) if now_ms is None else now_ms\n        return max(0, current - self._last_flush_ms)\n\n    def utilization(self) -> float:\n        if self.capacity <= 0:\n            return 0.0\n        return len(self._items) / self.capacity\n\n\nclass RetryPolicy:\n    \"\"\"Computes bounded exponential backoff delays for failed sink flushes.\"\"\"\n\n    def __init__(self, max_retries: int, base_backoff_ms: int, cap_ms: int = 10000) -> None:\n        self.max_retries = max_retries\n        self.base_backoff_ms = base_backoff_ms\n        self.cap_ms = cap_ms\n\n    def delay_s(self, attempt: int) -> float:\n        raw_ms = self.base_backoff_ms * (2 ** attempt)\n        clamped_ms = min(raw_ms, self.cap_ms)\n        return clamped_ms / 1000.0\n\n    def should_retry(self, attempt: int) -> bool:\n        return attempt < self.max_retries\n\n\nclass TelemetryRouter:\n    \"\"\"Routes events across N hash-sharded partitions and dispatches batches to sinks.\"\"\"\n\n    def __init__(\n        self,\n        num_partitions: int,\n        sink_config: SinkConfig,\n        transport: Callable[[str, bytes, float], bool],\n        partition_capacity: int = 4096,\n    ) -> None:\n        self.num_partitions = num_partitions\n        self.sink_config = sink_config\n        self.transport = transport\n        self.partitions = [\n            PartitionBuffer(partition_id=i, capacity=partition_capacity)\n            for i in range(num_partitions)\n        ]\n        self.retry_policy = RetryPolicy(\n            max_retries=sink_config.max_retries,\n            base_backoff_ms=sink_config.base_backoff_ms,\n        )\n        self._lock = asyncio.Lock()\n        self._sent_batches = 0\n        self._failed_batches = 0\n        self._sent_events = 0\n\n    def select_partition(self, event: TelemetryEvent) -> PartitionBuffer:\n        digest = int(event.routing_key(), 16)\n        return self.partitions[digest % self.num_partitions]\n\n    async def submit(self, events: Iterable[TelemetryEvent]) -> int:\n        accepted = 0\n        async with self._lock:\n            for ev in events:\n                buf = self.select_partition(ev)\n                if buf.push(ev):\n                    accepted += 1\n        return accepted\n\n    def encode_payload(self, batch: List[TelemetryEvent]) -> bytes:\n        envelope = {\n            \"sink\": self.sink_config.sink_id,\n            \"count\": len(batch),\n            \"events\": [ev.to_wire_dict() for ev in batch],\n        }\n        return json.dumps(envelope, separators=(\",\", \":\")).encode(\"utf-8\")\n\n    async def flush_partition(self, partition_id: int) -> Tuple[bool, int]:\n        buf = self.partitions[partition_id]\n        batch = buf.pop_batch(self.sink_config.max_batch_size)\n        if not batch:\n            return True, 0\n        payload = self.encode_payload(batch)\n        attempt = 0\n        while True:\n            ok = self.transport(\n                self.sink_config.endpoint,\n                payload,\n                self.sink_config.timeout_s,\n            )\n            if ok:\n                self._sent_batches += 1\n                self._sent_events += len(batch)\n                return True, len(batch)\n            if not self.retry_policy.should_retry(attempt):\n                self._failed_batches += 1\n                logger.error(\n                    \"Dropping batch of %d events on partition %d after %d retries\",\n                    len(batch),\n                    partition_id,\n                    attempt,\n                )\n                return False, len(batch)\n            await asyncio.sleep(self.retry_policy.delay_s(attempt))\n            attempt += 1\n\n    def stats(self) -> Dict[str, float]:\n        total_depth = sum(p.depth for p in self.partitions)\n        total_dropped = sum(p.dropped_count for p in self.partitions)\n        avg_util = sum(p.utilization() for p in self.partitions) / len(self.partitions)\n        return {\n            \"partitions\": float(len(self.partitions)),\n            \"queued_events\": float(total_depth),\n            \"dropped_events\": float(total_dropped),\n            \"sent_batches\": float(self._sent_batches),\n            \"failed_batches\": float(self._failed_batches),\n            \"sent_events\": float(self._sent_events),\n            \"avg_utilization\": avg_util,\n        }\n```",
+              "fix1_ok": true,
+              "fix2_ok": true,
+              "name": "long_224k_edit"
+            }
+          ]
+        }
+      }
+    },
+    "stock_suffix": {
+      "label": "qwen3.5-9b_sglang_stock_ngram_k64_224k",
+      "model": "/model",
+      "port": 30000,
+      "timestamp": "2026-12-22T00:03:41Z",
+      "panels": {
+        "LONG_edit": {
+          "mean_decode_tps": 86.37,
+          "median_decode_tps": 86.37,
+          "min_decode_tps": 86.37,
+          "max_decode_tps": 86.37,
+          "weighted_decode_tps": 86.37,
+          "median_ttft_s": 15.3416,
+          "ast_pass_count": 1,
+          "eos_reached_count": 1,
+          "echo_detected_count": 0,
+          "max_cached_tokens": 0,
+          "total_runs": 1,
+          "metrics_before": {},
+          "metrics_after": {},
+          "gpu": {
+            "power_mean_w": 504.07,
+            "power_limit_w": 600.0,
+            "pl_ok": true,
+            "vram_max_mib": 82303.0,
+            "sm_clock_median_mhz": 2400.0
+          },
+          "runs": [
+            {
+              "prompt_tokens": 221164,
+              "completion_tokens": 1712,
+              "cached_tokens": 0,
+              "cached_tokens_reported": false,
+              "chunks": 950,
+              "finish_reason": "stop",
+              "ttft_s": 15.3416,
+              "decode_s": 19.8092,
+              "total_s": 35.1508,
+              "decode_tps": 86.37,
+              "e2e_tps": 48.7,
+              "text_sha256": "b8c7e485f1ec91644a445425a1484bb766e2bbdaa126e63d8c13657f8353a94c",
+              "content_sha256": "93a0a1fc43db016d3a543dca56d982b4906a8b6085905f95d3fb52208856613d",
+              "content_chars": 6758,
+              "reasoning_chars": 0,
+              "eos_reached": true,
+              "ast_ok": true,
+              "echo_detected": false,
+              "ast_lines": 201,
+              "ast_error": null,
+              "text": "\n<<<CONTENT>>>\n```python\n\"\"\"Asynchronous telemetry router with bounded queues, batching, and retry backoff.\"\"\"\n\nfrom __future__ import annotations\n\nimport asyncio\nimport hashlib\nimport json\nimport logging\nimport time\nfrom collections import deque\nfrom dataclasses import dataclass, field\nfrom typing import Callable, Deque, Dict, Iterable, List, Optional, Tuple\n\nlogger = logging.getLogger(\"telemetry.router\")\n\n\n@dataclass(slots=True)\nclass TelemetryEvent:\n    tenant_id: str\n    device_id: str\n    metric_name: str\n    timestamp_ms: int\n    value: float\n    tags: Dict[str, str] = field(default_factory=dict)\n\n    def routing_key(self) -> str:\n        raw = f\"{self.tenant_id}:{self.device_id}:{self.metric_name}\"\n        return hashlib.blake2b(raw.encode(\"utf-8\"), digest_size=8).hexdigest()\n\n    def to_wire_dict(self) -> Dict[str, object]:\n        return {\n            \"tenant\": self.tenant_id,\n            \"device\": self.device_id,\n            \"metric\": self.metric_name,\n            \"ts\": self.timestamp_ms,\n            \"val\": self.value,\n            \"tags\": dict(self.tags),\n        }\n\n\n@dataclass(slots=True)\nclass SinkConfig:\n    sink_id: str\n    endpoint: str\n    max_batch_size: int = 128\n    flush_interval_ms: int = 250\n    max_retries: int = 4\n    base_backoff_ms: int = 50\n    timeout_s: float = 5.0\n\n\nclass PartitionBuffer:\n    \"\"\"Maintains an ordered ring of events awaiting upstream delivery.\"\"\"\n\n    def __init__(self, partition_id: int, capacity: int = 4096) -> None:\n        self.partition_id = partition_id\n        self.capacity = capacity\n        self._items: Deque[TelemetryEvent] = deque()\n        self._dropped_count: int = 0\n        self._enqueued_count: int = 0\n        self._last_flush_ms: int = int(time.monotonic() * 1000)\n\n    @property\n    def depth(self) -> int:\n        return len(self._items)\n\n    @property\n    def dropped_count(self) -> int:\n        return self._dropped_count\n\n    def push(self, event: TelemetryEvent) -> bool:\n        if len(self._items) >= self.capacity:\n            self._items.popleft()\n            self._dropped_count += 1\n        self._items.append(event)\n        self._enqueued_count += 1\n        return True\n\n    def pop_batch(self, limit: int) -> List[TelemetryEvent]:\n        count = min(limit, len(self._items))\n        batch = [self._items.popleft() for _ in range(count)]\n        if batch:\n            self._last_flush_ms = int(time.monotonic() * 1000)\n        return batch\n\n    def ms_since_flush(self, now_ms: Optional[int] = None) -> int:\n        current = int(time.monotonic() * 1000) if now_ms is None else now_ms\n        return max(0, current - self._last_flush_ms)\n\n    def utilization(self) -> float:\n        if self.capacity <= 0:\n            return 0.0\n        return len(self._items) / self.capacity\n\n\nclass RetryPolicy:\n    \"\"\"Computes bounded exponential backoff delays for failed sink flushes.\"\"\"\n\n    def __init__(self, max_retries: int, base_backoff_ms: int, cap_ms: int = 10000) -> None:\n        self.max_retries = max_retries\n        self.base_backoff_ms = base_backoff_ms\n        self.cap_ms = cap_ms\n\n    def delay_s(self, attempt: int) -> float:\n        raw_ms = self.base_backoff_ms * (2 ** attempt)\n        clamped_ms = min(raw_ms, self.cap_ms)\n        return clamped_ms / 1000.0\n\n    def should_retry(self, attempt: int) -> bool:\n        return attempt < self.max_retries\n\n\nclass TelemetryRouter:\n    \"\"\"Routes events across N hash-sharded partitions and dispatches batches to sinks.\"\"\"\n\n    def __init__(\n        self,\n        num_partitions: int,\n        sink_config: SinkConfig,\n        transport: Callable[[str, bytes, float], bool],\n        partition_capacity: int = 4096,\n    ) -> None:\n        self.num_partitions = num_partitions\n        self.sink_config = sink_config\n        self.transport = transport\n        self.partitions = [\n            PartitionBuffer(partition_id=i, capacity=partition_capacity)\n            for i in range(num_partitions)\n        ]\n        self.retry_policy = RetryPolicy(\n            max_retries=sink_config.max_retries,\n            base_backoff_ms=sink_config.base_backoff_ms,\n        )\n        self._lock = asyncio.Lock()\n        self._sent_batches = 0\n        self._failed_batches = 0\n        self._sent_events = 0\n\n    def select_partition(self, event: TelemetryEvent) -> PartitionBuffer:\n        digest = int(event.routing_key(), 16)\n        return self.partitions[digest % self.num_partitions]\n\n    async def submit(self, events: Iterable[TelemetryEvent]) -> int:\n        accepted = 0\n        async with self._lock:\n            for ev in events:\n                buf = self.select_partition(ev)\n                if buf.push(ev):\n                    accepted += 1\n        return accepted\n\n    def encode_payload(self, batch: List[TelemetryEvent]) -> bytes:\n        envelope = {\n            \"sink\": self.sink_config.sink_id,\n            \"count\": len(batch),\n            \"events\": [ev.to_wire_dict() for ev in batch],\n        }\n        return json.dumps(envelope, separators=(\",\", \":\")).encode(\"utf-8\")\n\n    async def flush_partition(self, partition_id: int) -> Tuple[bool, int]:\n        buf = self.partitions[partition_id]\n        batch = buf.pop_batch(self.sink_config.max_batch_size)\n        if not batch:\n            return True, 0\n        payload = self.encode_payload(batch)\n        attempt = 0\n        while True:\n            ok = self.transport(\n                self.sink_config.endpoint,\n                payload,\n                self.sink_config.timeout_s,\n            )\n            if ok:\n                self._sent_batches += 1\n                self._sent_events += len(batch)\n                return True, len(batch)\n            if not self.retry_policy.should_retry(attempt):\n                self._failed_batches += 1\n                logger.error(\n                    \"Dropping batch of %d events on partition %d after %d retries\",\n                    len(batch),\n                    partition_id,\n                    attempt,\n                )\n                return False, len(batch)\n            await asyncio.sleep(self.retry_policy.delay_s(attempt))\n            attempt += 1\n\n    def stats(self) -> Dict[str, float]:\n        total_depth = sum(p.depth for p in self.partitions)\n        total_dropped = sum(p.dropped_count for p in self.partitions)\n        avg_util = sum(p.utilization() for p in self.partitions) / len(self.partitions)\n        return {\n            \"partitions\": float(len(self.partitions)),\n            \"queued_events\": float(total_depth),\n            \"dropped_events\": float(total_dropped),\n            \"sent_batches\": float(self._sent_batches),\n            \"failed_batches\": float(self._failed_batches),\n            \"sent_events\": float(self._sent_events),\n            \"avg_utilization\": avg_util,\n        }\n```",
+              "fix1_ok": true,
+              "fix2_ok": true,
+              "name": "long_224k_edit"
+            }
+          ]
+        }
+      }
+    },
+    "blackwell_suffix": {
+      "label": "qwen3.5-9b_sglang_bw_suffix_k64_224k",
+      "model": "/model",
+      "port": 30000,
+      "timestamp": "2026-12-22T00:07:48Z",
+      "panels": {
+        "LONG_edit": {
+          "mean_decode_tps": 1256.49,
+          "median_decode_tps": 1256.49,
+          "min_decode_tps": 1256.49,
+          "max_decode_tps": 1256.49,
+          "weighted_decode_tps": 1256.52,
+          "median_ttft_s": 15.3003,
+          "ast_pass_count": 1,
+          "eos_reached_count": 1,
+          "echo_detected_count": 0,
+          "max_cached_tokens": 0,
+          "total_runs": 1,
+          "metrics_before": {},
+          "metrics_after": {},
+          "gpu": {
+            "power_mean_w": 551.26,
+            "power_limit_w": 600.0,
+            "pl_ok": true,
+            "vram_max_mib": 82337.0,
+            "sm_clock_median_mhz": 2250.0
+          },
+          "runs": [
+            {
+              "prompt_tokens": 221164,
+              "completion_tokens": 1712,
+              "cached_tokens": 0,
+              "cached_tokens_reported": false,
+              "chunks": 77,
+              "finish_reason": "stop",
+              "ttft_s": 15.3003,
+              "decode_s": 1.3617,
+              "total_s": 16.662,
+              "decode_tps": 1256.49,
+              "e2e_tps": 102.75,
+              "text_sha256": "b8c7e485f1ec91644a445425a1484bb766e2bbdaa126e63d8c13657f8353a94c",
+              "content_sha256": "93a0a1fc43db016d3a543dca56d982b4906a8b6085905f95d3fb52208856613d",
+              "content_chars": 6758,
+              "reasoning_chars": 0,
+              "eos_reached": true,
+              "ast_ok": true,
+              "echo_detected": false,
+              "ast_lines": 201,
+              "ast_error": null,
+              "text": "\n<<<CONTENT>>>\n```python\n\"\"\"Asynchronous telemetry router with bounded queues, batching, and retry backoff.\"\"\"\n\nfrom __future__ import annotations\n\nimport asyncio\nimport hashlib\nimport json\nimport logging\nimport time\nfrom collections import deque\nfrom dataclasses import dataclass, field\nfrom typing import Callable, Deque, Dict, Iterable, List, Optional, Tuple\n\nlogger = logging.getLogger(\"telemetry.router\")\n\n\n@dataclass(slots=True)\nclass TelemetryEvent:\n    tenant_id: str\n    device_id: str\n    metric_name: str\n    timestamp_ms: int\n    value: float\n    tags: Dict[str, str] = field(default_factory=dict)\n\n    def routing_key(self) -> str:\n        raw = f\"{self.tenant_id}:{self.device_id}:{self.metric_name}\"\n        return hashlib.blake2b(raw.encode(\"utf-8\"), digest_size=8).hexdigest()\n\n    def to_wire_dict(self) -> Dict[str, object]:\n        return {\n            \"tenant\": self.tenant_id,\n            \"device\": self.device_id,\n            \"metric\": self.metric_name,\n            \"ts\": self.timestamp_ms,\n            \"val\": self.value,\n            \"tags\": dict(self.tags),\n        }\n\n\n@dataclass(slots=True)\nclass SinkConfig:\n    sink_id: str\n    endpoint: str\n    max_batch_size: int = 128\n    flush_interval_ms: int = 250\n    max_retries: int = 4\n    base_backoff_ms: int = 50\n    timeout_s: float = 5.0\n\n\nclass PartitionBuffer:\n    \"\"\"Maintains an ordered ring of events awaiting upstream delivery.\"\"\"\n\n    def __init__(self, partition_id: int, capacity: int = 4096) -> None:\n        self.partition_id = partition_id\n        self.capacity = capacity\n        self._items: Deque[TelemetryEvent] = deque()\n        self._dropped_count: int = 0\n        self._enqueued_count: int = 0\n        self._last_flush_ms: int = int(time.monotonic() * 1000)\n\n    @property\n    def depth(self) -> int:\n        return len(self._items)\n\n    @property\n    def dropped_count(self) -> int:\n        return self._dropped_count\n\n    def push(self, event: TelemetryEvent) -> bool:\n        if len(self._items) >= self.capacity:\n            self._items.popleft()\n            self._dropped_count += 1\n        self._items.append(event)\n        self._enqueued_count += 1\n        return True\n\n    def pop_batch(self, limit: int) -> List[TelemetryEvent]:\n        count = min(limit, len(self._items))\n        batch = [self._items.popleft() for _ in range(count)]\n        if batch:\n            self._last_flush_ms = int(time.monotonic() * 1000)\n        return batch\n\n    def ms_since_flush(self, now_ms: Optional[int] = None) -> int:\n        current = int(time.monotonic() * 1000) if now_ms is None else now_ms\n        return max(0, current - self._last_flush_ms)\n\n    def utilization(self) -> float:\n        if self.capacity <= 0:\n            return 0.0\n        return len(self._items) / self.capacity\n\n\nclass RetryPolicy:\n    \"\"\"Computes bounded exponential backoff delays for failed sink flushes.\"\"\"\n\n    def __init__(self, max_retries: int, base_backoff_ms: int, cap_ms: int = 10000) -> None:\n        self.max_retries = max_retries\n        self.base_backoff_ms = base_backoff_ms\n        self.cap_ms = cap_ms\n\n    def delay_s(self, attempt: int) -> float:\n        raw_ms = self.base_backoff_ms * (2 ** attempt)\n        clamped_ms = min(raw_ms, self.cap_ms)\n        return clamped_ms / 1000.0\n\n    def should_retry(self, attempt: int) -> bool:\n        return attempt < self.max_retries\n\n\nclass TelemetryRouter:\n    \"\"\"Routes events across N hash-sharded partitions and dispatches batches to sinks.\"\"\"\n\n    def __init__(\n        self,\n        num_partitions: int,\n        sink_config: SinkConfig,\n        transport: Callable[[str, bytes, float], bool],\n        partition_capacity: int = 4096,\n    ) -> None:\n        self.num_partitions = num_partitions\n        self.sink_config = sink_config\n        self.transport = transport\n        self.partitions = [\n            PartitionBuffer(partition_id=i, capacity=partition_capacity)\n            for i in range(num_partitions)\n        ]\n        self.retry_policy = RetryPolicy(\n            max_retries=sink_config.max_retries,\n            base_backoff_ms=sink_config.base_backoff_ms,\n        )\n        self._lock = asyncio.Lock()\n        self._sent_batches = 0\n        self._failed_batches = 0\n        self._sent_events = 0\n\n    def select_partition(self, event: TelemetryEvent) -> PartitionBuffer:\n        digest = int(event.routing_key(), 16)\n        return self.partitions[digest % self.num_partitions]\n\n    async def submit(self, events: Iterable[TelemetryEvent]) -> int:\n        accepted = 0\n        async with self._lock:\n            for ev in events:\n                buf = self.select_partition(ev)\n                if buf.push(ev):\n                    accepted += 1\n        return accepted\n\n    def encode_payload(self, batch: List[TelemetryEvent]) -> bytes:\n        envelope = {\n            \"sink\": self.sink_config.sink_id,\n            \"count\": len(batch),\n            \"events\": [ev.to_wire_dict() for ev in batch],\n        }\n        return json.dumps(envelope, separators=(\",\", \":\")).encode(\"utf-8\")\n\n    async def flush_partition(self, partition_id: int) -> Tuple[bool, int]:\n        buf = self.partitions[partition_id]\n        batch = buf.pop_batch(self.sink_config.max_batch_size)\n        if not batch:\n            return True, 0\n        payload = self.encode_payload(batch)\n        attempt = 0\n        while True:\n            ok = self.transport(\n                self.sink_config.endpoint,\n                payload,\n                self.sink_config.timeout_s,\n            )\n            if ok:\n                self._sent_batches += 1\n                self._sent_events += len(batch)\n                return True, len(batch)\n            if not self.retry_policy.should_retry(attempt):\n                self._failed_batches += 1\n                logger.error(\n                    \"Dropping batch of %d events on partition %d after %d retries\",\n                    len(batch),\n                    partition_id,\n                    attempt,\n                )\n                return False, len(batch)\n            await asyncio.sleep(self.retry_policy.delay_s(attempt))\n            attempt += 1\n\n    def stats(self) -> Dict[str, float]:\n        total_depth = sum(p.depth for p in self.partitions)\n        total_dropped = sum(p.dropped_count for p in self.partitions)\n        avg_util = sum(p.utilization() for p in self.partitions) / len(self.partitions)\n        return {\n            \"partitions\": float(len(self.partitions)),\n            \"queued_events\": float(total_depth),\n            \"dropped_events\": float(total_dropped),\n            \"sent_batches\": float(self._sent_batches),\n            \"failed_batches\": float(self._failed_batches),\n            \"sent_events\": float(self._sent_events),\n            \"avg_utilization\": avg_util,\n        }\n```",
+              "fix1_ok": true,
+              "fix2_ok": true,
+              "name": "long_224k_edit"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

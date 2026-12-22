@@ -1,0 +1,156 @@
+{
+  "label": "phase3_combined_t4b65_233k_600w",
+  "model_id": "muse-glimmer-1.5",
+  "timestamp": "2026-12-21T20:26:11Z",
+  "gpu": 0,
+  "port": 30000,
+  "temperature": 0.0,
+  "expected_pl_w": 600.0,
+  "config_meta": {
+    "engine": "blackwell_nvfp4_phase3",
+    "arm": "D_t4b65",
+    "wheel_sha256": "0dfb581e0f791bd60da20a0b4ebbcee5ba44db44f0345bc3ec921150dd27a98b",
+    "t4b": 1,
+    "w4a8_include_lm_head": 1,
+    "w4a8_min_m": 65,
+    "t4c_max_m": 64,
+    "tree_v": 64,
+    "suffix_max": 262144,
+    "kv": "bf16",
+    "fp4_gemm_backend": "flashinfer_cutedsl",
+    "overlap_plan_stream": 1,
+    "pl": 600
+  },
+  "results": [
+    {
+      "label": "phase3_combined_t4b65_233k_600w",
+      "engine_model_id": "muse-glimmer-1.5",
+      "c": 1,
+      "target_prompt_toks": 240000,
+      "actual_prompt_toks": 233108,
+      "max_tokens": 256,
+      "repeats": 3,
+      "stream_med_tps": 202.66,
+      "stream_all_tps": [
+        196.6,
+        202.66,
+        252.95
+      ],
+      "agg_decode_tps": 202.66,
+      "agg_e2e_tps": 7.15,
+      "ttft_med_s": 34.4927,
+      "prefill_tps": 6758.2,
+      "max_cached_toks": 0,
+      "pwr_med_w": 599.5,
+      "enforced_pl_w": 600.0,
+      "pl_ok": true,
+      "sm_clk_med_mhz": 2235.0,
+      "vram_peak_mib": 97269.0,
+      "any_degenerate": false,
+      "runs": [
+        {
+          "rep": 0,
+          "actual_prompt_toks": 233108,
+          "max_cached_toks": 0,
+          "wall_s": 35.7981,
+          "stream_med_tps": 196.6,
+          "agg_decode_tps": 196.6,
+          "agg_e2e_tps": 7.15,
+          "ttft_med_s": 34.4927,
+          "prefill_tps": 6758.2,
+          "pwr_med_w": 599.7,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2265.0,
+          "vram_peak_mib": 97269.0,
+          "degenerate": false,
+          "streams": [
+            {
+              "slot": 0,
+              "task_idx": 0,
+              "in_tok": 233108,
+              "cached_tok": 0,
+              "out_tok": 256,
+              "chunks": 67,
+              "ttft_s": 34.4927,
+              "gen_s": 1.297,
+              "wall_s": 35.7897,
+              "decode_tps": 196.6,
+              "e2e_tps": 7.15,
+              "degenerate": false,
+              "server_timings": null
+            }
+          ]
+        },
+        {
+          "rep": 1,
+          "actual_prompt_toks": 233113,
+          "max_cached_toks": 0,
+          "wall_s": 35.6095,
+          "stream_med_tps": 202.66,
+          "agg_decode_tps": 202.66,
+          "agg_e2e_tps": 7.19,
+          "ttft_med_s": 34.3463,
+          "prefill_tps": 6787.1,
+          "pwr_med_w": 599.5,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2235.0,
+          "vram_peak_mib": 97269.0,
+          "degenerate": false,
+          "streams": [
+            {
+              "slot": 0,
+              "task_idx": 1,
+              "in_tok": 233113,
+              "cached_tok": 0,
+              "out_tok": 256,
+              "chunks": 65,
+              "ttft_s": 34.3463,
+              "gen_s": 1.2583,
+              "wall_s": 35.6046,
+              "decode_tps": 202.66,
+              "e2e_tps": 7.19,
+              "degenerate": false,
+              "server_timings": null
+            }
+          ]
+        },
+        {
+          "rep": 2,
+          "actual_prompt_toks": 233107,
+          "max_cached_toks": 0,
+          "wall_s": 36.3222,
+          "stream_med_tps": 252.95,
+          "agg_decode_tps": 252.95,
+          "agg_e2e_tps": 7.05,
+          "ttft_med_s": 35.3091,
+          "prefill_tps": 6601.9,
+          "pwr_med_w": 567.6,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2171.0,
+          "vram_peak_mib": 97269.0,
+          "degenerate": false,
+          "streams": [
+            {
+              "slot": 0,
+              "task_idx": 2,
+              "in_tok": 233107,
+              "cached_tok": 0,
+              "out_tok": 256,
+              "chunks": 52,
+              "ttft_s": 35.3091,
+              "gen_s": 1.0081,
+              "wall_s": 36.3172,
+              "decode_tps": 252.95,
+              "e2e_tps": 7.05,
+              "degenerate": false,
+              "server_timings": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

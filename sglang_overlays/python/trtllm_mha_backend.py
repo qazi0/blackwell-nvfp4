@@ -13,7 +13,9 @@ Sliding window and attention sink features are supported.
 """
 
 import contextlib
+import importlib.util
 import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -108,6 +110,37 @@ _PRIMS_TS_SWA_MAX_BATCH_SIZE = 64
 _PRIMS_TS_TARGET_MULTI_KV_HEAD_MIN_HEADS = 4
 
 # Reuse this workspace buffer across all TRTLLM MHA wrappers
+
+
+def _load_sm120_nvfp4_nope_attn():
+    """Load blackwell_nvfp4 SM120a PTX 9.1 NVFP4 NoPE Split-KV attention helper."""
+    try:
+        from blackwell_nvfp4.ops import nvfp4_attn as mod
+
+        return mod
+    except Exception:
+        pass
+    candidates = []
+    env_py = os.environ.get("BLACKWELL_NVFP4_PYTHON_DIR")
+    if env_py:
+        candidates.append(os.path.join(env_py, "blackwell_nvfp4", "ops", "nvfp4_attn.py"))
+    candidates.extend(
+        [
+            "/opt/blackwell-nvfp4/python/blackwell_nvfp4/ops/nvfp4_attn.py",
+            "/work/python/blackwell_nvfp4/ops/nvfp4_attn.py",
+        ]
+    )
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                spec = importlib.util.spec_from_file_location("_sm120_nvfp4_attn_mod", path)
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+            except Exception as exc:
+                logger.warning("Failed to load SM120 NVFP4 attention module from %s: %s", path, exc)
+    return None
 
 
 def _native_fp4_decode_output_capacity(
@@ -524,6 +557,25 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 mask.unsqueeze(0).expand(max_bs, -1, -1).contiguous().to(self.device)
             )
         self._prims_ts = self._init_prims_ts(model_runner)
+        self._sm120_nvfp4_attn_mod = None
+        self._sm120_nvfp4_attn_fp8_tc = (
+            os.environ.get("MUSE_TURBO_SM120_NVFP4_ATTN_FP8_TC", "0") == "1"
+        )
+        self._sm120_bf16_swa_attn = (
+            os.environ.get("MUSE_TURBO_SM120_BF16_SWA_ATTN", "1") != "0"
+        )
+        if (
+            self.is_xqa_impl
+            and self.is_nvfp4_kvcache
+            and os.environ.get("MUSE_TURBO_SM120_NVFP4_ATTN", "1") != "0"
+        ):
+            mod = _load_sm120_nvfp4_nope_attn()
+            if mod is not None and mod.warmup_nvfp4_attn(self.device):
+                self._sm120_nvfp4_attn_mod = mod
+                print_info_once(
+                    f"TRTLLM MHA SM120 NVFP4 Global NoPE Split-KV kernel enabled "
+                    f"(fp8_tc={self._sm120_nvfp4_attn_fp8_tc}, bf16_swa={self._sm120_bf16_swa_attn})."
+                )
 
     def _prims_ts_kv_layout_compatible(self, module: RadixAttention) -> bool:
         pool = getattr(self, "token_to_kv_pool", None)
@@ -856,7 +908,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         also fills ``metadata.swa_page_table`` via the full->SWA lookup. The Triton
         kernel self-guards per request on the device-side length, so the grid and
         buffer width use the static ``max_num_pages`` upper bound while the actual
-        writes stay bounded by ``cache_seqlens`` — no host-side max / D2H sync.
+        writes stay bounded by ``cache_seqlens`` (no host-side max / D2H sync).
         """
         has_swa = self._swa_kv_pool is not None
         build_trtllm_mha_page_table(
@@ -1369,7 +1421,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         assert metadata is not None
         # Static upper-bound page-table width (see docstring); the kernel
         # bounds real KV reads by cache_seqlens, so this is a fixed loop
-        # bound only — never a host max / seq_lens_cpu D2H sync.
+        # bound only (never a host max / seq_lens_cpu D2H sync).
         max_seq_pages = self.max_num_pages
         unified = self.runner_ids.is_translating
         ring = self._draft_kv_ring is not None
@@ -1941,6 +1993,41 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 kv_cache=kv_cache,
             ):
                 if self.is_xqa_impl and kv_cache_sf is not None:
+                    if (
+                        self._sm120_nvfp4_attn_mod is not None
+                        and isinstance(bmm1_scale, (int, float))
+                        and isinstance(bmm2_scale, (int, float))
+                        and self._sm120_nvfp4_attn_mod.can_run_nvfp4_nope_attn(
+                            group_query,
+                            kv_cache[0],
+                            kv_cache[1],
+                            q_len_per_req=q_len_per_req,
+                            window_left=window_left,
+                            sinks=sinks,
+                            kv_layout="HND",
+                        )
+                    ):
+                        custom_mask_arg = (
+                            None
+                            if (mask is None or mask is self._xqa_spec_dec_mask)
+                            else mask[: group_seq_lens.shape[0]]
+                        )
+                        return self._sm120_nvfp4_attn_mod.nvfp4_nope_attn(
+                            group_query,
+                            kv_cache,
+                            group_block_tables,
+                            group_seq_lens,
+                            kv_cache_sf=kv_cache_sf,
+                            q_len_per_req=q_len_per_req,
+                            kv_layout="HND",
+                            bmm1_scale=float(bmm1_scale),
+                            bmm2_scale=float(bmm2_scale),
+                            causal=True,
+                            custom_mask=custom_mask_arg,
+                            workspace_buffer=self.workspace_buffer[_XQA_SEMAPHORE_BYTES:],
+                            out=group_out,
+                            use_fp8_tc=self._sm120_nvfp4_attn_fp8_tc,
+                        )
                     # Workaround FlashInfer 0.7.7 flashinfer/jit/xqa.py bug:
                     # gen_xqa_module checks kv_cache_dtype == torch.uint8 for CACHE_ELEM_ENUM=3
                     # and silently mis-compiles torch.float4_e2m1fn_x2 as BF16 (CACHE_ELEM_ENUM=0).
@@ -1972,6 +2059,45 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                             else None
                         ),
                         kv_cache_sf=sf_u8,
+                    )
+                if (
+                    self.is_xqa_impl
+                    and kv_cache_sf is None
+                    and self._sm120_bf16_swa_attn
+                    and self._sm120_nvfp4_attn_mod is not None
+                    and isinstance(bmm1_scale, (int, float))
+                    and isinstance(bmm2_scale, (int, float))
+                    and isinstance(kv_cache, tuple)
+                    and len(kv_cache) == 2
+                    and self._sm120_nvfp4_attn_mod.can_run_bf16_swa_attn(
+                        group_query,
+                        kv_cache[0],
+                        kv_cache[1],
+                        q_len_per_req=q_len_per_req,
+                        window_left=window_left,
+                        sinks=sinks,
+                        kv_layout="HND",
+                    )
+                ):
+                    custom_mask_arg = (
+                        None
+                        if (mask is None or mask is self._xqa_spec_dec_mask)
+                        else mask[: group_seq_lens.shape[0]]
+                    )
+                    return self._sm120_nvfp4_attn_mod.bf16_swa_attn(
+                        group_query,
+                        kv_cache,
+                        group_block_tables,
+                        group_seq_lens,
+                        q_len_per_req=q_len_per_req,
+                        window_left=window_left,
+                        kv_layout="HND",
+                        bmm1_scale=float(bmm1_scale),
+                        bmm2_scale=float(bmm2_scale),
+                        causal=True,
+                        custom_mask=custom_mask_arg,
+                        workspace_buffer=self.workspace_buffer[_XQA_SEMAPHORE_BYTES:],
+                        out=group_out,
                     )
                 return flashinfer.decode.trtllm_batch_decode_with_kv_cache(
                     query=group_query,

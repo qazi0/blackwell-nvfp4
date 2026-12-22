@@ -1,0 +1,4416 @@
+{
+  "schema_version": "2.0",
+  "model": {
+    "slug": "nemotron-3.5-decision-8b-nvfp4",
+    "hf_repo": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+    "local_dir": "/data/models/nemotron-3.5-decision-8b-nvfp4",
+    "arch": "NemotronForDecision",
+    "quant_summary": "modelopt MIXED_PRECISION (29L NVFP4 W4A4 MLP, 13L NVFP4 attn, 99 FP8 layers)",
+    "expected_quant": "modelopt_mixed_nvfp4_fp8",
+    "endpoint": "systemone",
+    "is_multimodal": false,
+    "notes": "Bidirectional encoder decision model serving /v1/systemone (single readout step)."
+  },
+  "engine": "sglang",
+  "image": "lmsysorg/sglang:dev-cu13-muse-glimmer-15",
+  "image_id": "sha256:b3bf08e765265b5e5e49a33d1f04e3d335a04dc5b46076f66043c7ab0383e587",
+  "manifest_sha256": "83e6c704c4422cb4a33d88ecc1e8d3d5b7d7bb2daeae5c0686ba9d0ca6f378ba",
+  "concurrencies": [
+    1,
+    4,
+    8,
+    16
+  ],
+  "expected_pl_w": 600.0,
+  "modes": {
+    "stock": {
+      "engine": "sglang",
+      "mode": "stock",
+      "image": "lmsysorg/sglang:dev-cu13-muse-glimmer-15",
+      "image_id": "sha256:b3bf08e765265b5e5e49a33d1f04e3d335a04dc5b46076f66043c7ab0383e587",
+      "wheel_name": "",
+      "wheel_sha256": "",
+      "manifest_sha256": "83e6c704c4422cb4a33d88ecc1e8d3d5b7d7bb2daeae5c0686ba9d0ca6f378ba",
+      "expected_pl_w": 600.0,
+      "launch_args": [
+        "python3",
+        "-m",
+        "sglang.launch_server",
+        "--model-path",
+        "/model",
+        "--served-model-name",
+        "nemotron-3.5-decision-8b-nvfp4",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--fp4-gemm-backend",
+        "flashinfer_cutedsl",
+        "--enable-cache-report",
+        "--context-length",
+        "8192",
+        "--max-prefill-tokens",
+        "8192",
+        "--mem-fraction-static",
+        "0.78",
+        "--disable-radix-cache"
+      ],
+      "launch_env": {
+        "BLACKWELL_NVFP4_ENABLE": "0"
+      },
+      "log_path": "/tmp/dense_matrix_logs/nemotron-3.5-decision-8b-nvfp4_sglang_stock.log",
+      "timestamp": "2026-12-21T22:32:39Z",
+      "ready_s": 95.35,
+      "served_model_id": "nemotron-3.5-decision-8b-nvfp4",
+      "throughput": [
+        {
+          "c": 1,
+          "status": "ok",
+          "complete": true,
+          "expected_repeats": 5,
+          "completed_repeats": 5,
+          "actual_prompt_toks": 155,
+          "max_cached_toks": 0,
+          "repeats": 5,
+          "req_per_s_mean": 45.23,
+          "req_per_s_med": 44.93,
+          "tok_per_s_mean": 7010.4,
+          "tok_per_s_med": 6964.3,
+          "latency_mean_ms": 21.08,
+          "latency_med_ms": 21.63,
+          "pwr_med_w": 110.7,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2287.0,
+          "vram_peak_mib": 78537.0,
+          "temp_max_c": 42.0,
+          "runs": [
+            {
+              "rep": 0,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.02077,
+              "req_per_s": 48.14,
+              "tok_per_s": 7461.2,
+              "latency_mean_ms": 18.74,
+              "latency_med_ms": 18.74,
+              "pwr_med_w": 101.4,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78537.0,
+              "temp_max_c": 40.9,
+              "streams": [
+                {
+                  "id": "c1_r0_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.01874,
+                  "latency_ms": 18.74,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.17328820592932656,
+                      "x_label_mass": 0.11680823599662385
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 1,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.02226,
+              "req_per_s": 44.93,
+              "tok_per_s": 6964.3,
+              "latency_mean_ms": 21.64,
+              "latency_med_ms": 21.64,
+              "pwr_med_w": 101.4,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78537.0,
+              "temp_max_c": 40.9,
+              "streams": [
+                {
+                  "id": "c1_r1_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.02164,
+                  "latency_ms": 21.64,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.20181322226037882,
+                      "x_label_mass": 0.09777894435040832
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 2,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.02263,
+              "req_per_s": 44.18,
+              "tok_per_s": 6848.4,
+              "latency_mean_ms": 21.63,
+              "latency_med_ms": 21.63,
+              "pwr_med_w": 110.7,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78537.0,
+              "temp_max_c": 42.0,
+              "streams": [
+                {
+                  "id": "c1_r2_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.02163,
+                  "latency_ms": 21.63,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1480471980316895,
+                      "x_label_mass": 0.12391672106509974
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 3,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.02177,
+              "req_per_s": 45.94,
+              "tok_per_s": 7120.7,
+              "latency_mean_ms": 21.17,
+              "latency_med_ms": 21.17,
+              "pwr_med_w": 110.7,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78537.0,
+              "temp_max_c": 42.0,
+              "streams": [
+                {
+                  "id": "c1_r3_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.02117,
+                  "latency_ms": 21.17,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.19193278644723683,
+                      "x_label_mass": 0.1234295689510054
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 4,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.02328,
+              "req_per_s": 42.95,
+              "tok_per_s": 6657.4,
+              "latency_mean_ms": 22.21,
+              "latency_med_ms": 22.21,
+              "pwr_med_w": 110.7,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78537.0,
+              "temp_max_c": 42.0,
+              "streams": [
+                {
+                  "id": "c1_r4_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.02221,
+                  "latency_ms": 22.21,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1645164628965632,
+                      "x_label_mass": 0.11331123892424382
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "c": 4,
+          "status": "ok",
+          "complete": true,
+          "expected_repeats": 3,
+          "completed_repeats": 3,
+          "actual_prompt_toks": 155,
+          "max_cached_toks": 0,
+          "repeats": 3,
+          "req_per_s_mean": 86.32,
+          "req_per_s_med": 91.0,
+          "tok_per_s_mean": 13379.2,
+          "tok_per_s_med": 14104.7,
+          "latency_mean_ms": 38.78,
+          "latency_med_ms": 41.17,
+          "pwr_med_w": 123.8,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2287.0,
+          "vram_peak_mib": 78539.0,
+          "temp_max_c": 42.8,
+          "runs": [
+            {
+              "rep": 0,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.05365,
+              "req_per_s": 74.55,
+              "tok_per_s": 11555.3,
+              "latency_mean_ms": 45.75,
+              "latency_med_ms": 50.42,
+              "pwr_med_w": 123.8,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78537.0,
+              "temp_max_c": 42.5,
+              "streams": [
+                {
+                  "id": "c4_r0_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03138,
+                  "latency_ms": 31.38,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.17328820592932656,
+                      "x_label_mass": 0.11680823599662385
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r0_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05025,
+                  "latency_ms": 50.25,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087862273005653,
+                      "x_label_mass": 0.12526183951319728
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r0_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05059,
+                  "latency_ms": 50.59,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.11931596288722375
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r0_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05077,
+                  "latency_ms": 50.77,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.12104908335612964
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 1,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.04396,
+              "req_per_s": 91.0,
+              "tok_per_s": 14104.7,
+              "latency_mean_ms": 36.91,
+              "latency_med_ms": 41.17,
+              "pwr_med_w": 123.8,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78539.0,
+              "temp_max_c": 42.5,
+              "streams": [
+                {
+                  "id": "c4_r1_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.02375,
+                  "latency_ms": 23.75,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.20181322226037882,
+                      "x_label_mass": 0.09777894435040832
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r1_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04109,
+                  "latency_ms": 41.09,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087860110498653,
+                      "x_label_mass": 0.1471355508618943
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r1_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04124,
+                  "latency_ms": 41.24,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.15215452221549075
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r1_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04155,
+                  "latency_ms": 41.55,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07585818002124356,
+                      "x_label_mass": 0.14274473017116923
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 2,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.04282,
+              "req_per_s": 93.4,
+              "tok_per_s": 14477.6,
+              "latency_mean_ms": 33.68,
+              "latency_med_ms": 33.91,
+              "pwr_med_w": 144.2,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78539.0,
+              "temp_max_c": 42.8,
+              "streams": [
+                {
+                  "id": "c4_r2_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.0271,
+                  "latency_ms": 27.1,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1480471980316895,
+                      "x_label_mass": 0.12391672106509974
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r2_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03392,
+                  "latency_ms": 33.92,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11920294705454126,
+                      "x_label_mass": 0.12928772825703652
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r2_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03389,
+                  "latency_ms": 33.89,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509906356962449,
+                      "x_label_mass": 0.14266452716580336
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r2_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.0398,
+                  "latency_ms": 39.8,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669057122252425,
+                      "x_label_mass": 0.1363259813310299
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "c": 8,
+          "status": "ok",
+          "complete": true,
+          "expected_repeats": 3,
+          "completed_repeats": 3,
+          "actual_prompt_toks": 155,
+          "max_cached_toks": 0,
+          "repeats": 3,
+          "req_per_s_mean": 119.37,
+          "req_per_s_med": 121.39,
+          "tok_per_s_mean": 18502.0,
+          "tok_per_s_med": 18815.9,
+          "latency_mean_ms": 52.53,
+          "latency_med_ms": 55.27,
+          "pwr_med_w": 165.4,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2302.0,
+          "vram_peak_mib": 78539.0,
+          "temp_max_c": 46.4,
+          "runs": [
+            {
+              "rep": 0,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.06982,
+              "req_per_s": 114.58,
+              "tok_per_s": 17759.4,
+              "latency_mean_ms": 54.24,
+              "latency_med_ms": 58.31,
+              "pwr_med_w": 144.2,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78539.0,
+              "temp_max_c": 42.8,
+              "streams": [
+                {
+                  "id": "c8_r0_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04233,
+                  "latency_ms": 42.33,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.17328820592932656,
+                      "x_label_mass": 0.11680823599662385
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04329,
+                  "latency_ms": 43.29,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087862273005653,
+                      "x_label_mass": 0.12526183951319728
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04548,
+                  "latency_ms": 45.48,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08035748644137665,
+                      "x_label_mass": 0.14205395107644161
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05851,
+                  "latency_ms": 58.51,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.12104908335612964
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s4",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05852,
+                  "latency_ms": 58.52,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534944433361493,
+                      "x_label_mass": 0.13995904021815073
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s5",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06431,
+                  "latency_ms": 64.31,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.06754669864792355,
+                      "x_label_mass": 0.1541751035380969
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s6",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05811,
+                  "latency_ms": 58.11,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11920289698969837,
+                      "x_label_mass": 0.12421988087068245
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s7",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06334,
+                  "latency_ms": 63.34,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509904500702024,
+                      "x_label_mass": 0.13250674844456806
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 1,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.0655,
+              "req_per_s": 122.13,
+              "tok_per_s": 18930.6,
+              "latency_mean_ms": 52.24,
+              "latency_med_ms": 55.07,
+              "pwr_med_w": 165.4,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2302.0,
+              "vram_peak_mib": 78539.0,
+              "temp_max_c": 43.5,
+              "streams": [
+                {
+                  "id": "c8_r1_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03668,
+                  "latency_ms": 36.68,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.20181322226037882,
+                      "x_label_mass": 0.09777894435040832
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03962,
+                  "latency_ms": 39.62,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.13578281294399336
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05063,
+                  "latency_ms": 50.63,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.15215452221549075
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05063,
+                  "latency_ms": 50.63,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07585818002124356,
+                      "x_label_mass": 0.14274473017116923
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s4",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06011,
+                  "latency_ms": 60.11,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509904500702024,
+                      "x_label_mass": 0.1305414045808283
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s5",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06072,
+                  "latency_ms": 60.72,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509906356962449,
+                      "x_label_mass": 0.14159966916764083
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s6",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05951,
+                  "latency_ms": 59.51,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08035745120304102,
+                      "x_label_mass": 0.1510696953650889
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s7",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06,
+                  "latency_ms": 60.0,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.1342707724482284
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 2,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.0659,
+              "req_per_s": 121.39,
+              "tok_per_s": 18815.9,
+              "latency_mean_ms": 51.1,
+              "latency_med_ms": 55.27,
+              "pwr_med_w": 192.6,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2302.0,
+              "vram_peak_mib": 78537.0,
+              "temp_max_c": 46.4,
+              "streams": [
+                {
+                  "id": "c8_r2_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03437,
+                  "latency_ms": 34.37,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1480471980316895,
+                      "x_label_mass": 0.12391672106509974
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.0402,
+                  "latency_ms": 40.2,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11920294705454126,
+                      "x_label_mass": 0.12928772825703652
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05037,
+                  "latency_ms": 50.37,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534948546460802,
+                      "x_label_mass": 0.13138177790906252
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03979,
+                  "latency_ms": 39.79,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11279540628289324,
+                      "x_label_mass": 0.11713015532559506
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s4",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06229,
+                  "latency_ms": 62.29,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.06754667612304252,
+                      "x_label_mass": 0.13252334980872224
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s5",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06016,
+                  "latency_ms": 60.16,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07159119944455247,
+                      "x_label_mass": 0.1296966214195005
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s6",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06054,
+                  "latency_ms": 60.54,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.0675466911396291,
+                      "x_label_mass": 0.14808731792556065
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s7",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06109,
+                  "latency_ms": 61.09,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534948546460802,
+                      "x_label_mass": 0.13599810075669932
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "c": 16,
+          "status": "ok",
+          "complete": true,
+          "expected_repeats": 3,
+          "completed_repeats": 3,
+          "actual_prompt_toks": 155,
+          "max_cached_toks": 0,
+          "repeats": 3,
+          "req_per_s_mean": 129.87,
+          "req_per_s_med": 151.57,
+          "tok_per_s_mean": 20226.8,
+          "tok_per_s_med": 23607.6,
+          "latency_mean_ms": 260.25,
+          "latency_med_ms": 75.98,
+          "pwr_med_w": 216.3,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2302.0,
+          "vram_peak_mib": 78541.0,
+          "temp_max_c": 46.4,
+          "runs": [
+            {
+              "rep": 0,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.10556,
+              "req_per_s": 151.57,
+              "tok_per_s": 23607.6,
+              "latency_mean_ms": 80.11,
+              "latency_med_ms": 75.98,
+              "pwr_med_w": 192.6,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2302.0,
+              "vram_peak_mib": 78537.0,
+              "temp_max_c": 46.4,
+              "streams": [
+                {
+                  "id": "c16_r0_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06117,
+                  "latency_ms": 61.17,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.17328820592932656,
+                      "x_label_mass": 0.11680823599662385
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.07507,
+                  "latency_ms": 75.07,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1329642676838582,
+                      "x_label_mass": 0.11991933279482339
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.07473,
+                  "latency_ms": 74.73,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.11931596288722375
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.07896,
+                  "latency_ms": 78.96,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.12104908335612964
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s4",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.07459,
+                  "latency_ms": 74.59,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534944433361493,
+                      "x_label_mass": 0.13995904021815073
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s5",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.07482,
+                  "latency_ms": 74.82,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509904500702024,
+                      "x_label_mass": 0.13693949068093442
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s6",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.07505,
+                  "latency_ms": 75.05,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11920289698969837,
+                      "x_label_mass": 0.12421988087068245
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s7",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.07504,
+                  "latency_ms": 75.04,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509904500702024,
+                      "x_label_mass": 0.13250674844456806
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s8",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.07622,
+                  "latency_ms": 76.22,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.12822775942287637
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s9",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.07642,
+                  "latency_ms": 76.42,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07159118359784875,
+                      "x_label_mass": 0.1354194260141809
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s10",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.07574,
+                  "latency_ms": 75.74,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087862273005653,
+                      "x_label_mass": 0.14498416976334702
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s11",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.09673,
+                  "latency_ms": 96.73,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534948546460802,
+                      "x_label_mass": 0.1373438462246601
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s12",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.09568,
+                  "latency_ms": 95.68,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.0953494648991095,
+                      "x_label_mass": 0.13253346586947096
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s13",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.08264,
+                  "latency_ms": 82.64,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.13345853747945796
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s14",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.09407,
+                  "latency_ms": 94.07,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087860110498653,
+                      "x_label_mass": 0.12818394746782558
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s15",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.09479,
+                  "latency_ms": 94.79,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08035746001262362,
+                      "x_label_mass": 0.15585013279819404
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 1,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.67177,
+              "req_per_s": 23.82,
+              "tok_per_s": 3709.6,
+              "latency_mean_ms": 646.55,
+              "latency_med_ms": 645.71,
+              "pwr_med_w": 249.0,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2355.0,
+              "vram_peak_mib": 78541.0,
+              "temp_max_c": 46.3,
+              "streams": [
+                {
+                  "id": "c16_r1_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.6434,
+                  "latency_ms": 643.4,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.20181322226037882,
+                      "x_label_mass": 0.09777894435040832
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.64688,
+                  "latency_ms": 646.88,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087860110498653,
+                      "x_label_mass": 0.1471355508618943
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.64666,
+                  "latency_ms": 646.66,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.15215452221549075
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.64704,
+                  "latency_ms": 647.04,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07585818002124356,
+                      "x_label_mass": 0.14274473017116923
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s4",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.6465,
+                  "latency_ms": 646.5,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509904500702024,
+                      "x_label_mass": 0.1305414045808283
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s5",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.64862,
+                  "latency_ms": 648.62,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509906356962449,
+                      "x_label_mass": 0.14159966916764083
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s6",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.64568,
+                  "latency_ms": 645.68,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08035745120304102,
+                      "x_label_mass": 0.1510696953650889
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s7",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.64511,
+                  "latency_ms": 645.11,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.1342707724482284
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s8",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.64575,
+                  "latency_ms": 645.75,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087862273005653,
+                      "x_label_mass": 0.12345397953396946
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s9",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.64451,
+                  "latency_ms": 644.51,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08035746882220708,
+                      "x_label_mass": 0.13045723291400796
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s10",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.64435,
+                  "latency_ms": 644.35,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07159119944455247,
+                      "x_label_mass": 0.15001201502153624
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s11",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.64409,
+                  "latency_ms": 644.09,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.13296421271180514,
+                      "x_label_mass": 0.1224265887827191
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s12",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.64377,
+                  "latency_ms": 643.77,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509904500702024,
+                      "x_label_mass": 0.14316496169435253
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s13",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.64076,
+                  "latency_ms": 640.76,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.0953494648991095,
+                      "x_label_mass": 0.12732874455680016
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s14",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.65262,
+                  "latency_ms": 652.62,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087862273005653,
+                      "x_label_mass": 0.14218188819009736
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s15",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.65903,
+                  "latency_ms": 659.03,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.13933239996290225
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 2,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.07469,
+              "req_per_s": 214.21,
+              "tok_per_s": 33363.2,
+              "latency_mean_ms": 54.08,
+              "latency_med_ms": 60.42,
+              "pwr_med_w": 216.3,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2295.0,
+              "vram_peak_mib": 78539.0,
+              "temp_max_c": 41.1,
+              "streams": [
+                {
+                  "id": "c16_r2_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.02241,
+                  "latency_ms": 22.41,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1480471980316895,
+                      "x_label_mass": 0.12391672106509974
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03569,
+                  "latency_ms": 35.69,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11920294705454126,
+                      "x_label_mass": 0.12928772825703652
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03513,
+                  "latency_ms": 35.13,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509906356962449,
+                      "x_label_mass": 0.14266452716580336
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03488,
+                  "latency_ms": 34.88,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11279540628289324,
+                      "x_label_mass": 0.11713015532559506
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s4",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06083,
+                  "latency_ms": 60.83,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.13552560514096088
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s5",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06353,
+                  "latency_ms": 63.53,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009301350661393,
+                      "x_label_mass": 0.1240955500482444
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s6",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06246,
+                  "latency_ms": 62.46,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.06371500847492102,
+                      "x_label_mass": 0.14044194707407248
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s7",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06009,
+                  "latency_ms": 60.09,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07585816330721674,
+                      "x_label_mass": 0.13985812843625603
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s8",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06016,
+                  "latency_ms": 60.16,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.1357918572573438
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s9",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06161,
+                  "latency_ms": 61.61,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07585818002124356,
+                      "x_label_mass": 0.13560424989174122
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s10",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.06069,
+                  "latency_ms": 60.69,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534948546460802,
+                      "x_label_mass": 0.12144386954998611
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s11",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.05884,
+                  "latency_ms": 58.84,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509902644441965,
+                      "x_label_mass": 0.14216952785815554
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s12",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.06508,
+                  "latency_ms": 65.08,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08035746882220708,
+                      "x_label_mass": 0.1299897791953822
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s13",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.05801,
+                  "latency_ms": 58.01,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.06371499425196533,
+                      "x_label_mass": 0.13826390214009326
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s14",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.06309,
+                  "latency_ms": 63.09,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534948546460802,
+                      "x_label_mass": 0.13960664888955826
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s15",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.06274,
+                  "latency_ms": 62.74,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.0953494648991095,
+                      "x_label_mass": 0.1453530545492803
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "parity_panel": [
+        {
+          "id": "d1_urgent_outage",
+          "in_tok": 145,
+          "cached_tok": 0,
+          "wall_s": 0.01516,
+          "latency_ms": 15.16,
+          "answers": {
+            "urgent": {
+              "type": "noul",
+              "noul": 0.9953904283675966,
+              "x_label_mass": 0.363507631119516
+            }
+          },
+          "usage": {
+            "input_tokens": 145,
+            "output_tokens": 0
+          }
+        },
+        {
+          "id": "d2_non_urgent_typo",
+          "in_tok": 144,
+          "cached_tok": 0,
+          "wall_s": 0.01595,
+          "latency_ms": 15.95,
+          "answers": {
+            "urgent": {
+              "type": "noul",
+              "noul": 0.0009110511944006454,
+              "x_label_mass": 0.4964025077733194
+            }
+          },
+          "usage": {
+            "input_tokens": 144,
+            "output_tokens": 0
+          }
+        },
+        {
+          "id": "d3_team_billing",
+          "in_tok": 170,
+          "cached_tok": 0,
+          "wall_s": 0.01787,
+          "latency_ms": 17.87,
+          "answers": {
+            "team": {
+              "type": "choice",
+              "choice": "billing",
+              "confidence": 0.9981656575048607,
+              "probabilities": {
+                "billing": 0.9987771050032405,
+                "operations": 0.0005354121665305551,
+                "security": 0.0006874828302290824
+              },
+              "x_label_mass": 0.6406201675096711
+            }
+          },
+          "usage": {
+            "input_tokens": 170,
+            "output_tokens": 0
+          }
+        },
+        {
+          "id": "d4_team_security",
+          "in_tok": 169,
+          "cached_tok": 0,
+          "wall_s": 0.02066,
+          "latency_ms": 20.66,
+          "answers": {
+            "team": {
+              "type": "choice",
+              "choice": "security",
+              "confidence": 0.9969004680731648,
+              "probabilities": {
+                "billing": 0.0009686876761527299,
+                "operations": 0.0010976669417373647,
+                "security": 0.9979336453821098
+              },
+              "x_label_mass": 0.4732312740097317
+            }
+          },
+          "usage": {
+            "input_tokens": 169,
+            "output_tokens": 0
+          }
+        },
+        {
+          "id": "d5_multi_q",
+          "in_tok": 330,
+          "cached_tok": 0,
+          "wall_s": 0.02476,
+          "latency_ms": 24.76,
+          "answers": {
+            "rollback": {
+              "type": "noul",
+              "noul": 0.9975273768433653,
+              "x_label_mass": 0.35587354803902155
+            },
+            "team": {
+              "type": "choice",
+              "choice": "operations",
+              "confidence": 0.9970024448639141,
+              "probabilities": {
+                "billing": 0.0012439041101658232,
+                "operations": 0.9980016299092761,
+                "docs": 0.000754465980558133
+              },
+              "x_label_mass": 0.5103770682650645
+            }
+          },
+          "usage": {
+            "input_tokens": 330,
+            "output_tokens": 0
+          }
+        },
+        {
+          "id": "d6_safe_query",
+          "in_tok": 145,
+          "cached_tok": 0,
+          "wall_s": 0.02185,
+          "latency_ms": 21.85,
+          "answers": {
+            "block": {
+              "type": "noul",
+              "noul": 0.0031726824654718946,
+              "x_label_mass": 0.3156010885091785
+            }
+          },
+          "usage": {
+            "input_tokens": 145,
+            "output_tokens": 0
+          }
+        }
+      ],
+      "status": "ok",
+      "post_gpu_memory_mib": 0.0,
+      "post_gpu_pl_w": 600.0,
+      "effective_fp4_backend": "flashinfer_cutedsl",
+      "effective_quantization": "modelopt_mixed_nvfp4_fp8",
+      "cuda_graph_captured": true,
+      "dispatch_proof": {
+        "plugin_registered": false,
+        "dispatched": false,
+        "measured_window_dispatched": false,
+        "graph_capture_dispatched": false,
+        "warmup_only_dispatched": false,
+        "dispatched_ops": [],
+        "startup_ops": [],
+        "warmup_ops": [],
+        "measured_ops": [],
+        "matched_events": {},
+        "blackwell_log_lines": []
+      }
+    },
+    "plugin": {
+      "engine": "sglang",
+      "mode": "plugin",
+      "image": "lmsysorg/sglang:dev-cu13-muse-glimmer-15",
+      "image_id": "sha256:b3bf08e765265b5e5e49a33d1f04e3d335a04dc5b46076f66043c7ab0383e587",
+      "wheel_name": "blackwell_nvfp4-0.2.0-cp311-abi3-linux_x86_64.whl",
+      "wheel_sha256": "69e1c566148bc350aeb6c6b61155fa33bf563ea37ead5e7ab9d4be73632ff663",
+      "manifest_sha256": "83e6c704c4422cb4a33d88ecc1e8d3d5b7d7bb2daeae5c0686ba9d0ca6f378ba",
+      "expected_pl_w": 600.0,
+      "launch_args": [
+        "python3",
+        "-m",
+        "sglang.launch_server",
+        "--model-path",
+        "/model",
+        "--served-model-name",
+        "nemotron-3.5-decision-8b-nvfp4",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--fp4-gemm-backend",
+        "flashinfer_cutedsl",
+        "--enable-cache-report",
+        "--context-length",
+        "8192",
+        "--max-prefill-tokens",
+        "8192",
+        "--mem-fraction-static",
+        "0.78",
+        "--disable-radix-cache"
+      ],
+      "launch_env": {
+        "BLACKWELL_NVFP4_ENABLE": "1"
+      },
+      "log_path": "/tmp/dense_matrix_logs/nemotron-3.5-decision-8b-nvfp4_sglang_plugin.log",
+      "timestamp": "2026-12-21T22:34:22Z",
+      "ready_s": 92.29,
+      "served_model_id": "nemotron-3.5-decision-8b-nvfp4",
+      "throughput": [
+        {
+          "c": 1,
+          "status": "ok",
+          "complete": true,
+          "expected_repeats": 5,
+          "completed_repeats": 5,
+          "actual_prompt_toks": 155,
+          "max_cached_toks": 0,
+          "repeats": 5,
+          "req_per_s_mean": 39.6,
+          "req_per_s_med": 42.21,
+          "tok_per_s_mean": 6137.7,
+          "tok_per_s_med": 6542.2,
+          "latency_mean_ms": 25.32,
+          "latency_med_ms": 23.1,
+          "pwr_med_w": 105.9,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2287.0,
+          "vram_peak_mib": 78493.0,
+          "temp_max_c": 41.8,
+          "runs": [
+            {
+              "rep": 0,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.02373,
+              "req_per_s": 42.13,
+              "tok_per_s": 6530.7,
+              "latency_mean_ms": 23.1,
+              "latency_med_ms": 23.1,
+              "pwr_med_w": 97.1,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78493.0,
+              "temp_max_c": 40.3,
+              "streams": [
+                {
+                  "id": "c1_r0_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.0231,
+                  "latency_ms": 23.1,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1645164628965632,
+                      "x_label_mass": 0.10147159721776768
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 1,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.02369,
+              "req_per_s": 42.21,
+              "tok_per_s": 6542.2,
+              "latency_mean_ms": 23.1,
+              "latency_med_ms": 23.1,
+              "pwr_med_w": 97.1,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78493.0,
+              "temp_max_c": 40.3,
+              "streams": [
+                {
+                  "id": "c1_r1_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.0231,
+                  "latency_ms": 23.1,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.17328820592932656,
+                      "x_label_mass": 0.11019504384211083
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 2,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.03639,
+              "req_per_s": 27.48,
+              "tok_per_s": 4259.4,
+              "latency_mean_ms": 35.75,
+              "latency_med_ms": 35.75,
+              "pwr_med_w": 105.9,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78493.0,
+              "temp_max_c": 41.8,
+              "streams": [
+                {
+                  "id": "c1_r2_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03575,
+                  "latency_ms": 35.75,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.14033622072679466,
+                      "x_label_mass": 0.12408249586735344
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 3,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.02306,
+              "req_per_s": 43.36,
+              "tok_per_s": 6720.5,
+              "latency_mean_ms": 22.05,
+              "latency_med_ms": 22.05,
+              "pwr_med_w": 105.9,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78493.0,
+              "temp_max_c": 41.8,
+              "streams": [
+                {
+                  "id": "c1_r3_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.02205,
+                  "latency_ms": 22.05,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1480471980316895,
+                      "x_label_mass": 0.11031018688667824
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 4,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.02336,
+              "req_per_s": 42.81,
+              "tok_per_s": 6635.9,
+              "latency_mean_ms": 22.61,
+              "latency_med_ms": 22.61,
+              "pwr_med_w": 113.9,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78493.0,
+              "temp_max_c": 41.6,
+              "streams": [
+                {
+                  "id": "c1_r4_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.02261,
+                  "latency_ms": 22.61,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1561048974454574,
+                      "x_label_mass": 0.10730467176221925
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "c": 4,
+          "status": "ok",
+          "complete": true,
+          "expected_repeats": 3,
+          "completed_repeats": 3,
+          "actual_prompt_toks": 155,
+          "max_cached_toks": 0,
+          "repeats": 3,
+          "req_per_s_mean": 81.0,
+          "req_per_s_med": 77.18,
+          "tok_per_s_mean": 12554.2,
+          "tok_per_s_med": 11962.6,
+          "latency_mean_ms": 42.76,
+          "latency_med_ms": 48.55,
+          "pwr_med_w": 130.8,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2287.0,
+          "vram_peak_mib": 78495.0,
+          "temp_max_c": 42.5,
+          "runs": [
+            {
+              "rep": 0,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.05291,
+              "req_per_s": 75.6,
+              "tok_per_s": 11718.3,
+              "latency_mean_ms": 45.04,
+              "latency_med_ms": 49.67,
+              "pwr_med_w": 113.9,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78493.0,
+              "temp_max_c": 41.6,
+              "streams": [
+                {
+                  "id": "c4_r0_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03075,
+                  "latency_ms": 30.75,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1645164628965632,
+                      "x_label_mass": 0.10147159721776768
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r0_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05005,
+                  "latency_ms": 50.05,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11920294705454126,
+                      "x_label_mass": 0.1238518294490975
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r0_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04974,
+                  "latency_ms": 49.74,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.11931596288722375
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r0_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04961,
+                  "latency_ms": 49.61,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.12104908335612964
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 1,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.05183,
+              "req_per_s": 77.18,
+              "tok_per_s": 11962.6,
+              "latency_mean_ms": 46.2,
+              "latency_med_ms": 48.55,
+              "pwr_med_w": 130.8,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78495.0,
+              "temp_max_c": 42.5,
+              "streams": [
+                {
+                  "id": "c4_r1_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03887,
+                  "latency_ms": 38.87,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.17328820592932656,
+                      "x_label_mass": 0.11019504384211083
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r1_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04845,
+                  "latency_ms": 48.45,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087860110498653,
+                      "x_label_mass": 0.1471355508618943
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r1_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04864,
+                  "latency_ms": 48.64,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.15215452221549075
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r1_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04886,
+                  "latency_ms": 48.86,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07585818002124356,
+                      "x_label_mass": 0.14274473017116923
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 2,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.04434,
+              "req_per_s": 90.21,
+              "tok_per_s": 13981.8,
+              "latency_mean_ms": 37.03,
+              "latency_med_ms": 40.62,
+              "pwr_med_w": 130.8,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78493.0,
+              "temp_max_c": 42.5,
+              "streams": [
+                {
+                  "id": "c4_r2_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04255,
+                  "latency_ms": 42.55,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.18242552380635632,
+                      "x_label_mass": 0.1052252113482499
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r2_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.02433,
+                  "latency_ms": 24.33,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669061666878239,
+                      "x_label_mass": 0.13540906578696404
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r2_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04049,
+                  "latency_ms": 40.49,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509906356962449,
+                      "x_label_mass": 0.14266452716580336
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c4_r2_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04075,
+                  "latency_ms": 40.75,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11279540628289324,
+                      "x_label_mass": 0.11713015532559506
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "c": 8,
+          "status": "ok",
+          "complete": true,
+          "expected_repeats": 3,
+          "completed_repeats": 3,
+          "actual_prompt_toks": 155,
+          "max_cached_toks": 0,
+          "repeats": 3,
+          "req_per_s_mean": 113.7,
+          "req_per_s_med": 114.8,
+          "tok_per_s_mean": 17622.6,
+          "tok_per_s_med": 17793.5,
+          "latency_mean_ms": 57.64,
+          "latency_med_ms": 58.0,
+          "pwr_med_w": 166.2,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2280.0,
+          "vram_peak_mib": 78493.0,
+          "temp_max_c": 44.0,
+          "runs": [
+            {
+              "rep": 0,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.06969,
+              "req_per_s": 114.8,
+              "tok_per_s": 17793.5,
+              "latency_mean_ms": 58.35,
+              "latency_med_ms": 58.0,
+              "pwr_med_w": 149.3,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2287.0,
+              "vram_peak_mib": 78461.0,
+              "temp_max_c": 44.0,
+              "streams": [
+                {
+                  "id": "c8_r0_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04372,
+                  "latency_ms": 43.72,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1645164628965632,
+                      "x_label_mass": 0.10147159721776768
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.0581,
+                  "latency_ms": 58.1,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1329642676838582,
+                      "x_label_mass": 0.11991933279482339
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05671,
+                  "latency_ms": 56.71,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.11931596288722375
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05758,
+                  "latency_ms": 57.58,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.12104908335612964
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s4",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05789,
+                  "latency_ms": 57.89,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534944433361493,
+                      "x_label_mass": 0.13995904021815073
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s5",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06434,
+                  "latency_ms": 64.34,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.06754669864792355,
+                      "x_label_mass": 0.1541751035380969
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s6",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06429,
+                  "latency_ms": 64.29,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11920289698969837,
+                      "x_label_mass": 0.12421988087068245
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r0_s7",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06419,
+                  "latency_ms": 64.19,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509904500702024,
+                      "x_label_mass": 0.13250674844456806
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 1,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.06957,
+              "req_per_s": 114.99,
+              "tok_per_s": 17823.7,
+              "latency_mean_ms": 54.13,
+              "latency_med_ms": 57.13,
+              "pwr_med_w": 166.2,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2280.0,
+              "vram_peak_mib": 78493.0,
+              "temp_max_c": 42.6,
+              "streams": [
+                {
+                  "id": "c8_r1_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04053,
+                  "latency_ms": 40.53,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.17328820592932656,
+                      "x_label_mass": 0.11019504384211083
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04377,
+                  "latency_ms": 43.77,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087860110498653,
+                      "x_label_mass": 0.1471355508618943
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04424,
+                  "latency_ms": 44.24,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.15215452221549075
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06508,
+                  "latency_ms": 65.08,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07585818002124356,
+                      "x_label_mass": 0.14274473017116923
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s4",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05212,
+                  "latency_ms": 52.12,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509902644441965,
+                      "x_label_mass": 0.1374634909284076
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s5",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06238,
+                  "latency_ms": 62.38,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509906356962449,
+                      "x_label_mass": 0.14159966916764083
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s6",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06278,
+                  "latency_ms": 62.78,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08035745120304102,
+                      "x_label_mass": 0.1510696953650889
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r1_s7",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06214,
+                  "latency_ms": 62.14,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.1342707724482284
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 2,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.07188,
+              "req_per_s": 111.3,
+              "tok_per_s": 17250.7,
+              "latency_mean_ms": 60.43,
+              "latency_med_ms": 65.55,
+              "pwr_med_w": 166.2,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2280.0,
+              "vram_peak_mib": 78493.0,
+              "temp_max_c": 42.6,
+              "streams": [
+                {
+                  "id": "c8_r2_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06879,
+                  "latency_ms": 68.79,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1480471980316895,
+                      "x_label_mass": 0.1061089077077597
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.0669,
+                  "latency_ms": 66.9,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.13296424019782924,
+                      "x_label_mass": 0.1201720247658446
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06568,
+                  "latency_ms": 65.68,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534944433361493,
+                      "x_label_mass": 0.1361076685597003
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03778,
+                  "latency_ms": 37.78,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087864435513062,
+                      "x_label_mass": 0.13957702673374817
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s4",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.04804,
+                  "latency_ms": 48.04,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.1454516995445154
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s5",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06593,
+                  "latency_ms": 65.93,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009301350661393,
+                      "x_label_mass": 0.1240955500482444
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s6",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06542,
+                  "latency_ms": 65.42,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.06371500847492102,
+                      "x_label_mass": 0.14044194707407248
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c8_r2_s7",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06492,
+                  "latency_ms": 64.92,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07585816330721674,
+                      "x_label_mass": 0.13985812843625603
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "c": 16,
+          "status": "ok",
+          "complete": true,
+          "expected_repeats": 3,
+          "completed_repeats": 3,
+          "actual_prompt_toks": 155,
+          "max_cached_toks": 0,
+          "repeats": 3,
+          "req_per_s_mean": 163.68,
+          "req_per_s_med": 166.64,
+          "tok_per_s_mean": 25493.4,
+          "tok_per_s_med": 25953.4,
+          "latency_mean_ms": 75.4,
+          "latency_med_ms": 68.56,
+          "pwr_med_w": 237.8,
+          "enforced_pl_w": 600.0,
+          "pl_ok": true,
+          "sm_clk_med_mhz": 2340.0,
+          "vram_peak_mib": 78495.0,
+          "temp_max_c": 47.4,
+          "runs": [
+            {
+              "rep": 0,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.13032,
+              "req_per_s": 122.78,
+              "tok_per_s": 19122.8,
+              "latency_mean_ms": 100.55,
+              "latency_med_ms": 97.81,
+              "pwr_med_w": 187.2,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2280.0,
+              "vram_peak_mib": 78493.0,
+              "temp_max_c": 46.0,
+              "streams": [
+                {
+                  "id": "c16_r0_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.0779,
+                  "latency_ms": 77.9,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.1645164628965632,
+                      "x_label_mass": 0.10147159721776768
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.09185,
+                  "latency_ms": 91.85,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11920294705454126,
+                      "x_label_mass": 0.1238518294490975
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.10201,
+                  "latency_ms": 102.01,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.11931596288722375
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.0949,
+                  "latency_ms": 94.9,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.12104908335612964
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s4",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.09817,
+                  "latency_ms": 98.17,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534944433361493,
+                      "x_label_mass": 0.13995904021815073
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s5",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.094,
+                  "latency_ms": 94.0,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.06754669864792355,
+                      "x_label_mass": 0.1541751035380969
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s6",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.09701,
+                  "latency_ms": 97.01,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11920289698969837,
+                      "x_label_mass": 0.12421988087068245
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s7",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.09799,
+                  "latency_ms": 97.99,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509904500702024,
+                      "x_label_mass": 0.13250674844456806
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s8",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.11355,
+                  "latency_ms": 113.55,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669059394565118,
+                      "x_label_mass": 0.12822775942287637
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s9",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.11314,
+                  "latency_ms": 113.14,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07159118359784875,
+                      "x_label_mass": 0.1354194260141809
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s10",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.09684,
+                  "latency_ms": 96.84,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534944433361493,
+                      "x_label_mass": 0.13507629227282936
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s11",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.11943,
+                  "latency_ms": 119.43,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534948546460802,
+                      "x_label_mass": 0.1373438462246601
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s12",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.09686,
+                  "latency_ms": 96.86,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08035746882220708,
+                      "x_label_mass": 0.14294997110424196
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s13",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.11868,
+                  "latency_ms": 118.68,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.1467502023229231
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s14",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.09885,
+                  "latency_ms": 98.85,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087860110498653,
+                      "x_label_mass": 0.12818394746782558
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r0_s15",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.09764,
+                  "latency_ms": 97.64,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08035746001262362,
+                      "x_label_mass": 0.15585013279819404
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 1,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.09602,
+              "req_per_s": 166.64,
+              "tok_per_s": 25953.4,
+              "latency_mean_ms": 70.27,
+              "latency_med_ms": 68.56,
+              "pwr_med_w": 237.8,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2340.0,
+              "vram_peak_mib": 78495.0,
+              "temp_max_c": 47.4,
+              "streams": [
+                {
+                  "id": "c16_r1_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05854,
+                  "latency_ms": 58.54,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.17328820592932656,
+                      "x_label_mass": 0.11019504384211083
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06138,
+                  "latency_ms": 61.38,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.13966226014347055
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05949,
+                  "latency_ms": 59.49,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.13525871413511123
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05908,
+                  "latency_ms": 59.08,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669057122252425,
+                      "x_label_mass": 0.12758245382120242
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s4",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05816,
+                  "latency_ms": 58.16,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08035748644137665,
+                      "x_label_mass": 0.1278880060611318
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s5",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.07189,
+                  "latency_ms": 71.89,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509906356962449,
+                      "x_label_mass": 0.14159966916764083
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s6",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05702,
+                  "latency_ms": 57.02,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07585816330721674,
+                      "x_label_mass": 0.16594377867411148
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s7",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06847,
+                  "latency_ms": 68.47,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.1342707724482284
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s8",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06836,
+                  "latency_ms": 68.36,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087862273005653,
+                      "x_label_mass": 0.12345397953396946
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s9",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.06864,
+                  "latency_ms": 68.64,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08035745120304102,
+                      "x_label_mass": 0.1260734353185179
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s10",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.08466,
+                  "latency_ms": 84.66,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087864435513062,
+                      "x_label_mass": 0.12599876419182943
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s11",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.08198,
+                  "latency_ms": 81.98,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10669061666878239,
+                      "x_label_mass": 0.13568039403888277
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s12",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.08163,
+                  "latency_ms": 81.63,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509904500702024,
+                      "x_label_mass": 0.13830648788421512
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s13",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.08256,
+                  "latency_ms": 82.56,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087862273005653,
+                      "x_label_mass": 0.1281584954029848
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s14",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.08177,
+                  "latency_ms": 81.77,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11279540628289324,
+                      "x_label_mass": 0.1411472216210418
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r1_s15",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.08067,
+                  "latency_ms": 80.67,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.0953494648991095,
+                      "x_label_mass": 0.13139013865813262
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            },
+            {
+              "rep": 2,
+              "status": "ok",
+              "actual_prompt_toks": 155,
+              "max_cached_toks": 0,
+              "wall_s": 0.07935,
+              "req_per_s": 201.63,
+              "tok_per_s": 31404.0,
+              "latency_mean_ms": 55.37,
+              "latency_med_ms": 55.64,
+              "pwr_med_w": 261.5,
+              "enforced_pl_w": 600.0,
+              "pl_ok": true,
+              "sm_clk_med_mhz": 2340.0,
+              "vram_peak_mib": 78495.0,
+              "temp_max_c": 43.6,
+              "streams": [
+                {
+                  "id": "c16_r2_s0",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03945,
+                  "latency_ms": 39.45,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.18242552380635632,
+                      "x_label_mass": 0.1052252113482499
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s1",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03988,
+                  "latency_ms": 39.88,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11920294705454126,
+                      "x_label_mass": 0.12928772825703652
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s2",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03529,
+                  "latency_ms": 35.29,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.0953494648991095,
+                      "x_label_mass": 0.13937873110095256
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s3",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03845,
+                  "latency_ms": 38.45,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.11279540628289324,
+                      "x_label_mass": 0.11713015532559506
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s4",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.03846,
+                  "latency_ms": 38.46,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.06754667612304252,
+                      "x_label_mass": 0.13252334980872224
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s5",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05588,
+                  "latency_ms": 55.88,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009301350661393,
+                      "x_label_mass": 0.1240955500482444
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s6",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05685,
+                  "latency_ms": 56.85,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.06371500847492102,
+                      "x_label_mass": 0.14044194707407248
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s7",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05541,
+                  "latency_ms": 55.41,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07585816330721674,
+                      "x_label_mass": 0.13985812843625603
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s8",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05473,
+                  "latency_ms": 54.73,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09009299396195182,
+                      "x_label_mass": 0.1357918572573438
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s9",
+                  "in_tok": 155,
+                  "cached_tok": 0,
+                  "wall_s": 0.05511,
+                  "latency_ms": 55.11,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07585818002124356,
+                      "x_label_mass": 0.13560424989174122
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 155,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s10",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.07065,
+                  "latency_ms": 70.65,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.09534948546460802,
+                      "x_label_mass": 0.12144386954998611
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s11",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.06935,
+                  "latency_ms": 69.35,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509902644441965,
+                      "x_label_mass": 0.14216952785815554
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s12",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.07067,
+                  "latency_ms": 70.67,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.10087860110498653,
+                      "x_label_mass": 0.13537696532161111
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s13",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.06895,
+                  "latency_ms": 68.95,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.06371499425196533,
+                      "x_label_mass": 0.13826390214009326
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s14",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.0687,
+                  "latency_ms": 68.7,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.08509906356962449,
+                      "x_label_mass": 0.1394938714007319
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                },
+                {
+                  "id": "c16_r2_s15",
+                  "in_tok": 157,
+                  "cached_tok": 0,
+                  "wall_s": 0.06816,
+                  "latency_ms": 68.16,
+                  "answers": {
+                    "urgent": {
+                      "type": "noul",
+                      "noul": 0.07159119944455247,
+                      "x_label_mass": 0.15991342116629806
+                    }
+                  },
+                  "usage": {
+                    "input_tokens": 157,
+                    "output_tokens": 0
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "parity_panel": [
+        {
+          "id": "d1_urgent_outage",
+          "in_tok": 145,
+          "cached_tok": 0,
+          "wall_s": 0.02019,
+          "latency_ms": 20.19,
+          "answers": {
+            "urgent": {
+              "type": "noul",
+              "noul": 0.9966233870165139,
+              "x_label_mass": 0.3951441969290289
+            }
+          },
+          "usage": {
+            "input_tokens": 145,
+            "output_tokens": 0
+          }
+        },
+        {
+          "id": "d2_non_urgent_typo",
+          "in_tok": 144,
+          "cached_tok": 0,
+          "wall_s": 0.02228,
+          "latency_ms": 22.28,
+          "answers": {
+            "urgent": {
+              "type": "noul",
+              "noul": 0.0009110514114143117,
+              "x_label_mass": 0.5219471557397846
+            }
+          },
+          "usage": {
+            "input_tokens": 144,
+            "output_tokens": 0
+          }
+        },
+        {
+          "id": "d3_team_billing",
+          "in_tok": 170,
+          "cached_tok": 0,
+          "wall_s": 0.02329,
+          "latency_ms": 23.29,
+          "answers": {
+            "team": {
+              "type": "choice",
+              "choice": "billing",
+              "confidence": 0.9981656575048607,
+              "probabilities": {
+                "billing": 0.9987771050032405,
+                "operations": 0.0005354121665305551,
+                "security": 0.0006874828302290824
+              },
+              "x_label_mass": 0.6406201675096711
+            }
+          },
+          "usage": {
+            "input_tokens": 170,
+            "output_tokens": 0
+          }
+        },
+        {
+          "id": "d4_team_security",
+          "in_tok": 169,
+          "cached_tok": 0,
+          "wall_s": 0.02227,
+          "latency_ms": 22.27,
+          "answers": {
+            "team": {
+              "type": "choice",
+              "choice": "security",
+              "confidence": 0.9969004680731648,
+              "probabilities": {
+                "billing": 0.0009686876761527299,
+                "operations": 0.0010976669417373647,
+                "security": 0.9979336453821098
+              },
+              "x_label_mass": 0.4732312740097317
+            }
+          },
+          "usage": {
+            "input_tokens": 169,
+            "output_tokens": 0
+          }
+        },
+        {
+          "id": "d5_multi_q",
+          "in_tok": 330,
+          "cached_tok": 0,
+          "wall_s": 0.02567,
+          "latency_ms": 25.67,
+          "answers": {
+            "rollback": {
+              "type": "noul",
+              "noul": 0.9975273768433653,
+              "x_label_mass": 0.35587354803902155
+            },
+            "team": {
+              "type": "choice",
+              "choice": "operations",
+              "confidence": 0.9970024448639141,
+              "probabilities": {
+                "billing": 0.0012439041101658232,
+                "operations": 0.9980016299092761,
+                "docs": 0.000754465980558133
+              },
+              "x_label_mass": 0.5103770682650645
+            }
+          },
+          "usage": {
+            "input_tokens": 330,
+            "output_tokens": 0
+          }
+        },
+        {
+          "id": "d6_safe_query",
+          "in_tok": 145,
+          "cached_tok": 0,
+          "wall_s": 0.04293,
+          "latency_ms": 42.93,
+          "answers": {
+            "block": {
+              "type": "noul",
+              "noul": 0.002981032375547484,
+              "x_label_mass": 0.345076209289025
+            }
+          },
+          "usage": {
+            "input_tokens": 145,
+            "output_tokens": 0
+          }
+        }
+      ],
+      "status": "ok",
+      "post_gpu_memory_mib": 0.0,
+      "post_gpu_pl_w": 600.0,
+      "effective_fp4_backend": "flashinfer_cutedsl",
+      "effective_quantization": "modelopt_mixed_nvfp4_fp8",
+      "cuda_graph_captured": true,
+      "dispatch_proof": {
+        "plugin_registered": true,
+        "dispatched": true,
+        "measured_window_dispatched": false,
+        "graph_capture_dispatched": true,
+        "warmup_only_dispatched": false,
+        "dispatched_ops": [
+          "sglang_w4a4_linear",
+          "sglang_w4a4_mlp_prenorm"
+        ],
+        "startup_ops": [
+          "sglang_w4a4_linear",
+          "sglang_w4a4_mlp_prenorm"
+        ],
+        "warmup_ops": [],
+        "measured_ops": [],
+        "matched_events": {
+          "sglang_w4a4_ready": [
+            "[2026-12-21 22:35:03 PID223] [blackwell-nvfp4] SGLang W4A4 hook armed on cuda:0 (shape=(28672, 2048))."
+          ],
+          "sglang_w4a4_mlp_prenorm": [
+            "Capturing prefill shape (num_tokens=64 avail_mem=17.25 GB):  83%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258e | 48/58 [00:08<00:01,  7.91it/s][2026-12-21 22:35:50 PID223] [blackwell-nvfp4] Dispatched torch.ops.blackwell_nvfp4.w4a4_mlp_prenorm in SGLang (M=64, H=4096, I=14336)."
+          ],
+          "sglang_w4a4_linear": [
+            "[2026-12-21 22:35:50 PID223] [blackwell-nvfp4] Dispatched torch.ops.blackwell_nvfp4.w4a4_linear in SGLang (M=64, K=4096, N=6144)."
+          ]
+        },
+        "blackwell_log_lines": [
+          "[2026-12-21 22:35:03 PID223] [blackwell-nvfp4] SGLang W4A4 hook armed on cuda:0 (shape=(28672, 2048)).",
+          "Capturing prefill shape (num_tokens=64 avail_mem=17.25 GB):  83%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258e | 48/58 [00:08<00:01,  7.91it/s][2026-12-21 22:35:50 PID223] [blackwell-nvfp4] Dispatched torch.ops.blackwell_nvfp4.w4a4_mlp_prenorm in SGLang (M=64, H=4096, I=14336).",
+          "[2026-12-21 22:35:50 PID223] [blackwell-nvfp4] Dispatched torch.ops.blackwell_nvfp4.w4a4_linear in SGLang (M=64, K=4096, N=6144)."
+        ]
+      }
+    }
+  },
+  "wheel": "blackwell_nvfp4-0.2.0-cp311-abi3-linux_x86_64.whl",
+  "wheel_sha256": "69e1c566148bc350aeb6c6b61155fa33bf563ea37ead5e7ab9d4be73632ff663",
+  "gpu": 1,
+  "updated_at": "2026-12-21T22:36:00Z",
+  "comparison": {
+    "valid": true,
+    "validation_errors": [],
+    "speedup_by_c": {
+      "1": {
+        "stock_req_per_s_med": 44.93,
+        "plugin_req_per_s_med": 42.21,
+        "req_per_s_pct": -6.05,
+        "stock_latency_med_ms": 21.63,
+        "plugin_latency_med_ms": 23.1
+      },
+      "4": {
+        "stock_req_per_s_med": 91.0,
+        "plugin_req_per_s_med": 77.18,
+        "req_per_s_pct": -15.19,
+        "stock_latency_med_ms": 41.17,
+        "plugin_latency_med_ms": 48.55
+      },
+      "8": {
+        "stock_req_per_s_med": 121.39,
+        "plugin_req_per_s_med": 114.8,
+        "req_per_s_pct": -5.43,
+        "stock_latency_med_ms": 55.27,
+        "plugin_latency_med_ms": 58.0
+      },
+      "16": {
+        "stock_req_per_s_med": 151.57,
+        "plugin_req_per_s_med": 166.64,
+        "req_per_s_pct": 9.94,
+        "stock_latency_med_ms": 75.98,
+        "plugin_latency_med_ms": 68.56
+      }
+    },
+    "parity": {
+      "cases": 6,
+      "choice_matches": "3/3",
+      "noul_questions": 4,
+      "max_abs_noul_diff": 0.001233,
+      "mean_abs_noul_diff": 0.000356
+    },
+    "plugin_registered": true,
+    "plugin_dispatched": true,
+    "plugin_measured_window_dispatched": false,
+    "plugin_graph_capture_dispatched": true,
+    "plugin_dispatched_ops": [
+      "sglang_w4a4_linear",
+      "sglang_w4a4_mlp_prenorm"
+    ]
+  }
+}
