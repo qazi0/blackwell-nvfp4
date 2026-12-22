@@ -72,7 +72,8 @@ class MuseHybridSpecController:
         spec_attn_mode = getattr(
             getattr(worker, "server_args", None), "speculative_attention_mode", None
         )
-        if self.stage1_tree and spec_attn_mode == "decode":
+        self._decode_spec_attn_mode = spec_attn_mode == "decode"
+        if self.stage1_tree and self._decode_spec_attn_mode:
             logger.warning(
                 "Disabling Stage-1 Eagle tree verification because "
                 "speculative_attention_mode=decode (TRTLLMHAAttnBackend) does not "
@@ -1432,7 +1433,9 @@ class MuseHybridSpecController:
                 )
             if self._is_tier_a_eligible(ml0, cl0, cooldowns[0], streaks[0]):
                 if (
-                    64 not in self.linear_graph_runners
+                    not self._decode_spec_attn_mode
+                    and self.stage1_tree
+                    and 64 not in self.linear_graph_runners
                     and self.tree_v >= 64
                     and cl0 >= 48
                 ):
@@ -1453,6 +1456,13 @@ class MuseHybridSpecController:
                         match_len=ml0,
                         on_publish=on_publish,
                     )
+
+        # Decode-mode target_verify (TRTLLMHAAttnBackend) cannot execute flattened 1D
+        # Eagle masks. Single-request Stage-0 already returned via _run_linear_stage0
+        # above; multi-request decode batches fall back cleanly to stock K=16 DFlash-2.
+        if self._decode_spec_attn_mode:
+            self._step_counters["fallback"] += 1
+            return None
 
         # Step 3: Check Tier A (V=64 pure causal Stage-0 suffix verify, 0 ms draft).
         # Uses the identical streak/cold-start guard as Step 2 so cold-start

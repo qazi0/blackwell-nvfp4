@@ -1021,9 +1021,16 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
         extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].is_cp_active = lambda *a, **k: False
         extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].window_write_locs = lambda *a, **k: None
 
+        saved_nvfp4_mod = sys.modules.get("blackwell_nvfp4.ops.nvfp4_attn")
         saved_extra = {k: sys.modules[k] for k in extra_mods if k in sys.modules}
         sys.modules.update(extra_mods)
         try:
+            # Verify typing.get_type_hints works on resolve_spec_custom_mask (Any imported).
+            import typing as _typing
+
+            hints = _typing.get_type_hints(nvfp4_attn_mod.resolve_spec_custom_mask)
+            assert "default_causal_masks" in hints
+
             dispatched: List[Tuple[str, int, Any]] = []
             kv_stores: List[int] = []
 
@@ -1257,6 +1264,13 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
             # P1 #3: Passing a 49-row mask with bs=49 succeeds and returns exact shape.
             ok_slice = host._slice_xqa_mask(default_128, bs=49, q_len=128, window_left=-1)
             assert ok_slice.shape == (49, 128, 8)
+            # P1 (XQA exact stride & contiguity): padded words_per_row and non-contiguous views MUST fail closed!
+            padded_u16 = stub_torch.zeros((2, 16, 4), dtype=stub_torch.uint16, device="cuda:0")
+            with pytest.raises(ValueError, match="exact required"):
+                host._slice_xqa_mask(padded_u16, bs=2, q_len=16, window_left=-1)
+            noncontig_u16 = _FakeTensor((2, 16, 2), stub_torch.uint16, _FakeDevice("cuda:0"), contiguous=False)
+            with pytest.raises(ValueError, match="contiguous"):
+                host._slice_xqa_mask(noncontig_u16, bs=2, q_len=16, window_left=-1)
             # P0/P1: Non-default custom tree mask to XQA on SWA (window_left >= 0) MUST fail closed!
             with pytest.raises(RuntimeError, match="sliding-window"):
                 host._slice_xqa_mask(tree_u16, bs=2, q_len=64, window_left=2047)
@@ -1276,14 +1290,61 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
                 host._get_xqa_causal_mask(128, min_bs=50)
             # Cache hit during capture succeeds cleanly!
             assert host._get_xqa_causal_mask(128, min_bs=49) is default_128
+
+            # P1 (CUDA-graph lifetime): eager mask growth retires old tensor so its address stays alive!
+            import gc as _gc
+            import weakref as _weakref
+
+            old_128_ref = _weakref.ref(default_128)
+            stub_torch.cuda.is_current_stream_capturing = lambda: False
+
+            class _ArangeStub:
+                def __init__(self, n: int):
+                    self._n = n
+                def __getitem__(self, idx):
+                    return self
+                def __add__(self, other):
+                    return self
+                def __sub__(self, other):
+                    return self
+                def __rmul__(self, other):
+                    return self
+                def __rlshift__(self, other):
+                    return self
+                def clamp(self, lo, hi):
+                    return self
+                def to(self, dt_or_dev):
+                    return self
+                def unsqueeze(self, dim):
+                    return self
+                def expand(self, bs, *rest):
+                    return _FakeTensor((bs, 128, 8), stub_torch.uint16, _FakeDevice("cuda:0"), True)
+
+            stub_torch.arange = lambda n, dtype=None: _ArangeStub(n)
+            _FakeTensor.to = lambda self, dev: self
+            host._xqa_retired_spec_dec_masks = []
+            grown = host._get_xqa_causal_mask(128, min_bs=50)
+            assert grown.shape == (50, 128, 8)
+            assert default_128 in host._xqa_retired_spec_dec_masks
+            assert host._is_default_xqa_causal_mask(default_128) is True
+            del default_128
+            _gc.collect()
+            assert old_128_ref() is not None, "Old captured mask was freed after eager growth!"
         finally:
             sys.modules.pop("blackwell_nvfp4.integrations.sglang.attn_hooks", None)
-            sys.modules.pop("blackwell_nvfp4.ops.nvfp4_attn", None)
+            if saved_nvfp4_mod is not None:
+                sys.modules["blackwell_nvfp4.ops.nvfp4_attn"] = saved_nvfp4_mod
+            else:
+                sys.modules.pop("blackwell_nvfp4.ops.nvfp4_attn", None)
             for k in extra_mods:
+                if k == "blackwell_nvfp4.ops.nvfp4_attn":
+                    continue
                 if k in saved_extra:
                     sys.modules[k] = saved_extra[k]
                 else:
                     sys.modules.pop(k, None)
+            if hasattr(_FakeTensor, "to"):
+                delattr(_FakeTensor, "to")
 
     # 5) Static & structural contract checks on trtllm_mha_backend.py, spec_info.py, muse_hybrid_spec.py,
     #    nvfp4_attn_ops.cu, and scripts/serve.sh for Astra P0/P1/P2 invariants.
@@ -1293,17 +1354,25 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
     ops_cu = (REPO_ROOT / "csrc" / "bindings" / "nvfp4_attn_ops.cu").read_text(encoding="utf-8")
     serve_sh = (REPO_ROOT / "scripts" / "serve.sh").read_text(encoding="utf-8")
 
-    # P0 #1: trtllm_mha_backend.py checks spec_info.custom_mask and fails closed; hybrid disables stage1_tree in decode mode.
-    assert "spec_custom_mask = getattr(" in trtllm_src
+    # P0 #1 & Split-batch: trtllm_mha_backend.py validates spec_info.custom_mask BEFORE KV store,
+    # disables split-batch for non-default masks, and hybrid disables stage1/Eagle Tier-A in decode mode.
+    fe_src = trtllm_src[trtllm_src.index("def forward_extend(") :]
+    assert "spec_custom_mask = (" in fe_src
+    assert fe_src.index("spec_custom_mask = (") < fe_src.index("self.kv_layers.layer(layer.layer_id).store(")
+    assert "has_custom_non_default_mask =" in trtllm_src
     assert "TRTLLMHAAttnBackend decode-mode target_verify does not" in trtllm_src
-    assert 'spec_attn_mode == "decode"' in hybrid_src
+    assert 'self._decode_spec_attn_mode = spec_attn_mode == "decode"' in hybrid_src
+    assert "if self._decode_spec_attn_mode:" in hybrid_src
     assert "if self.stage1_tree:" in hybrid_src
 
     # P1 #2: C++ rejects float16/bfloat16 masks (requires kUInt16 or kShort).
     assert ops_cu.count("cm.scalar_type() == at::kUInt16 || cm.scalar_type() == at::kShort") == 2
 
-    # P1 #3 & #4: trtllm_mha_backend preallocates (32, 48, 64, 128, 256, 512), checks capture miss, and bounds-checks bs.
+    # P1 #3 & #4: trtllm_mha_backend preallocates (32, 48, 64, 128, 256, 512), retires grown masks,
+    # enforces exact XQA stride + contiguity, checks capture miss, and bounds-checks bs.
     assert "for _stage0_q in (32, 48, 64, 128, 256, 512):" in trtllm_src
+    assert "_xqa_retired_spec_dec_masks" in trtllm_src
+    assert "!= exact required" in trtllm_src
     assert "XQA causal mask cache miss during CUDA graph capture" in trtllm_src
     assert "XQA mask batch capacity" in trtllm_src
     assert "FlashInfer XQA does not support custom tree masks on sliding-window layers" in trtllm_src
@@ -1311,6 +1380,169 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
     # P1 #5: Unified 512 max verify default across spec_info.py and muse_hybrid_spec.py.
     assert 'os.environ.get("MUSE_TURBO_MAX_VERIFY_TOKENS", "512")' in spec_src
     assert 'os.environ.get("MUSE_TURBO_MAX_VERIFY_TOKENS", "512")' in hybrid_src
+
+    # 6) Direct runtime check of _run_fixed_q_len_decode split-batch guard (P0) and
+    #    MuseHybridSpecController.try_hybrid_decode decode-mode Tier-A routing (P1).
+    import ast as _ast
+
+    with _patched_torch_and_sglang(use_stub_torch=True) as stub_torch:
+        trt_ast = _ast.parse(trtllm_src)
+        trt_cls = next(
+            n for n in trt_ast.body if isinstance(n, _ast.ClassDef) and n.name == "TRTLLMHAAttnBackend"
+        )
+        run_ns: Dict[str, Any] = {
+            "torch": stub_torch,
+            "Optional": Optional,
+            "_XQA_SEMAPHORE_BYTES": 0,
+            "flashinfer": types.SimpleNamespace(decode=types.SimpleNamespace()),
+            "envs": types.SimpleNamespace(
+                SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR=types.SimpleNamespace(get=lambda: 0.0)
+            ),
+        }
+        for node in trt_cls.body:
+            if isinstance(node, _ast.FunctionDef) and node.name in {
+                "_default_xqa_causal_masks",
+                "_is_default_xqa_causal_mask",
+                "_resolve_native_custom_mask",
+                "_slice_xqa_mask",
+                "_run_fixed_q_len_decode",
+            }:
+                exec(compile(_ast.Module(body=[node], type_ignores=[]), "trtllm_mha_backend.py", "exec"), run_ns)
+
+        seen_nv: List[Tuple[Tuple[int, ...], Tuple[int, ...]]] = []
+
+        class _SplitHost:
+            is_xqa_impl = True
+            q_data_type = stub_torch.bfloat16
+            decode_seq_len_splits = 2
+            decode_split_hoist = False
+            max_kv_len = 256
+            workspace_buffer = stub_torch.zeros((64,), dtype=stub_torch.uint8, device="cuda:0")
+            _multi_ctas_kv_counter_buffer = None
+            _xqa_spec_dec_mask = None
+            _xqa_spec_dec_masks: Dict[int, Any] = {}
+            _xqa_retired_spec_dec_masks: List[Any] = []
+            _sm120_nvfp4_attn_fp8_tc = False
+            _sm120_bf16_swa_attn = True
+            _sm120_nvfp4_attn_mod = types.SimpleNamespace(
+                can_run_nvfp4_nope_attn=lambda *a, **k: True,
+                nvfp4_nope_attn=lambda q, kv, bt, sl, *, custom_mask=None, **kw: (
+                    seen_nv.append((sl.shape, custom_mask.shape)),
+                    stub_torch.zeros(q.shape, dtype=stub_torch.bfloat16, device="cuda:0"),
+                )[1],
+            )
+            _default_xqa_causal_masks = run_ns["_default_xqa_causal_masks"]
+            _is_default_xqa_causal_mask = run_ns["_is_default_xqa_causal_mask"]
+            _resolve_native_custom_mask = run_ns["_resolve_native_custom_mask"]
+            _slice_xqa_mask = run_ns["_slice_xqa_mask"]
+            _run_fixed_q_len_decode = run_ns["_run_fixed_q_len_decode"]
+
+            def _full_attn_kv_split_scope(self, **kw):
+                return _null_cm()
+
+        # If split-batch were NOT disabled, torch.argsort (not on stub_torch) would be called
+        # and each group would have sl.shape == (1,). With the fix, num_splits == 1 -> single call (2,).
+        q_split = stub_torch.zeros((32, 32, 128), dtype=stub_torch.bfloat16, device="cuda:0")
+        kv_split = (
+            stub_torch.zeros((4, 2, 16, 64), dtype=stub_torch.uint8, device="cuda:0"),
+            stub_torch.zeros((4, 2, 16, 64), dtype=stub_torch.uint8, device="cuda:0"),
+        )
+        sf_split = (
+            stub_torch.zeros((4, 2, 16, 8), dtype=stub_torch.uint8, device="cuda:0"),
+            stub_torch.zeros((4, 2, 16, 8), dtype=stub_torch.uint8, device="cuda:0"),
+        )
+        bt_split = stub_torch.zeros((2, 4), dtype=stub_torch.int32, device="cuda:0")
+        sl_split = stub_torch.zeros((2,), dtype=stub_torch.int32, device="cuda:0")
+        m_split = stub_torch.zeros((2, 16, 2), dtype=stub_torch.uint16, device="cuda:0")
+        _SplitHost()._run_fixed_q_len_decode(
+            q_split, kv_split, bt_split, sl_split,
+            bmm1_scale=1.0, bmm2_scale=1.0, window_left=-1, sinks=None,
+            q_len_per_req=16, kv_cache_sf=sf_split, mask=m_split,
+        )
+        assert seen_nv == [((2,), (2, 16, 2))], f"Expected unsplit custom-mask dispatch, got {seen_nv}"
+
+        # Verify MuseHybridSpecController.try_hybrid_decode in decode mode:
+        #   - bs=1 Tier A without K=64 graph routes to _run_linear_stage0 (NEVER Eagle 1D mask)
+        #   - bs=2 all_tier_a=True falls back cleanly to None (stock K=16, NEVER Eagle 1D mask)
+        hyb_ast = _ast.parse(hybrid_src)
+        hyb_cls = next(
+            n for n in hyb_ast.body if isinstance(n, _ast.ClassDef) and n.name == "MuseHybridSpecController"
+        )
+        hyb_ns: Dict[str, Any] = {"torch": stub_torch, "Optional": Optional, "Any": Any, "Tuple": Tuple}
+        for node in hyb_cls.body:
+            if isinstance(node, _ast.FunctionDef) and node.name == "try_hybrid_decode":
+                exec(compile(_ast.Module(body=[node], type_ignores=[]), "muse_hybrid_spec.py", "exec"), hyb_ns)
+
+        class _Scalar:
+            def __init__(self, v: int):
+                self._v = v
+            def item(self) -> int:
+                return self._v
+
+        class _SeqLens:
+            def __init__(self, vals: List[int]):
+                self._vals = vals
+            def __len__(self) -> int:
+                return len(self._vals)
+            def to(self, *a, **k):
+                return self
+            def __getitem__(self, i: int):
+                return _Scalar(self._vals[i])
+            def tolist(self):
+                return list(self._vals)
+
+        class _HybridHost:
+            worker = types.SimpleNamespace(_verify_planner=None, _need_mamba_verify_commit=False)
+            stage0_suffix = True
+            stage1_tree = False
+            _decode_spec_attn_mode = True
+            tier_c_k128 = False
+            mega_k = 512
+            tree_v = 64
+            max_bs = 2
+            device = "cuda:0"
+            linear_graph_runners: Dict[int, Any] = {}
+            tree_builder = object()
+            tree_graph_runner = None
+            _profile_steps = 0
+            try_hybrid_decode = hyb_ns["try_hybrid_decode"]
+
+            def __init__(self):
+                self._step_counters = {"fallback": 0, "tier_a": 0}
+                self.linear_calls: List[Tuple[str, int]] = []
+
+            def _resolve_prefix_lens_cpu(self, batch, draft_input, prefix_lens):
+                return _SeqLens([128] * len(batch.seq_lens)), 128 * len(batch.seq_lens)
+
+            def _sync_and_query_suffix(self, batch):
+                bs = len(batch.seq_lens)
+                return ([True] * bs, [12] * bs, [[1] * 60 for _ in range(bs)], [0] * bs, [2] * bs)
+
+            def _is_tier_a_eligible(self, ml, cl, cd, st):
+                return True
+
+            def _run_linear_stage0(self, *, mode_name, verify_k, **kw):
+                self.linear_calls.append((mode_name, verify_k))
+                return ("LINEAR_STAGE0", verify_k)
+
+        def _make_batch(bs: int):
+            return types.SimpleNamespace(
+                seq_lens=_SeqLens([128] * bs),
+                sampling_info=types.SimpleNamespace(facts=types.SimpleNamespace(watermark=False)),
+                return_logprob=False,
+                hisparse_coordinator=None,
+                reqs=[],
+            )
+
+        hh1 = _HybridHost()
+        di1 = types.SimpleNamespace(verified_id=_SeqLens([1]), bonus_tokens=_SeqLens([1]))
+        res1 = hh1.try_hybrid_decode(_make_batch(1), di1, lambda *a: None)
+        assert res1 == ("LINEAR_STAGE0", 64) and hh1.linear_calls == [("tier_a", 64)]
+
+        hh2 = _HybridHost()
+        di2 = types.SimpleNamespace(verified_id=_SeqLens([1, 2]), bonus_tokens=_SeqLens([1, 2]))
+        res2 = hh2.try_hybrid_decode(_make_batch(2), di2, lambda *a: None)
+        assert res2 is None and hh2._step_counters["fallback"] == 1
 
     # P2 #7: serve.sh muse-capacity GPU-specific 32 GB vs 96 GB defaults.
     assert 'CAPACITY_MAX_TOTAL_TOKENS="${MUSE_CAPACITY_MAX_TOTAL_TOKENS:-131072}"' in serve_sh

@@ -546,6 +546,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         self._xqa_spec_dec_mask = None
         self._xqa_spec_dec_masks: dict[int, torch.Tensor] = {}
+        self._xqa_retired_spec_dec_masks: list[torch.Tensor] = []
         server_args_obj = getattr(model_runner, "server_args", None)
         self._xqa_spec_dec_max_bs = max(
             int(getattr(model_runner, "max_running_requests", 1) or 1) + 1,
@@ -1984,6 +1985,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         bits = (row + 1 - 16 * word).clamp(0, 16)
         mask = ((1 << bits) - 1).to(torch.uint16)
         tensor = mask.unsqueeze(0).expand(target_bs, -1, -1).contiguous().to(self.device)
+        if cached is not None:
+            # Keep replaced mask storage alive in case an earlier CUDA graph captured it.
+            retired = getattr(self, "_xqa_retired_spec_dec_masks", None)
+            if retired is None:
+                retired = []
+                self._xqa_retired_spec_dec_masks = retired
+            retired.append(cached)
         self._xqa_spec_dec_masks[q_len] = tensor
         if (
             self.speculative_num_draft_tokens
@@ -1999,6 +2007,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         for cached in self._xqa_spec_dec_masks.values():
             if cached is not None:
                 masks.append(cached)
+        for retired in getattr(self, "_xqa_retired_spec_dec_masks", ()):
+            if retired is not None:
+                masks.append(retired)
         return tuple(masks)
 
     def _is_default_xqa_causal_mask(self, mask: Optional[torch.Tensor]) -> bool:
@@ -2087,10 +2098,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             raise ValueError(
                 f"XQA mask must be uint16/int16, got dtype={mask.dtype}"
             )
-        min_words = (q_len + 31) // 32 * 2
-        if mask.shape[2] < min_words:
+        expected_words = (q_len + 31) // 32 * 2
+        if mask.shape[2] != expected_words:
             raise ValueError(
-                f"XQA mask words_per_row {mask.shape[2]} < required {min_words} for q_len={q_len}"
+                f"XQA mask words_per_row {mask.shape[2]} != exact required {expected_words} for q_len={q_len}"
+            )
+        if not mask.is_contiguous():
+            raise ValueError(
+                f"XQA mask must be contiguous [>=B, {q_len}, {expected_words}], got non-contiguous strides"
             )
         if window_left >= 0 and not self._is_default_xqa_causal_mask(mask):
             raise RuntimeError(
@@ -2272,8 +2287,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         num_requests = seq_lens.shape[0]
         # A sliding-window layer reads at most window_left + 1 tokens per request, so
         # its requests are already balanced and length groups only add launches.
+        # Also disable request splitting for per-request custom tree masks so rows
+        # are never reordered out of alignment with `mask`.
+        has_custom_non_default_mask = (
+            mask is not None and not self._is_default_xqa_causal_mask(mask)
+        )
         num_splits = (
-            1 if window_left >= 0 else min(self.decode_seq_len_splits, num_requests)
+            1
+            if (window_left >= 0 or has_custom_non_default_mask)
+            else min(self.decode_seq_len_splits, num_requests)
         )
         if num_splits == 1:
             return run_group(query, block_tables, seq_lens, out)
@@ -2500,6 +2522,58 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "Native NVFP4 TRT-LLM prefill does not yet support context parallelism."
             )
 
+        uses_decode_kernel = (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        )
+        # Validate decode-mode custom tree masks BEFORE storing KV so invalid masks
+        # fail closed without mutating cache state.
+        spec_custom_mask = (
+            getattr(getattr(forward_batch, "spec_info", None), "custom_mask", None)
+            if uses_decode_kernel
+            else None
+        )
+        if (
+            uses_decode_kernel
+            and spec_custom_mask is not None
+            and not (
+                forward_batch.forward_mode.is_target_verify()
+                and layer.attn_type == AttentionType.ENCODER_ONLY
+            )
+            and not self.forward_metadata.is_ragged_verify
+        ):
+            q_len_check = int(self.forward_metadata.max_seq_len_q)
+            bs_check = int(self.forward_metadata.cache_seqlens_int32.shape[0])
+            if q_len_check > 64:
+                raise RuntimeError(
+                    f"TRTLLMHAAttnBackend decode-mode target_verify does not "
+                    f"support custom tree masks for q_len={q_len_check} (> 64); "
+                    "disable Stage-1 tree verification (MUSE_TURBO_STAGE1_TREE=0) "
+                    "or use prefill speculative attention mode."
+                )
+            try:
+                self._resolve_native_custom_mask(
+                    spec_custom_mask, bs_check, q_len_check
+                )
+            except ValueError as exc:
+                raise RuntimeError(
+                    "TRTLLMHAAttnBackend decode-mode target_verify does not "
+                    f"support spec_info.custom_mask ({exc}); disable Stage-1 "
+                    "tree verification (MUSE_TURBO_STAGE1_TREE=0) or use "
+                    "prefill speculative attention mode."
+                ) from exc
+            if layer.sliding_window_size >= 0 and (
+                not self.is_xqa_impl
+                or not self._sm120_bf16_swa_attn
+                or self._sm120_nvfp4_attn_mod is None
+                or q_len_check < 5
+            ):
+                raise RuntimeError(
+                    "TRTLLMHAAttnBackend decode-mode SWA verify does not support "
+                    f"custom tree masks for q_len={q_len_check}; use native "
+                    "bf16_swa_attn (q_len in [5, 64]) or prefill speculative attention mode."
+                )
+
         # The fused path writes rank-local K/V directly to cache. CP needs
         # the strategy to gather K/V into full logical token order first.
         use_fused_fp8_path = self._should_use_fused_fp8_path(
@@ -2542,11 +2616,6 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         v,
                         *self._kv_write_scales(layer),
                     )
-
-        uses_decode_kernel = (
-            forward_batch.forward_mode.is_target_verify()
-            or forward_batch.forward_mode.is_draft_extend_v2()
-        )
 
         q_scale = 1.0
         uses_trtllm_gen_fp4_extend = uses_native_fp4 and not self.is_xqa_impl

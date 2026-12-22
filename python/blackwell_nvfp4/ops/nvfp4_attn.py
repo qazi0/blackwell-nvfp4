@@ -15,7 +15,7 @@ import math
 import os
 import threading
 from pathlib import Path
-from typing import Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
 
