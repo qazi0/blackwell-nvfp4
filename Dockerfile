@@ -1,6 +1,11 @@
 # SGLang container image with blackwell-nvfp4 SM120a AOT package, kernels, and overlays
 FROM lmsysorg/sglang:dev-cu13-muse-glimmer-15@sha256:b3bf08e765265b5e5e49a33d1f04e3d335a04dc5b46076f66043c7ab0383e587
 
+LABEL org.opencontainers.image.source="https://github.com/qazi0/blackwell-nvfp4" \
+      org.opencontainers.image.description="SM120a Blackwell dense NVFP4 PTX kernels, Split-KV FlashAttention, and hybrid speculative SGLang image" \
+      org.opencontainers.image.licenses="MITNC-1.0" \
+      org.opencontainers.image.version="0.2.0"
+
 ARG BLACKWELL_NVFP4_CPU_ONLY=OFF
 ARG BLACKWELL_NVFP4_INCLUDE_PTX=OFF
 
