@@ -119,10 +119,19 @@ class _FakeTensor:
     def numel(self) -> int:
         return math.prod(self.shape) if self.shape else 1
 
+    def __getitem__(self, item: Any) -> "_FakeTensor":
+        if isinstance(item, slice):
+            start, stop, step = item.indices(self.shape[0])
+            new_dim0 = len(range(start, stop, step))
+            return _FakeTensor((new_dim0,) + self.shape[1:], self.dtype, self.device, self._contiguous)
+        return self
+
 
 def _make_stub_torch() -> types.ModuleType:
     mod = types.ModuleType("torch")
     mod.bfloat16 = _FakeDtype("bfloat16", 2)
+    mod.uint16 = _FakeDtype("uint16", 2)
+    mod.int16 = _FakeDtype("int16", 2)
     mod.uint8 = _FakeDtype("uint8", 1)
     mod.float8_e4m3fn = _FakeDtype("float8_e4m3fn", 1)
     mod.float32 = _FakeDtype("float32", 4)
@@ -942,6 +951,58 @@ def test_p1_shape_aware_wide_n_cap_preserved_under_launcher_and_dockerfile_env()
                     sys.modules.pop(k, None)
 
 
+def test_attn_hooks_custom_mask_resolution_stage0_q64():
+    """Default 16-row SGLang causal masks drop to None on q_len=64 Stage-0 verify; mismatched non-default masks fall back."""
+    with _patched_torch_and_sglang(use_stub_torch=True) as stub_torch:
+        extra_mods = {
+            "blackwell_nvfp4": types.ModuleType("blackwell_nvfp4"),
+            "blackwell_nvfp4.ops": types.ModuleType("blackwell_nvfp4.ops"),
+            "blackwell_nvfp4.ops.nvfp4_attn": types.ModuleType("blackwell_nvfp4.ops.nvfp4_attn"),
+            "blackwell_nvfp4.workspace": types.ModuleType("blackwell_nvfp4.workspace"),
+            "blackwell_nvfp4.integrations": types.ModuleType("blackwell_nvfp4.integrations"),
+            "blackwell_nvfp4.integrations.sglang": types.ModuleType("blackwell_nvfp4.integrations.sglang"),
+        }
+        extra_mods["blackwell_nvfp4.ops.nvfp4_attn"].bf16_swa_attn = lambda *a, **k: None
+        extra_mods["blackwell_nvfp4.ops.nvfp4_attn"].can_run_bf16_swa_attn = lambda *a, **k: True
+        extra_mods["blackwell_nvfp4.ops.nvfp4_attn"].can_run_nvfp4_nope_attn = lambda *a, **k: True
+        extra_mods["blackwell_nvfp4.ops.nvfp4_attn"].nvfp4_nope_attn = lambda *a, **k: None
+        extra_mods["blackwell_nvfp4.ops.nvfp4_attn"].warmup_nvfp4_attn = lambda *a, **k: True
+        extra_mods["blackwell_nvfp4.workspace"].is_sm120_device = lambda *a, **k: True
+        saved_extra = {k: sys.modules[k] for k in extra_mods if k in sys.modules}
+        sys.modules.update(extra_mods)
+        try:
+            ah = _load_module_from_path(
+                "blackwell_nvfp4.integrations.sglang.attn_hooks",
+                PYTHON_SRC / "blackwell_nvfp4" / "integrations" / "sglang" / "attn_hooks.py",
+            )
+            default_16 = stub_torch.zeros((49, 16, 2), dtype=stub_torch.int16)
+            cached_64 = stub_torch.zeros((49, 64, 4), dtype=stub_torch.int16)
+            backend = types.SimpleNamespace(
+                _xqa_spec_dec_mask=default_16,
+                _xqa_spec_dec_masks={16: default_16, 64: cached_64},
+            )
+            # Default 16-row and 64-row causal masks both map to built-in causal (custom_mask=None).
+            assert ah._resolve_custom_mask(backend, None, bs=1, q_len=64) == (True, None)
+            assert ah._resolve_custom_mask(backend, default_16, bs=1, q_len=64) == (True, None)
+            assert ah._resolve_custom_mask(backend, cached_64, bs=1, q_len=64) == (True, None)
+
+            # A genuine tree mask of matching shape passes through sliced to bs.
+            tree_64 = stub_torch.zeros((4, 64, 4), dtype=stub_torch.int16)
+            ok, sliced = ah._resolve_custom_mask(backend, tree_64, bs=2, q_len=64)
+            assert ok is True and sliced is not None and sliced.shape == (2, 64, 4)
+
+            # An unrelated mismatched mask returns (False, None) so the hook falls back cleanly.
+            bad_tree = stub_torch.zeros((4, 16, 2), dtype=stub_torch.int16)
+            assert ah._resolve_custom_mask(backend, bad_tree, bs=2, q_len=64) == (False, None)
+        finally:
+            sys.modules.pop("blackwell_nvfp4.integrations.sglang.attn_hooks", None)
+            for k in extra_mods:
+                if k in saved_extra:
+                    sys.modules[k] = saved_extra[k]
+                else:
+                    sys.modules.pop(k, None)
+
+
 # ---------------------------------------------------------------------------
 # 5. P2: Zero em-dash hygiene across all Phase 7 owned files
 # ---------------------------------------------------------------------------
@@ -952,6 +1013,7 @@ def test_p1_shape_aware_wide_n_cap_preserved_under_launcher_and_dockerfile_env()
     [
         "sglang_overlays/python/muse_sm120_t4a.py",
         "python/blackwell_nvfp4/integrations/sglang/linear_hooks.py",
+        "python/blackwell_nvfp4/integrations/sglang/attn_hooks.py",
         "csrc/sm120_nvfp4_swapab.cuh",
         "csrc/bindings/nvfp4_attn_ops.cu",
         "csrc/kernels/sm120_nvfp4_nope_attn.cuh",

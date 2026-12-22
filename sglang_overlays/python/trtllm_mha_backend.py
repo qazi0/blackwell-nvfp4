@@ -545,17 +545,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             DecodeGroupPlans() if self.decode_split_hoist else None
         )
         self._xqa_spec_dec_mask = None
+        self._xqa_spec_dec_masks: dict[int, torch.Tensor] = {}
+        self._xqa_spec_dec_max_bs = model_runner.max_running_requests + 1
         if self.is_xqa_impl and self.speculative_num_draft_tokens:
-            draft_len = self.speculative_num_draft_tokens
-            max_bs = model_runner.max_running_requests + 1
-            words_per_row = (draft_len + 31) // 32 * 2
-            row = torch.arange(draft_len, dtype=torch.int32)[:, None]
-            word = torch.arange(words_per_row, dtype=torch.int32)[None, :]
-            bits = (row + 1 - 16 * word).clamp(0, 16)
-            mask = ((1 << bits) - 1).to(torch.uint16)
-            self._xqa_spec_dec_mask = (
-                mask.unsqueeze(0).expand(max_bs, -1, -1).contiguous().to(self.device)
+            self._xqa_spec_dec_mask = self._get_xqa_causal_mask(
+                self.speculative_num_draft_tokens
             )
+            # Pre-allocate Stage-0 suffix causal masks before CUDA graph capture.
+            for _stage0_q in (64, 128):
+                self._get_xqa_causal_mask(_stage0_q)
         self._prims_ts = self._init_prims_ts(model_runner)
         self._sm120_nvfp4_attn_mod = None
         self._sm120_nvfp4_attn_fp8_tc = (
@@ -1952,6 +1950,32 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             v_cache = canonicalize_stride(v_cache)
         return k_cache, v_cache
 
+    def _get_xqa_causal_mask(self, q_len: int) -> Optional[torch.Tensor]:
+        if not self.is_xqa_impl or q_len <= 1:
+            return None
+        cached = self._xqa_spec_dec_masks.get(q_len)
+        if cached is not None:
+            return cached
+        max_bs = self._xqa_spec_dec_max_bs
+        words_per_row = (q_len + 31) // 32 * 2
+        row = torch.arange(q_len, dtype=torch.int32)[:, None]
+        word = torch.arange(words_per_row, dtype=torch.int32)[None, :]
+        bits = (row + 1 - 16 * word).clamp(0, 16)
+        mask = ((1 << bits) - 1).to(torch.uint16)
+        tensor = mask.unsqueeze(0).expand(max_bs, -1, -1).contiguous().to(self.device)
+        self._xqa_spec_dec_masks[q_len] = tensor
+        return tensor
+
+    def _is_default_xqa_causal_mask(self, mask: Optional[torch.Tensor]) -> bool:
+        if mask is None:
+            return True
+        if self._xqa_spec_dec_mask is not None and mask is self._xqa_spec_dec_mask:
+            return True
+        for cached in self._xqa_spec_dec_masks.values():
+            if mask is cached:
+                return True
+        return False
+
     def _get_nvfp4_bmm_scales(self, layer: RadixAttention) -> tuple[float, float]:
         assert self.is_nvfp4_kvcache
         return self.kv_cache_quant_method.get_bmm_scales(layer.layer_id)
@@ -2009,7 +2033,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     ):
                         custom_mask_arg = (
                             None
-                            if (mask is None or mask is self._xqa_spec_dec_mask)
+                            if self._is_default_xqa_causal_mask(mask)
                             else mask[: group_seq_lens.shape[0]]
                         )
                         return self._sm120_nvfp4_attn_mod.nvfp4_nope_attn(
@@ -2081,7 +2105,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 ):
                     custom_mask_arg = (
                         None
-                        if (mask is None or mask is self._xqa_spec_dec_mask)
+                        if self._is_default_xqa_causal_mask(mask)
                         else mask[: group_seq_lens.shape[0]]
                     )
                     return self._sm120_nvfp4_attn_mod.bf16_swa_attn(
@@ -2562,7 +2586,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
             else:
                 mask = (
-                    self._xqa_spec_dec_mask
+                    self._get_xqa_causal_mask(self.forward_metadata.max_seq_len_q)
                     if self.forward_metadata.max_seq_len_q > 1
                     else None
                 )

@@ -58,6 +58,54 @@ def _scalar_float(val, default: float = 1.0) -> Optional[float]:
     return None
 
 
+def _resolve_custom_mask(
+    backend,
+    mask: Optional[torch.Tensor],
+    bs: int,
+    q_len: int,
+) -> tuple[bool, Optional[torch.Tensor]]:
+    """Resolve a TRTLLM spec-decode mask for SM120a causal or tree kernels.
+
+    SGLang's default `_xqa_spec_dec_mask` is a lower-triangular causal mask
+    sized for `speculative_num_draft_tokens` (e.g. 16). When Stage-0 suffix
+    verification widens `q_len_per_req` (e.g. 64), passing that smaller tensor
+    fails shape checks even though our kernels apply exact causal masking
+    natively when `custom_mask=None`.
+    """
+    if mask is None:
+        return True, None
+    default_mask = getattr(backend, "_xqa_spec_dec_mask", None)
+    if default_mask is not None and mask is default_mask:
+        return True, None
+    default_masks = getattr(backend, "_xqa_spec_dec_masks", None)
+    if isinstance(default_masks, dict):
+        for cached in default_masks.values():
+            if mask is cached:
+                return True, None
+    if not isinstance(mask, torch.Tensor):
+        return False, None
+    if mask.dtype == torch.bool:
+        if (
+            mask.ndim != 3
+            or mask.shape[0] < bs
+            or mask.shape[1] != q_len
+            or mask.shape[2] != q_len
+        ):
+            return False, None
+        return True, mask[:bs]
+    min_words = (q_len + 15) // 16
+    if (
+        mask.ndim != 3
+        or mask.element_size() != 2
+        or mask.shape[0] < bs
+        or mask.shape[1] != q_len
+        or mask.shape[2] < min_words
+        or mask.shape[2] > 4
+    ):
+        return False, None
+    return True, mask[:bs]
+
+
 def register_attn_hooks() -> None:
     """Attach `HookRegistry` hooks onto `TRTLLMHAAttnBackend` for SM120 NVFP4 KV."""
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
@@ -145,38 +193,41 @@ def register_attn_hooks() -> None:
                     )
                 ):
                     bs = int(seq_lens.shape[0])
-                    head_dim = int(query.shape[2])
-                    num_q = int(query.shape[1])
-                    num_kv = int(k_c.shape[1])
-                    _log_once(
-                        f"sglang_nvfp4_attn_dispatch_{head_dim}_{num_q}_{num_kv}_{q_len_per_req}",
-                        "Dispatched torch.ops.blackwell_nvfp4.nvfp4_nope_attn in SGLang "
-                        "(D=%d, H_q=%d, H_kv=%d, GQA=%d, q_len=%d, bs=%d, fp8_tc=%s).",
-                        head_dim,
-                        num_q,
-                        num_kv,
-                        num_q // num_kv,
-                        q_len_per_req,
-                        bs,
-                        use_fp8_tc,
+                    mask_ok, mask_slice = _resolve_custom_mask(
+                        self, mask, bs, q_len_per_req
                     )
-                    mask_slice = mask[:bs] if mask is not None else None
-                    return nvfp4_nope_attn(
-                        query,
-                        (k_c, v_c),
-                        block_tables,
-                        seq_lens,
-                        kv_cache_sf=kv_cache_sf,
-                        q_len_per_req=q_len_per_req,
-                        kv_layout="HND",
-                        bmm1_scale=b1,
-                        bmm2_scale=b2,
-                        causal=True,
-                        custom_mask=mask_slice,
-                        out=out,
-                        max_seq_len_hint=0,
-                        use_fp8_tc=use_fp8_tc,
-                    )
+                    if mask_ok:
+                        head_dim = int(query.shape[2])
+                        num_q = int(query.shape[1])
+                        num_kv = int(k_c.shape[1])
+                        _log_once(
+                            f"sglang_nvfp4_attn_dispatch_{head_dim}_{num_q}_{num_kv}_{q_len_per_req}",
+                            "Dispatched torch.ops.blackwell_nvfp4.nvfp4_nope_attn in SGLang "
+                            "(D=%d, H_q=%d, H_kv=%d, GQA=%d, q_len=%d, bs=%d, fp8_tc=%s).",
+                            head_dim,
+                            num_q,
+                            num_kv,
+                            num_q // num_kv,
+                            q_len_per_req,
+                            bs,
+                            use_fp8_tc,
+                        )
+                        return nvfp4_nope_attn(
+                            query,
+                            (k_c, v_c),
+                            block_tables,
+                            seq_lens,
+                            kv_cache_sf=kv_cache_sf,
+                            q_len_per_req=q_len_per_req,
+                            kv_layout="HND",
+                            bmm1_scale=b1,
+                            bmm2_scale=b2,
+                            causal=True,
+                            custom_mask=mask_slice,
+                            out=out,
+                            max_seq_len_hint=0,
+                            use_fp8_tc=use_fp8_tc,
+                        )
 
                 if (
                     use_bf16_swa_attn
@@ -192,29 +243,32 @@ def register_attn_hooks() -> None:
                     )
                 ):
                     bs = int(seq_lens.shape[0])
-                    _log_once(
-                        f"sglang_bf16_swa_dispatch_{q_len_per_req}_{window_left}",
-                        "Dispatched torch.ops.blackwell_nvfp4.bf16_swa_attn in SGLang "
-                        "(q_len=%d, window_left=%d, bs=%d).",
-                        q_len_per_req,
-                        window_left,
-                        bs,
+                    mask_ok, mask_slice = _resolve_custom_mask(
+                        self, mask, bs, q_len_per_req
                     )
-                    mask_slice = mask[:bs] if mask is not None else None
-                    return bf16_swa_attn(
-                        query,
-                        (k_c, v_c),
-                        block_tables,
-                        seq_lens,
-                        q_len_per_req=q_len_per_req,
-                        window_left=window_left,
-                        kv_layout="HND",
-                        bmm1_scale=b1,
-                        bmm2_scale=b2,
-                        causal=True,
-                        custom_mask=mask_slice,
-                        out=out,
-                    )
+                    if mask_ok:
+                        _log_once(
+                            f"sglang_bf16_swa_dispatch_{q_len_per_req}_{window_left}",
+                            "Dispatched torch.ops.blackwell_nvfp4.bf16_swa_attn in SGLang "
+                            "(q_len=%d, window_left=%d, bs=%d).",
+                            q_len_per_req,
+                            window_left,
+                            bs,
+                        )
+                        return bf16_swa_attn(
+                            query,
+                            (k_c, v_c),
+                            block_tables,
+                            seq_lens,
+                            q_len_per_req=q_len_per_req,
+                            window_left=window_left,
+                            kv_layout="HND",
+                            bmm1_scale=b1,
+                            bmm2_scale=b2,
+                            causal=True,
+                            custom_mask=mask_slice,
+                            out=out,
+                        )
 
         return original_fn(
             self,
@@ -264,8 +318,10 @@ def register_attn_hooks() -> None:
         ):
             metadata = getattr(self, "forward_metadata", None)
             q_len = int(getattr(metadata, "max_seq_len_q", 0)) if metadata is not None else 0
+            spec_custom_mask = getattr(getattr(forward_batch, "spec_info", None), "custom_mask", None)
             if (
                 metadata is not None
+                and spec_custom_mask is None
                 and not getattr(metadata, "is_ragged_verify", False)
                 and 1 <= q_len <= 64
             ):
@@ -318,8 +374,6 @@ def register_attn_hooks() -> None:
                         seq_lens = metadata.cache_seqlens_int32
                         bs = int(seq_lens.shape[0])
                         page_table = self._get_layer_page_table(layer, forward_batch)
-                        raw_mask = getattr(self, "_xqa_spec_dec_mask", None) if q_len > 1 else None
-                        mask_slice = raw_mask[:bs] if raw_mask is not None else None
                         head_dim = int(q_3d.shape[2])
                         num_q = int(q_3d.shape[1])
                         num_kv = int(kv_cache[0].shape[1])
@@ -346,7 +400,7 @@ def register_attn_hooks() -> None:
                             bmm1_scale=b1,
                             bmm2_scale=b2,
                             causal=True,
-                            custom_mask=mask_slice,
+                            custom_mask=None,
                             max_seq_len_hint=0,
                             use_fp8_tc=use_fp8_tc,
                         )

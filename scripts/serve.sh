@@ -276,7 +276,7 @@ case "${PRESET}" in
         --speculative-draft-kv-cache-dtype bf16
         --speculative-attention-mode decode
         --max-total-tokens 1048576
-        --swa-full-tokens-ratio 0.85
+        --swa-full-tokens-ratio "${MUSE_SWA_FULL_TOKENS_RATIO:-0.25}"
         --speculative-num-draft-tokens 16
       )
     fi
