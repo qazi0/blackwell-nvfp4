@@ -2,43 +2,88 @@
 
 ![blackwell-nvfp4 Benchmarks](assets/hero_benchmark.png)
 
-SM120a dense NVFP4 (`W4A4` / `W4A8` / `W4A16`, including `M = 65..128` speculative/batched Swap-AB), generalized PTX 9.1 NVFP4 Split-KV FlashAttention (`D=128` / `D=256`, `GQA 1..16`), and universal 256K format-aware shadow-view suffix + hybrid speculative decoding for `1x` NVIDIA RTX PRO 6000 Blackwell (`96 GB`, `188 SMs`) and `1x` NVIDIA GeForce RTX 5090 (`32 GB`, `170 SMs`), shipped as a standalone `cp311-abi3` wheel with zero-overlay SGLang and vLLM plugins. MoE layers delegate to FlashInfer `b12x` / `sm12x_nvfp4`, which already saturate `78%-96%` of GDDR7 bandwidth on `sm_120a`.
+Custom CUDA/PTX kernels and speculative decoding for running NVFP4 LLMs faster on single-GPU NVIDIA Blackwell cards (`1x` RTX PRO 6000 `96 GB` and `1x` RTX 5090 `32 GB`). Ships as a standalone `cp311-abi3` Python wheel with zero-patch plugins for Stock SGLang and Stock vLLM, plus a ready-to-run Docker image for `Muse-Glimmer-1.5`.
 
-## Quick Install And Usage
+MoE layers delegate to FlashInfer `b12x` / `sm12x_nvfp4`, which already reach `78%` to `96%` of GDDR7 bandwidth on `sm_120a`.
 
-Requires `sm_120a` Blackwell hardware (`TP=1`), PyTorch `>= 2.10`, and CUDA `>= 12.8` (`>= 13.1` enables native PTX 9.1 `cvt.rn.bf16x2.e2m1x2`; earlier CUDA 13.0/12.8 builds use an automatic FP16 fallback).
+## Quick Start
+
+Requires an `sm_120a` Blackwell GPU (`TP=1`), PyTorch `>= 2.10`, and CUDA `>= 12.8` (`>= 13.1` enables native PTX 9.1 `cvt.rn.bf16x2.e2m1x2`; earlier CUDA builds fall back to FP16 automatically).
 
 ```bash
-# 1. Build and install standalone cp311-abi3 wheel (zero SGLang/TVM-FFI build deps)
-pip wheel --no-build-isolation --no-deps -w dist .
-pip install --no-deps dist/blackwell_nvfp4-*.whl
+# Option A: Pull the prebuilt v0.2.0 Docker image (SGLang + wheel + Muse-Glimmer-1.5 stack)
+docker pull ghcr.io/qazi0/blackwell-nvfp4:0.2.0
+
+# Option B: Install the prebuilt cp311-abi3 wheel from GitHub Releases (zero SGLang/TVM-FFI build deps)
+pip install --no-deps https://github.com/qazi0/blackwell-nvfp4/releases/download/v0.2.0/blackwell_nvfp4-0.2.0-cp311-abi3-linux_x86_64.whl
 blackwell-nvfp4 check
 
-# 2. Zero-overlay Stock SGLang plugin (auto-discovered via sglang.srt.plugins)
-#    Add --speculative-algorithm NGRAM for 256K native suffix editing, or --kv-cache-dtype nvfp4 for 3.2x-3.5x KV capacity
+# Option C: Build the wheel from source
+pip wheel --no-build-isolation --no-deps -w dist .
+pip install --no-deps dist/blackwell_nvfp4-*.whl
+```
+
+Run directly with Stock SGLang, Stock vLLM, or the full `Muse-Glimmer-1.5` stack:
+
+```bash
+# Stock SGLang plugin (auto-discovered via sglang.srt.plugins)
+# Add --speculative-algorithm NGRAM for 256K suffix editing, or --kv-cache-dtype nvfp4 for 3.2x-3.5x KV capacity
 BLACKWELL_NVFP4_ENABLE=1 python3 -m sglang.launch_server \
   --model-path nvidia/Qwen3-32B-NVFP4 --fp4-gemm-backend flashinfer_cutedsl
 
-# 3. Zero-overlay Stock vLLM plugin (auto-discovered via vllm.general_plugins, keeps vllm-rs Rust frontend)
+# Stock vLLM plugin (auto-discovered via vllm.general_plugins, keeps vllm-rs Rust frontend)
 BLACKWELL_NVFP4_ENABLE=1 vllm serve AxionML/Qwen3.5-9B-NVFP4
-#    Or enable calibrated GPU suffix speculative decoding (zero draft model):
+
+# Stock vLLM + calibrated GPU suffix decoding (zero draft model)
 BLACKWELL_NVFP4_ENABLE=1 vllm serve nvidia/Qwen3-32B-NVFP4 \
   --speculative-config '{"method":"blackwell_suffix","num_speculative_tokens":63}'
 
-# 4. Full Muse-Glimmer-1.5 hybrid speculative stack (pass --wheel so the container installs native shadow ops)
+# Full Muse-Glimmer-1.5 hybrid speculative stack (Stage-0 suffix + DFlash-2 tree + SM120a kernels)
 ./scripts/serve.sh start \
   --preset muse-turbo \
   --wheel dist/blackwell_nvfp4-*.whl \
   --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
   --draft-model meta-models/Muse-Glimmer-1.5-30B-NVFP4-Assistant \
   --gpu 0 --port 8000
+```
 
-# Recompute all published numbers and regenerate the benchmark charts from raw JSONs
+Point any OpenAI-compatible coding agent or SDK straight at `http://127.0.0.1:8000/v1`:
+
+```bash
+OPENAI_BASE_URL=http://127.0.0.1:8000/v1 OPENAI_API_KEY=local codex
+```
+
+Recompute every published number and regenerate the benchmark figures directly from committed raw JSON receipts:
+
+```bash
 python3 scripts/verify_tables.py
 python3 scripts/render_hero_chart.py
 ```
 
+## Speedup Breakdown
+
+![blackwell-nvfp4 Execution Pipeline](assets/architecture_pipeline.png)
+
+Three independent layers accelerate different bottlenecks on single-GPU Blackwell serving:
+
+1. **SM120a NVFP4 / W4A8 / W4A16 Matrix Kernels (`Layer 2`):** Single-stream and small-batch decoding (`M = 1` to `128`) is memory-bandwidth bound. Hand-tuned Swap-AB PTX kernels fuse RMSNorm, SwiGLU, and residual adds to reach `93%` to `98.6%` of physical GDDR7 peak bandwidth (`1.18x` to `1.80x` faster than CuTe-DSL and CUTLASS). This speeds up every token: fresh generation, speculative verification, and batched serving.
+2. **PTX 9.1 NVFP4 Split-KV FlashAttention (`Layer 3`):** Long coding sessions run out of VRAM and stall reading BF16 KV cache. Compressing global KV layers to NVFP4 with exact on-the-fly BF16 dequantization (`D = 128` / `256`, `GQA 1` to `16`) fits `3.2x` to `3.56x` more context in VRAM (fitting full `1M` context on 96 GB) and accelerates `124K` to `128K` decode by `+31.6%` to `+74.4%` over BF16 (`+5.8%` to `+8.3%` over FlashInfer XQA).
+3. **256K Format-Aware Shadow Suffix + DFlash-2 Hybrid Speculation (`Layer 1`):** Coding agents spend most output tokens copying or editing existing code inside JSON tool calls and diffs. A native C++20 suffix matcher runs Stage-0 exact copy proposals fused with Stage-1 DFlash-2 tree verification on `Muse-Glimmer-1.5` (`2.0x` to `3.3x` faster code edits and full-file rewrites), or runs standalone with zero draft model on dense Qwen and Gemma models (`10x` to `21x` vs autoregressive, `+33%` to `+51%` vs stock vLLM suffix).
+
+## Format-Aware Suffix Matching
+
+![Format-Aware Shadow-View Suffix Matching](assets/shadow_suffix_mechanism.png)
+
+Standard n-gram and suffix speculators match generated tokens directly against the raw prompt. Inside real coding agents, the model rarely copies raw source code verbatim: it wraps code inside JSON strings (`\n`, `\"`) or unified diffs (`+ `, `- `), which changes BPE token IDs and drops exact next-token match rate to `50.3%` to `53.5%`.
+
+During prefill, `blackwell-nvfp4` asynchronously encodes four lightweight format views (`json_escaped`, `diff_space`, `diff_minus`, `diff_plus`) into generation-isolated C++20 suffix arenas (`0.85 us/step` lookup, `0.58 ms` to `2.90 ms` seed at `64K` to `256K`), paired with tokenizer-derived anchor jumps (`0` hard-coded tool field names). Across Qwen3, Llama-3, and SmolLM2 tokenizers, this lifts exact next-token match rate from `50.3%`-`53.5%` to `93.1%`-`96.6%` on JSON edits (`2.35x` faster than Stock SGLang and `2.98x` faster than Stock vLLM on live `Muse-Glimmer-1.5` JSON tool edits).
+
+<details>
+<summary>Clean Wheel AOT Certification Details (Phase 6 &amp; Phase 3 Receipts)</summary>
+
 The post-audit Phase 6 `MITNC-1.0` `cp311-abi3` clean-wheel receipt (`benchmarks/results/phase6_clean_wheel_aot_receipt.json`, wheel SHA `6bca470d4b7a...`, `1,288,912 B`, `0` macOS metadata entries, `csrc/` unmounted, `BLACKWELL_NVFP4_CSRC_DIR=/nonexistent`) certifies `38` AOT operators (`31` `@torch.library.register_fake` + `7` `CompositeImplicitAutograd`, plus `3` vLLM plugin ops) with `311/311` tests passing (`0` failed, `0` skipped) on SM120a (`py3.12` SGLang: `250/250` zero-source GPU pytest in `15.06s` + `57/57` contract-guard and validator tests in `3.67s`; `py3.14` vLLM on the exact same wheel with zero rebuild: `4/4` zero-source compile-threshold tests in `24.56s` + `5/5` live SM120a smoke checks including reduced-K Triton `_bw_anchor_cursor_kernel` zero-OOB verification). The earlier Phase 3 baseline receipt (`benchmarks/results/phase3_suffix_and_graph_receipt.json`, wheel SHA `0dfb581e0f79...`, `csrc/` unmounted) records `105/105` SM120a GPU tests passing in `15.81s` across `28` AOT operators.
+
+</details>
 
 ## Five-Engine Benchmarks (`Muse-Glimmer-1.5`, `1x` RTX PRO 6000 Blackwell)
 
@@ -54,11 +99,16 @@ All five public engines running `Muse-Glimmer-1.5-30B` + `DFlash-2` (`600 W`, `t
 | `Stock SGLang` (Tuned: `cutedsl` + `K31` + overlap plan) | `787.8 tok/s` (`3.37x` slower) | `427.7` / `516.1` / `519.3` | `393.5` / `368.9` | `184.1 tok/s` (`35.9s` TTFT) | L: `3/4` EOS, `4/4` AST (`p1` PASS); F: `4/4` EOS+AST, `0` echo |
 | `llama.cpp` (`Q4_K` + `draft-dflash2`) | `609.9 tok/s` (`4.35x` slower) | `381.7` / `459.9` / `443.1` | `337.9` / `328.5` | `159.5 tok/s` (`73.4s` TTFT) | L: `3/4` EOS, `3/4` AST (`p1` PASS); F: `4/4` EOS+AST, `0` echo |
 
-*Default vs Tuned Stock SGLang, Cache Telemetry, And Scope Disclosures: Summary chart bars compare against Default Stock SGLang (`198.9 tok/s` at `233K`, `+15.63%` vs Default, `+24.96%` vs Tuned `184.1 tok/s`); the Tuned Stock SGLang row above tests documented lossless flags (`--fp4-gemm-backend flashinfer_cutedsl` + `SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION=1` + `SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1`), trimming `-0.27 ms/rnd` (`+1.4%`, `19.07 -> 18.80 ms/rnd`). On Panel L, `p1`-`p3` reach EOS on all 5 engines while `p4_fresh_systems` hits the `1,800`-token length cap on all 5 engines (`3/4` EOS everywhere). Default `muse-turbo` (`T4B=1`, `20.10 ms/rnd` on Panel F) delivers peak editing speed (`2,654.6 tok/s` `p1`, `580.6` Panel L weighted, `4/4` AST); `T4B=0` (`20.25 ms/rnd`) keeps prefill in exact BF16 (`472.4 tok/s` Panel F mean) and is the mode used in both `233K` receipts (`t4b=0`). `233K` uses synthetic repeated-module prompts (`--disable-radix-cache` / `--no-enable-prefix-caching` configured; across the `516` stored zero cache fields in agentic/suffix/legacy receipts, `278` explicitly reported `cached_tokens == 0`, `10` stored `0` without reporting-status metadata, and `228` were explicitly marked `cached_tokens_reported=False`, while legacy hybrid L/F runs omit per-request cache fields and `llama.cpp` `233K` reports `145` cached system-prompt tokens). Disqualified prompt-echo runs (`A_fresh_4k`, `S_sampling_temp07`, `phase3_combined_t4b0_224k_edit_600w.json` with `echo_detected=true`, and stock `agentic_diffs/qwen3-32b-nvfp4_vllm.json` `udiff_multi_4k` with `echo_detected=true`) are excluded from passing quality claims.*
+<details>
+<summary>Methodology, Cache Telemetry, And Scope Disclosures</summary>
+
+Default vs Tuned Stock SGLang, Cache Telemetry, And Scope Disclosures: Summary chart bars compare against Default Stock SGLang (`198.9 tok/s` at `233K`, `+15.63%` vs Default, `+24.96%` vs Tuned `184.1 tok/s`); the Tuned Stock SGLang row above tests documented lossless flags (`--fp4-gemm-backend flashinfer_cutedsl` + `SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION=1` + `SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1`), trimming `-0.27 ms/rnd` (`+1.4%`, `19.07 -> 18.80 ms/rnd`). On Panel L, `p1`-`p3` reach EOS on all 5 engines while `p4_fresh_systems` hits the `1,800`-token length cap on all 5 engines (`3/4` EOS everywhere). Default `muse-turbo` (`T4B=1`, `20.10 ms/rnd` on Panel F) delivers peak editing speed (`2,654.6 tok/s` `p1`, `580.6` Panel L weighted, `4/4` AST); `T4B=0` (`20.25 ms/rnd`) keeps prefill in exact BF16 (`472.4 tok/s` Panel F mean) and is the mode used in both `233K` receipts (`t4b=0`). `233K` uses synthetic repeated-module prompts (`--disable-radix-cache` / `--no-enable-prefix-caching` configured; across the `516` stored zero cache fields in agentic/suffix/legacy receipts, `278` explicitly reported `cached_tokens == 0`, `10` stored `0` without reporting-status metadata, and `228` were explicitly marked `cached_tokens_reported=False`, while legacy hybrid L/F runs omit per-request cache fields and `llama.cpp` `233K` reports `145` cached system-prompt tokens). Disqualified prompt-echo runs (`A_fresh_4k`, `S_sampling_temp07`, `phase3_combined_t4b0_224k_edit_600w.json` with `echo_detected=true`, and stock `agentic_diffs/qwen3-32b-nvfp4_vllm.json` `udiff_multi_4k` with `echo_detected=true`) are excluded from passing quality claims.
+
+</details>
 
 ### Concurrent Batch Wall Time (`Muse-Glimmer-1.5`, `max_tokens = 256`)
 
-Multi-stream comparisons report total batch wall time (`wall_s`, lower is better) and end-to-end throughput (`agg_e2e_tps`) with zero prefix caching (`max_cached_tok = 0` verified across all clean `llama.cpp` batch receipts). On the same prefill-first SGLang schedule at `600 W` `c=16 @ 3.8K`, `blackwell-nvfp4` (`K=16`) reaches `2,494.4 tok/s` decode-phase aggregate vs `1,795.7 tok/s` Default Stock SGLang (`1.39x`); vLLM interleaves chunked prefill (`TTFT 3.04s` vs `4.42s`), so cross-engine comparisons use total batch wall time (`6.48s` vs `7.41s` SGLang `1.144x`, `7.64s` vLLM `1.18x`, `8.38s` TRT-EdgeLLM `1.294x`, `16.25s` Meta `2.51x`).
+Multi-stream runs compare total batch wall time (`wall_s`, lower is better) and end-to-end throughput (`agg_e2e_tps`) with prefix caching off. On `600 W` `c=16 @ 3.8K`, `blackwell-nvfp4` (`K=16`) reaches `2,494.4 tok/s` decode-phase aggregate vs `1,795.7 tok/s` Default Stock SGLang (`1.39x`), and beats all baselines on total batch wall time (`6.48s` vs `7.41s` SGLang `1.144x`, `7.64s` vLLM `1.18x`, `8.38s` TRT-EdgeLLM `1.294x`, `16.25s` Meta `2.51x`).
 
 | Power And Batch Cell | `blackwell-nvfp4` (`K=8`) | Stock SGLang | `vLLM 0.36` | `TRT-Edge 0.12` | Meta `muse-inference` | `llama.cpp` (Zero-Cache) | End-To-End Wall Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -68,11 +118,11 @@ Multi-stream comparisons report total batch wall time (`wall_s`, lower is better
 | `600 W`, `c=16` @ `3.8K` | **`6.48s`** (`632.5 e2e`) | `7.41s` | `7.64s` | `8.38s` | `16.25s` | `25.31s` | `1.144x` SGLang, `1.18x` `vLLM`, `3.91x` `llama.cpp` |
 | `600 W`, `c=16` @ `29.2K` | **`42.23s`** (`97.0 e2e`) | - | `46.65s` | HTTP 413 | `57.31s` | - | `1.105x` `vLLM`, `1.357x` Meta |
 
-## Synthetic Multi-Format Coding Diffs (`json_edit_file`, `SEARCH/REPLACE`, `unified_diff`)
+## Multi-Format Coding Diffs (`json_edit_file`, `SEARCH/REPLACE`, `unified_diff`)
 
 ![Synthetic Multi-Format JSON Edit Benchmarks](assets/json_edit_benchmark.png)
 
-Synthetic copy-heavy coding diff benchmarks (`benchmarks/bench_agentic_diffs.py`, one multi-file Python telemetry router placed at the start of `~4K`, `~33.2K`, `~34.8K`, or `~73.0K` observed prompt tokens; `600 W`, `--disable-radix-cache` / `--no-enable-prefix-caching`, raw JSONs in `benchmarks/results/agentic_diffs/`) evaluate format-aware shadow-view indexing (`json_escaped`, `diff_space`, `diff_minus`, `diff_plus`) seeded asynchronously during prefill via Rust `PreTrainedTokenizerFast`, paired with tokenizer-derived sibling-string / block-divider `edit_anchor_pos` Step-0 jumps (zero hard-coded tool field names, tested on unseen Anthropic `old_str`/`new_str` and Codex `*** Begin Patch` / `*** Update File:`) and cursor-tracked next-line re-acquisition with miss backoff (`BLACKWELL_NVFP4_SUFFIX_SHADOW=1/0`). Across three fast byte-level BPE tokenizers (`Qwen3 151K`, `Llama-3 128K`, `SmolLM2 49K`, local receipt `phase6_suffix_microbench_receipt.json`), shadow arenas lift compiled C++20 exact next-token match rate on `src/telemetry_router.py` from `50.3%-53.5%` to `93.1%-96.6%` (`json_edit_file`) and `55.0%-58.7%` to `86.3%-87.2%` (`unified_diff`).
+Multi-format coding diff benchmarks (`benchmarks/bench_agentic_diffs.py`, `~4K` to `~73.0K` prompt tokens, prefix cache disabled, raw JSONs in `benchmarks/results/agentic_diffs/`) compare raw suffix matching (`SH=0`) against format-aware shadow-view arenas (`SH=1`) across JSON edits (including unseen Anthropic `old_str`/`new_str`), `SEARCH/REPLACE`, and Codex `apply_patch` formats.
 
 | Model And Engine (Observed Context) | Arm (`SH=0` Raw vs `SH=1` Shadow) | `json_edit_file` (`w`, `tok/s`) | `search_replace` (`w`, `tok/s`) | `codex_apply_patch` / `udiff` (`tok/s`) | `fresh_control` (`w`, `tok/s`) | Strict Validity, SHA Parity, And Single-Run TTFT Delta |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -83,11 +133,16 @@ Synthetic copy-heavy coding diff benchmarks (`benchmarks/bench_agentic_diffs.py`
 | `AxionML/Qwen3.5-9B-NVFP4` (SGLang `73.0K`) | `AR` / `Raw` / **`Shadow`** (`NGRAM` `0/9` excl.) | `166.4 / 403.8` / **`1,827.8`** | `154.2 / 1,140.3` / `1,032.8` (`0/3` valid) | `unified_diff`: `0/3` valid (excluded) | `199.4 / 241.4` / `237.4` | JSON `2/3` valid (`10.98x` AR / `4.53x` Raw; valid 2-task pair `1,908.4` vs `381.5` Raw = `5.00x`; unseen `old_str/new_str` `1,675.3` valid + exact SHA); SR `0/3` valid; Stock NGRAM (`324.6` wtd, `359.7` fresh) omitted from comparisons due to `0/9` valid edits (`2,084-3,958` zero-char loops); fresh `1.19x` vs Stock AR; JSON mean TTFT `+90.9 ms` vs Raw |
 | `AxionML/Qwen3.5-9B-NVFP4` (vLLM `73.0K`) | `AR` / `Suffix` / `Raw` / **`Shadow`** | `144.7 / 361.4 / 368.5` / **`910.8`** | `149.0 / 1,027.5 / 1,082.2` / `1,078.2` (`1/3` valid) | `unified_diff`: `0/3` valid across all 4 arms (strict revalidation) | `185.4 / 225.2 / 223.2` / `224.8` | **JSON `3/3` strict valid** across speculative arms (**`2.52x` MRV2 / `2.47x` Raw**; mutually valid AR task `json_str_replace_64k` `956.1` vs `143.1` AR = **`6.68x`**, AR failed `2/3` JSON); strict total `4/9` on Suffix/Raw/Shadow (`2/9` AR); **`11/11` bit-exact `output_sha256` vs Raw**; `vllm-rs` verified `4/4`; fresh `1.21x` vs Stock AR; JSON mean TTFT `+76.5 ms` vs Raw |
 
-*Synthetic Diff Validity & TTFT Disclosures: Strict `git apply` validation rejects `udiff_multi_4k` and `udiff_multi_32k` on Muse Shadow/Stock/Meta/vLLM due to off-by-1..3 hunk line counts emitted by the model (`62` declared vs `63` emitted; `21/25` vs `24/28`), so shared Muse strict validity is `7/7` (`json_edit_file 3/3`, `search_replace 3/3`, `codex_apply_patch 1/1`), not `9/9`. On Qwen3-32B and Qwen3.5-9B (`enable_thinking=False`), strict hunk-count and `git apply` revalidation gives `0/3` valid `unified_diff` outputs across ALL Qwen arms (`SGLang` and `vLLM`, reducing `Qwen3.5-9B vLLM` strict totals to `4/9` on Suffix/Raw/Shadow and `2/9` on AR; `Qwen3.5-9B SGLang` `search_replace` is also `0/3` valid), with failure modes including invalid JSON escapes, missing original text, empty hunks, malformed patches, hunk-count mismatches, and truncation. Measured single-run Shadow-minus-Raw JSON mean TTFT deltas across all 3 JSON tasks range from `+1.3 ms` (`+0.03%` on `Qwen3-32B SGLang`) to `+90.9 ms` (`+4.99%`, `1.823s -> 1.914s` on `Qwen3.5-9B SGLang`; `+6.0 ms` and `+42.6 ms` on the 2-task filtered SGLang valid pairs); single runs do not establish zero causal overhead.*
+<details>
+<summary>Synthetic Diff Validity And TTFT Disclosures</summary>
 
-## Universal 256K Suffix Editing Across Dense Models (Zero Draft Model, Zero Overlays)
+Strict `git apply` validation rejects `udiff_multi_4k` and `udiff_multi_32k` on Muse Shadow/Stock/Meta/vLLM due to off-by-1..3 hunk line counts emitted by the model (`62` declared vs `63` emitted; `21/25` vs `24/28`), so shared Muse strict validity is `7/7` (`json_edit_file 3/3`, `search_replace 3/3`, `codex_apply_patch 1/1`), not `9/9`. On Qwen3-32B and Qwen3.5-9B (`enable_thinking=False`), strict hunk-count and `git apply` revalidation gives `0/3` valid `unified_diff` outputs across ALL Qwen arms (`SGLang` and `vLLM`, reducing `Qwen3.5-9B vLLM` strict totals to `4/9` on Suffix/Raw/Shadow and `2/9` on AR; `Qwen3.5-9B SGLang` `search_replace` is also `0/3` valid), with failure modes including invalid JSON escapes, missing original text, empty hunks, malformed patches, hunk-count mismatches, and truncation. Measured single-run Shadow-minus-Raw JSON mean TTFT deltas across all 3 JSON tasks range from `+1.3 ms` (`+0.03%` on `Qwen3-32B SGLang`) to `+90.9 ms` (`+4.99%`, `1.823s -> 1.914s` on `Qwen3.5-9B SGLang`; `+6.0 ms` and `+42.6 ms` on the 2-task filtered SGLang valid pairs); single runs do not establish zero causal overhead. Across three fast byte-level BPE tokenizers (`Qwen3 151K`, `Llama-3 128K`, `SmolLM2 49K`, `phase6_suffix_microbench_receipt.json`), shadow arenas lift compiled C++20 exact next-token match rate on `src/telemetry_router.py` from `50.3%-53.5%` to `93.1%-96.6%` (`json_edit_file`) and `55.0%-58.7%` to `86.3%-87.2%` (`unified_diff`).
 
-Suffix decoding builds on prior open-source suffix/ngram speculation in ArcticInference, stock vLLM MRV2's GPU `SuffixSpeculator`, and stock SGLang's `cpp_ngram` worker. `blackwell-nvfp4` pairs a 256K native suffix matcher (`suffix_hooks.py`, lifting SGLang's 1,024-token `NGRAM_EXTEND_PROMPT_WINDOW` with a 1-token CUDA-graphed miss bypass) and match-length-calibrated Beta priors on vLLM's native GPU `SuffixSpeculator` (`suffix_proposer.py`, fixing cold-start Laplace `0.50^k` decay) with SM120a `W4A4` verify kernels (`600 W`, `--disable-radix-cache` / `--no-enable-prefix-caching`, raw JSONs in `benchmarks/results/universal_suffix/`).
+</details>
+
+## Universal 256K Suffix Editing Across Dense Models (Zero Draft Model)
+
+Builds on ArcticInference, vLLM MRV2's GPU `SuffixSpeculator`, and SGLang's `cpp_ngram` worker by lifting SGLang's 1,024-token prompt window to 256K with a 1-token CUDA-graphed miss bypass (`suffix_hooks.py`) and calibrating Beta priors on vLLM's GPU speculator (`suffix_proposer.py`), paired with SM120a `W4A4` verify kernels (`benchmarks/results/universal_suffix/`).
 
 | Model And Engine | `p1` File Edit (`AR / Stock Suffix / Ours`) | Panel L Mean (`AR / Stock / Ours`) | Fresh Code `F_w` vs Stock AR (`AR / Stock / Ours`) | Long-Context Edit (Observed Prompt Tokens: `AR / Stock / Ours`) | Speedup, Truncation, And Parity Notes |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -104,16 +159,16 @@ Suffix decoding builds on prior open-source suffix/ngram speculation in ArcticIn
 
 ![Long-Context NVFP4 KV And Suffix Benchmarks](assets/long_context_benchmark.png)
 
-Generalized exact-BF16-dequant NVFP4 Split-KV attention (`csrc/kernels/sm120_nvfp4_nope_attn.cuh`, `integrations/sglang/attn_hooks.py`) supports both RoPE and NoPE full-attention models across `head_dim in {128, 256}` and `GQA in 1..16` (`0 B` static SMEM on `> 48 KiB` dynamic-SMEM kernels; `31.0 KiB` / `31,744 B` static shared union on `D=128` decode plus reduction shared arrays; `0` compile-time `ptxas` spills observed on `nvcc 13.4` `sm_120a`), compared directly against Stock BF16, Auto FP8, and FlashInfer XQA (`600 W`, `--disable-radix-cache`, `cached = 0`, raw JSONs in `benchmarks/results/universal_nvfp4_attn/`).
+Exact-BF16-dequant NVFP4 Split-KV attention (`csrc/kernels/sm120_nvfp4_nope_attn.cuh`, `integrations/sglang/attn_hooks.py`) supports both RoPE and NoPE full-attention models across `head_dim in {128, 256}` and `GQA in 1..16` (`0 B` static SMEM on `> 48 KiB` dynamic-SMEM kernels; `31.0 KiB` / `31,744 B` static shared union on `D=128` decode; `0` compile-time `ptxas` spills on `nvcc 13.4` `sm_120a`), tested against Stock BF16, Auto FP8, and FlashInfer XQA (`benchmarks/results/universal_nvfp4_attn/`).
 
 | Model And Setup | KV Cache Capacity (`max_total_num_tokens`) | Short Context (`c=1` / `c=4` Agg) | Long Context (`c=1`) | 3-Needle NIAH Gate | Cold-L2 Microbench (`q=1` / `q=16`) |
-| --- | ---: | ---: | ---: | --- | --- |
+| --- | ---: | ---: | ---: | ---: | ---: |
 | `nvidia/Qwen3-32B-NVFP4` (`D=128, GQA=8`, YaRN `131K`) | BF16 `247,744` -> FP8 `495,552` -> **NVFP4 `856,832` (`3.46x` BF16)** | `7.6K`: BF16 `57.2 / 156.7`, FP8 `57.9 / 169.7`, XQA `57.8 / 186.3` -> Attn-Only `59.2 / 183.8` -> **Full `63.5 / 196.6`** (`+11.0% / +25.5%`) | `124K`: BF16 `26.6`, FP8 `35.9`, XQA `42.9` -> Attn-Only `44.1` -> **Full `46.4 tok/s`** (**`+74.4%` BF16, `+29.3%` FP8, `+8.3%` XQA**) | `3/3` PASS @ `124,165` tok (all arms) | `112.6 us` (`1,340.5 GB/s`, `3.22x` FI BF16) / `270.3 us` (`1.41x` XQA) |
 | `nvidia/Qwen3.8-27B-NVFP4` (`D=256, GQA=6`, native `262K`) | BF16 `517,824` -> **NVFP4 `1,655,872` (`3.20x` BF16)** | `4K`: BF16 `68.9 / 227.4`, XQA `68.4 / 233.9` -> Attn-Only `69.1 / 234.5` -> **Full `73.2 / 243.2`** (`+6.3% / +7.0%`) | `64K`: BF16 `58.3`, XQA `65.5` -> **Full `69.5`**; `128K`: BF16 `50.2`, XQA `62.4` -> Attn-Only `62.9` -> **Full `66.1 tok/s`** (**`+31.6%` BF16, `+5.8%` XQA**) | `3/3` PASS @ `128,085` tok (all arms) | `116.7 us` (`1,293.5 GB/s`, `3.14x` FI BF16) / `309.2 us` (`1.185x` FI) |
 
-## Zero-Overlay Multi-Model Dense NVFP4 Matrix (`1x` RTX PRO 6000 Blackwell)
+## Zero-Overlay Dense NVFP4 Matrix (`1x` RTX PRO 6000 Blackwell)
 
-Standalone `cp311-abi3` wheel installed directly into stock `vllm/vllm-openai` (`0.36.0rc1`, `FlashInferCutlassNvFp4LinearKernel`, `vllm-rs` Rust frontend preserved via `_mark_frontend_neutral()`) and stock `lmsysorg/sglang` (`--fp4-gemm-backend flashinfer_cutedsl`) with zero source overlays (`600 W`, `cached = 0`, `pl_ok = True`, `0` degenerate, raw JSONs in `benchmarks/results/dense_model_matrix/`).
+Standalone `cp311-abi3` wheel installed directly into stock `vllm/vllm-openai` (`0.36.0rc1`, `vllm-rs` Rust frontend preserved via `_mark_frontend_neutral()`) and stock `lmsysorg/sglang` (`--fp4-gemm-backend flashinfer_cutedsl`) with zero source overlays (`benchmarks/results/dense_model_matrix/`).
 
 | Model | vLLM `c=1` (`Stock -> Plugin`) | vLLM `c=4` / `c=8` / `c=16` | SGLang `c=1` (`Stock -> Plugin`) | SGLang `c=4` / `c=8` / `c=16` | Dispatched Ops, `vllm-rs` TTFT, And Parity Notes |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -126,7 +181,10 @@ Standalone `cp311-abi3` wheel installed directly into stock `vllm/vllm-openai` (
 | `nvidia/Mistral-Medium-3.5-128B-NVFP4` | `15.9 -> 16.1` (**+1.1%**) | **+1.1%** / **+1.7%** / **+1.4%** | Upstream OOM | Upstream OOM | `89 GB` (`367` FP8 + `249` NVFP4) on `1x 96 GB`: vLLM PASS (`91.2 GiB`, `2/4` SHA); SGLang misclassifies `MIXED_PRECISION` as FP8 and OOMs in BF16 `unquant.py` |
 | `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` | `47.6 -> 55.2 req/s` (skipped) | `79.8 -> 88.9` (`c=4`) | `151.6 -> 166.6` (`c=16`) | `M > 64` fast-path | `/v1/systemone` non-causal encoder (`is_causal=False`, `M=155 > 64`, `choice 3/3`): intentionally skipped on vLLM for zero overhead (`*_p5c.json`) |
 
-## Kernel Bandwidth And Latency
+## Kernel Bandwidth, RTX 5090, And Verification Gates
+
+<details>
+<summary>Cold-L2 Kernel Microbenchmarks (RTX PRO 6000 &amp; RTX 5090)</summary>
 
 All GPU microbenchmarks flush L2 with a `256 MiB` read-only reduction against measured physical read-only streaming peaks (`1,504.8 GB/s` on RTX PRO 6000, `1,590.5 GB/s` on RTX 5090).
 
@@ -141,7 +199,7 @@ All GPU microbenchmarks flush L2 with a `256 MiB` read-only reduction against me
 | `NVFP4` Split-KV Attention (`sm120_nvfp4_nope_attn.cuh`) | RTX PRO 6000 (`131K`/`233K`, `D=128/256`, `GQA=4..16`) | `61.4-116.7 us` @ `q=1` (`1,093-1,341 GB/s`); `0 B` static SMEM on `> 48 KiB` dynamic-SMEM kernels (`31.0 KiB` / `31,744 B` on `D=128` decode) | `2.80x-3.22x` FI BF16 (`q=1`); `1.035x-1.10x` XQA (`q=1`), `0.846x-1.564x` (`q=16..64`) | `cos >= 0.999997`, `max_err <= 1.5e-5` (`microbench_cold_l2_600w.json`) |
 | Native Suffix Matcher (`suffix_matcher.cpp`) | x86_64 GPU host (`phase3_suffix_and_graph_receipt.json`) & Apple M5 Pro (`phase6_suffix_microbench_receipt.json`), 64K-256K prompts, 21-bit vocab (`<= 2,097,151`) | x86_64 `torch.ops`: `0.592 ms` 64K / `2.902 ms` 256K seed, `5.40-5.48 us/step`; M5 Pro C-ABI: `0.584 ms` 64K / `2.085 ms` 256K seed, `0.847 us/step` raw, `2.896 us/step` (`4x16K` shadow+markers, `0.738 ms` index) | x86_64 `190.2x` (64K) / `122.7x` (256K) seed, `1.92x-2.10x` step vs Python; `100%` `K=64/128` CG hits; 3-tokenizer BPE next-token recovery `50.3-53.5% -> 93.1-96.6%` JSON & `55.0-58.7% -> 86.3-87.2%` udiff | Bit-exact vs Python reference; generation-isolated async shadow seeding (`40` sync-free verify wrappers) |
 
-## Consumer RTX 5090, Power Determinism, And Verification Gates
+</details>
 
 | Target Or Gate | Hardware And Setup | Measured Result | Baseline Comparison | Verification Receipt |
 | --- | --- | --- | --- | --- |
@@ -153,7 +211,8 @@ All GPU microbenchmarks flush L2 with a `256 MiB` read-only reduction against me
 | Local Phase 3 Wheel AOT Gate | `1x` RTX PRO 6000 (`csrc/` unmounted, `CSRC_DIR=/nonexistent`) | `105/105` pytest PASS in `15.81s` (`28` AOT ops, wheel `0dfb581e0f79...`) | Earlier Phase 3 baseline wheel receipt (superseded by post-audit `38`-op `MITNC-1.0` Phase 6 wheel above) | `phase3_suffix_and_graph_receipt.json` |
 | Upstream SGLang Bug Fix (`PR #60269`) | External upstream PR `sgl-project/sglang#60269` | Fixes SWA custom-mask buffer aliasing (`5.715 -> 0.000` max abs error) | Verified in external upstream PR CI / SWA test runs (not stored as a local JSON receipt) | External PR `sgl-project/sglang#60269` |
 
-## Operator Reference (`torch.ops.blackwell_nvfp4.*`) And Constraints
+<details>
+<summary>Operator Reference (38 Registered PyTorch Operators) And Constraints</summary>
 
 `31` core operators (plus `3` vLLM plugin operators when `blackwell_nvfp4.integrations.vllm` is loaded) carry `@torch.library.register_fake` implementations; the remaining `7` core operators (`has_cuda_kernels`, `init_carveouts`, `init_nvfp4_attn_carveouts`, and `suffix_store_{create,destroy,erase,record_outcome}`) use `CompositeImplicitAutograd` (`38` core operators total, with `17` distinct operators exercised by `tests/test_opcheck.py`).
 
@@ -167,6 +226,8 @@ All GPU microbenchmarks flush L2 with a `256 MiB` read-only reduction against me
 | Speculative Tree (1) | `extract_dflash_tree` | `csrc/kernels/sm120_dflash_tree.cuh`, `csrc/bindings/spec_tree_ops.cu` | 1-CTA GPU best-first tree extraction (`float`, `bf16`, `fp16`), zero runtime `load_inline`. |
 | Suffix Store (10) | `suffix_store_{create,destroy,erase,seed,seed_shadow,configure_markers,append,record_outcome,match_batch,sync_and_match_batch}` | `csrc/cpu/suffix_matcher.{hpp,cpp}`, `python/blackwell_nvfp4/ops/suffix_shadow.py` | CPU pinned int64/int32 tensors; 21-bit packed 3-grams (`vocab <= 2,097,151`); generation-isolated `-1`-delimited shadow arenas + general anchor/cursor jumps (`4` lifecycle/control ops use `CompositeImplicitAutograd`). |
 | Functional Composites (9 + 3 vLLM) | `w4a4_{linear,mlp_prenorm,mlp_postnorm}`, `w4a8_linear`, `w4a16_{linear,rmsnorm_linear,linear_postnorm_res,linear_rmsnorm,gate_up_swiglu_linear}`, `vllm_w4a4_{linear,prequant_linear}`, `vllm_w4a16_linear` | `python/blackwell_nvfp4/ops/*.py`, `integrations/vllm/linear_kernel.py` | Stream-keyed pre-allocated workspace pools (`workspace.py`); `torch.compile(dynamic=True)` safe. |
+
+</details>
 
 ## Repository Layout
 
