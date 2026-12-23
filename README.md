@@ -62,21 +62,21 @@ python3 scripts/render_hero_chart.py
 
 ## Speedup Breakdown
 
-![blackwell-nvfp4 Execution Pipeline](assets/architecture_pipeline.png)
+![blackwell-nvfp4 Decode Step Dataflow](assets/architecture_pipeline.png)
 
 Three independent layers accelerate different bottlenecks on single-GPU Blackwell serving:
 
-1. **SM120a NVFP4 / W4A8 / W4A16 Matrix Kernels (`Layer 2`):** Single-stream and small-batch decoding (`M = 1` to `128`) is memory-bandwidth bound. Hand-tuned Swap-AB PTX kernels fuse RMSNorm, SwiGLU, and residual adds to reach `93%` to `98.6%` of physical GDDR7 peak bandwidth (`1.18x` to `1.80x` faster than CuTe-DSL and CUTLASS). This speeds up every token: fresh generation, speculative verification, and batched serving.
-2. **PTX 9.1 NVFP4 Split-KV FlashAttention (`Layer 3`):** Long coding sessions run out of VRAM and stall reading BF16 KV cache. Compressing global KV layers to NVFP4 with exact on-the-fly BF16 dequantization (`D = 128` / `256`, `GQA 1` to `16`) fits `3.2x` to `3.56x` more context in VRAM (fitting full `1M` context on 96 GB) and accelerates `124K` to `128K` decode by `+31.6%` to `+74.4%` over BF16 (`+5.8%` to `+8.3%` over FlashInfer XQA).
-3. **256K Format-Aware Shadow Suffix + DFlash-2 Hybrid Speculation (`Layer 1`):** Coding agents spend most output tokens copying or editing existing code inside JSON tool calls and diffs. A native C++20 suffix matcher runs Stage-0 exact copy proposals fused with Stage-1 DFlash-2 tree verification on `Muse-Glimmer-1.5` (`2.0x` to `3.3x` faster code edits and full-file rewrites), or runs standalone with zero draft model on dense Qwen and Gemma models (`10x` to `21x` vs autoregressive, `+33%` to `+51%` vs stock vLLM suffix).
+1. **Custom Blackwell NVFP4 Matrix Kernels (`W4A4 / W4A8 / W4A16`):** Single-stream and small-batch decoding (`M = 1` to `128`) is memory-bandwidth bound. Hand-tuned SM120a PTX kernels fuse RMSNorm, SwiGLU, and residual adds to reach `93%` to `98.6%` of physical GDDR7 peak bandwidth (`1.18x` to `1.80x` faster than CuTe-DSL and CUTLASS). This speeds up every token: fresh generation, speculative verification, and batched serving.
+2. **NVFP4 Compressed KV Attention (`PTX 9.1`):** Long coding sessions run out of VRAM and stall reading BF16 KV cache. Compressing global KV layers to 4-bit NVFP4 with exact on-the-fly BF16 dequantization (`head_dim = 128` or `256`, `GQA 1` to `16`) fits `3.2x` to `3.56x` more context in VRAM (fitting full `1M` context on 96 GB) and accelerates `124K` to `128K` decode by `+31.6%` to `+74.4%` over BF16 (`+5.8%` to `+8.3%` over FlashInfer XQA).
+3. **Prompt-Copy + DFlash-2 Speculation (Up To 256K-Token Prompts):** Coding agents spend most output tokens editing or rewriting code already present in the prompt. Lifting Stock SGLang's 1,024-token matching window to 256K prompt tokens and fusing exact prompt copying with DFlash-2 draft proposals yields `2.0x` to `3.3x` faster code edits and full-file rewrites on `Muse-Glimmer-1.5`, or runs standalone with zero draft model on dense Qwen and Gemma models (`10x` to `21x` vs autoregressive, `+33%` to `+51%` vs stock vLLM suffix).
 
-## Format-Aware Suffix Matching
+## Escaped-View Suffix Matching
 
-![Format-Aware Shadow-View Suffix Matching](assets/shadow_suffix_mechanism.png)
+![Escaped-View Suffix Matching For JSON And Diff Edits](assets/shadow_suffix_mechanism.png)
 
-Standard n-gram and suffix speculators match generated tokens directly against the raw prompt. Inside real coding agents, the model rarely copies raw source code verbatim: it wraps code inside JSON strings (`\n`, `\"`) or unified diffs (`+ `, `- `), which changes BPE token IDs and drops exact next-token match rate to `50.3%` to `53.5%`.
+Standard n-gram and suffix speculators match generated tokens directly against the raw prompt. Inside real coding agents, the model rarely copies raw source code verbatim: it wraps code inside JSON strings (`\n`, `\"`) or unified diffs (`+ `, `- `), which shifts BPE token IDs and drops exact next-token match rate to `50.3%` to `53.5%`.
 
-During prefill, `blackwell-nvfp4` asynchronously encodes four lightweight format views (`json_escaped`, `diff_space`, `diff_minus`, `diff_plus`) into generation-isolated C++20 suffix arenas (`0.85 us/step` lookup, `0.58 ms` to `2.90 ms` seed at `64K` to `256K`), paired with tokenizer-derived anchor jumps (`0` hard-coded tool field names). Across Qwen3, Llama-3, and SmolLM2 tokenizers, this lifts exact next-token match rate from `50.3%`-`53.5%` to `93.1%`-`96.6%` on JSON edits (`2.35x` faster than Stock SGLang and `2.98x` faster than Stock vLLM on live `Muse-Glimmer-1.5` JSON tool edits).
+During prefill, `blackwell-nvfp4` asynchronously pre-encodes four escaped views of the prompt (`json_escaped`, `diff_space`, `diff_minus`, `diff_plus`) into isolated native lookup tables (`0.85 us/step` lookup, `0.58 ms` to `2.90 ms` index time across `64K` to `256K` prompts) with zero hard-coded tool field names. Across Qwen3, Llama-3, and SmolLM2 tokenizers, this lifts exact next-token match rate from `50.3%`-`53.5%` to `93.1%`-`96.6%` on JSON edits (`2.35x` faster than Stock SGLang and `2.98x` faster than Stock vLLM on live `Muse-Glimmer-1.5` JSON tool edits).
 
 <details>
 <summary>Clean Wheel AOT Certification Details (Phase 6 &amp; Phase 3 Receipts)</summary>
