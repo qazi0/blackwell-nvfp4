@@ -57,8 +57,29 @@ Recompute every published number and regenerate the benchmark figures directly f
 
 ```bash
 python3 scripts/verify_tables.py
+python3 scripts/verify_v03_tables.py
 python3 scripts/render_hero_chart.py
 ```
+
+## What Is New In v0.3.0
+
+![blackwell-nvfp4 v0.3.0 Multi-Model Gains And Kernel Speedups](assets/v03_multimodel_matrix.png)
+
+`v0.3.0` expands the standalone `cp311-abi3` wheel (`5.8 MB`, `56` exported Python/FakeTensor ops, `115` registered native `blackwell_nvfp4::*` schemas, zero rebuild across `py3.12` SGLang and `py3.14` Stock vLLM V1) with CUDA 13.4+ `cudaGraphConditionalNode` `While`/`Switch` execution (`17.04 us/round`), native `cuBLASLt` NVFP4 prefill (`1,448.0 TFLOPS`, `0.00 ms` `cuBLASLt` Memsets), `7.57x` arbitrary-`M` `fused_add_rmsnorm_fp4_quant`, `7.40x` bit-exact zero-`tanhf` `logit_softcap_topk64`, lossless Zero Entropy (`ZE`) and opt-in Monotone Zero Entropy (`MZE`, `arXiv:2612.25280`) tree verification, `Kernel 3B` NVFP4 QK attention (`-33.6%` live `233K` attention), `2.59x` Cascade shared-prefix attention, native 2x `mxf8f6f4` FP8 and `s8` INT8 Swap-AB, snapshot-free `GDN` tree verification, `< 2 MB` GPU `TokenRecyclingTable`, and 3-tier `AgSpec` suffix arenas. Full receipts, CUPTI waterfalls, and caveats live in [docs/V03_FRONTIER_REPORT.md](docs/V03_FRONTIER_REPORT.md) (`benchmarks/results/v03/`).
+
+| Benchmark (`1x` RTX PRO 6000 Blackwell SE, `600 W`) | Baseline (`v0.2.0` / Stock Engines) | `blackwell-nvfp4 v0.3.0` | Speedup And Gate |
+| :--- | ---: | ---: | :--- |
+| `Muse-Glimmer-1.5` `Panel F` (`T=0.0`, mean tok/s) | `451.80` (`v0.2.0`) / `394.1` (Stock SGLang) / `459.2` (Meta) | **`541.11 tok/s`** (`475.30` @ `300 W`) | **`+19.8%`** vs `v0.2.0`, **`+37.3%`** vs Stock SGLang (`4/4` EOS, `8/8` SHA) |
+| `Muse-Glimmer-1.5` `Panel F_stoch` (`T=1.0`, lossless `ZE`) | `358.74` (`v0.2.0`) | **`487.25 tok/s`** (`B=16`) / **`555.06`** (`B=24`) | **`+35.8%`** (`+54.7%` `B=24`) vs `v0.2.0`; opt-in `MZE` **`607.74 tok/s`** |
+| `Muse-Glimmer-1.5` `Panel L` `p1_verbatim_bugfix` | `1,840.18` (`v0.2.0`) / `800.9` (SGLang) / `893.5` (Meta) | **`2,997.74 tok/s`** (`B=16`) / **`3,831.26`** (`B=24`) | **`+62.9%`** vs `v0.2.0`, **`3.74x`** (`4.78x` `B=24`) vs Stock SGLang |
+| `Muse-Glimmer-1.5` Strict `7/7` Diffs (`JSON`/`SR`/`Patch`) | `1,367.4` (`v0.2.0`) / `621.8` (SGLang) / `622.4` (Meta) / `487.6` (vLLM) | **`1,659.0 tok/s`** (`1,857` JSON) | **`2.67x`** SGLang & Meta, **`3.40x`** vLLM (`7/7` valid) |
+| `Muse-Glimmer-1.5` `29K` Cold NIAH (`cached=0`) | `2.8845 s` (`v0.2.0`) | **`1.9731 s`** (`14,650.9 tok/s`) | **`-31.6%`** TTFT vs `v0.2.0` (`3/3` needles exact) |
+| `Muse-Glimmer-1.5` `233K` Capacity (`NVFP4` Global KV) | `36.1s` TTFT / `198.9` (SGLang) / `127.6` (Meta) / `51.5` (vLLM) | **`30.46 s`** TTFT, **`225.2 tok/s`** (`326.78` NIAH) | **`4.38x`** vLLM, **`1.77x`** Meta, **`-33.6%`** attn (`Kernel 3B`), `3/3` NIAH |
+| `Qwen3.8-27B-NVFP4` `126K` Long Context (Zero Overlays) | SGLang BF16 AR `51.9` / `NEXTN` MTP `114.8` / vLLM V1 MTP `26.1` | **`65.3`** (`NVFP4` KV) / **`119.5`** (`NEXTN`) / **`30.0`** (vLLM) | **`+25.8%`** (`3.04x` KV cap), **`+4.1%`** (`64K +6.6%`), **`+15.1%`** vLLM (`3/3` NIAH) |
+| `Qwen3-32B-NVFP4` `124K` NVFP4 KV (`Kernel 3B`, Zero Overlays) | `26.6` (BF16) / `35.9` (FP8) / `42.9` (XQA) | **`47.41 tok/s`** (`3/3` NIAH, `3.46x` KV cap) | **`+78.0%`** vs BF16, **`+32.0%`** vs FP8, **`+10.5%`** vs XQA |
+| `Qwen3-32B-NVFP4` (Stock vLLM V1 `py3.14`, zero overlays) | `60.03 tok/s`, `68.2 ms` TTFT (Stock) | **`66.11 tok/s`**, **`48.2 ms`** TTFT | **`+10.1%`** decode, **`-29.3%`** TTFT, `vllm-rs` preserved |
+| `Qwen3-32B-NVFP4` (Stock SGLang + `NGRAM` `AgSpec` + L8 Recycling) | `64.00` fresh / `63.92` edits (Stock) | **`77.48`** fresh / **`88.08`** edits | **`+21.1%`** fresh / **`+37.8%`** edits (zero draft model) |
+| `cascade3-fp8-shardio` + `dflash2` (FP8 MoE, zero overlays) | `189.71 tok/s`, `58.4 ms` TTFT (Stock) | **`200.19 tok/s`**, **`42.4 ms`** TTFT | **`+5.5%`** `coding_t0`, **`-27.4%`** TTFT (`ModelOptFp8` Swap-AB) |
 
 ## Speedup Breakdown
 
