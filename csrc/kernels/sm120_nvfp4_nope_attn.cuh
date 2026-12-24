@@ -47,6 +47,14 @@ __device__ __forceinline__ void cp_async_16B_cg_evict_first(
       : "memory");
 }
 
+__device__ __forceinline__ void cp_async_16B_cg_hint_pred(
+    uint32_t smem_addr, const void* gmem_ptr, uint32_t src_bytes, uint64_t policy) {
+  asm volatile(
+      "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
+      :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes), "l"(policy)
+      : "memory");
+}
+
 __device__ __forceinline__ void cp_async_8B_ca(uint32_t smem_addr, const void* gmem_ptr) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
 }
@@ -116,6 +124,47 @@ __device__ __forceinline__ uint64_t make_evict_first_policy() {
   uint64_t policy;
   asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
   return policy;
+}
+
+__device__ __forceinline__ uint64_t make_evict_normal_policy() {
+  uint64_t policy;
+  asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;\n" : "=l"(policy));
+  return policy;
+}
+
+__device__ __forceinline__ uint64_t make_evict_last_policy() {
+  uint64_t policy;
+  asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(policy));
+  return policy;
+}
+
+__device__ __forceinline__ float rcp_approx_attn(float x) {
+  float y;
+  asm("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
+  return y;
+}
+
+__device__ __forceinline__ uint32_t cvt_fp4x2_u32(float hi, float lo) {
+  uint32_t d;
+  asm volatile(
+      "{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %1, %2; cvt.u32.u8 %0, t; }\n"
+      : "=r"(d) : "f"(hi), "f"(lo));
+  return d;
+}
+
+__device__ __forceinline__ void mma_nvfp4_m16n8k64(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sfa, uint32_t sfb) {
+  asm volatile(
+      "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+      "%10, {0, 0}, %11, {0, 0};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+        "r"(b0), "r"(b1),
+        "r"(sfa), "r"(sfb));
 }
 
 __device__ __forceinline__ float fast_exp2f(float x) {
@@ -465,7 +514,13 @@ struct alignas(16) VerifyFp8Smem {
   alignas(16) uint8_t sSFV[3][64][16];
   alignas(16) uint8_t sK_fp8[64 * 128];
   alignas(16) uint8_t sV_fp8_T[kHeadDim * 64];
-  alignas(16) uint8_t sQ_fp8[8][2][16 * 128];
+  union {
+    alignas(16) uint8_t sQ_fp8[8][2][16 * 128];
+    struct {
+      alignas(16) uint8_t sQ_fp4[8][2][16 * 64];
+      alignas(16) uint8_t sSFQ[8][2][16][8];
+    } q4;
+  };
   alignas(16) float sSc[8][2][16];
 };
 
@@ -522,6 +577,7 @@ struct Nvfp4KvParams {
   float* o_partials;
   float* lse_partials;
   bf16_t* out;
+  float* lse_out;  // optional [B * q_len * H_q] log2 LSE output for Cascade Attention (nullptr disables)
 
   int64_t k_stride_page;
   int64_t k_stride_head;
@@ -536,6 +592,7 @@ struct Nvfp4KvParams {
   int64_t v_sf_stride_head;
   int64_t v_sf_stride_tok;
   int64_t bt_stride_batch;
+  int64_t bt_stride_head;
 
   uint32_t batch_size;
   uint32_t q_len;
@@ -576,6 +633,8 @@ void sm120_nvfp4_nope_decode_kernel(const Nvfp4KvParams p) {
   const uint32_t g = lane >> 2;
   const uint32_t t = lane & 3u;
 
+  PDLWaitPrimary<PDL>();
+
   const uint32_t kv_len = safe_kv_len(__ldg(p.seq_lens + b), p.max_blocks_per_seq, p.page_shift, p.num_pages);
   const uint32_t total_tiles = (kv_len + BN - 1u) / BN;
   const uint32_t num_splits = p.num_splits;
@@ -589,16 +648,20 @@ void sm120_nvfp4_nope_decode_kernel(const Nvfp4KvParams p) {
   const uint32_t row_base_id = (b * p.q_len + qi) * num_qo_heads + h_kv * gqa;
 
   if (tile_count == 0u) {
-    PDLTriggerSecondary<PDL>();
     if constexpr (!WRITE_DIRECT) {
       if (tid < gqa) {
         p.lse_partials[static_cast<size_t>(row_base_id + tid) * num_splits + split_idx] = -INFINITY;
       }
     } else {
+      if (p.lse_out != nullptr && tid < gqa) {
+        p.lse_out[static_cast<size_t>(row_base_id + tid)] = -INFINITY;
+      }
       for (uint32_t r = 0; r < gqa; ++r) {
         p.out[static_cast<size_t>(row_base_id + r) * kHeadDim + tid] = __float2bfloat16_rn(0.0f);
       }
     }
+    __syncthreads();
+    PDLTriggerSecondary<PDL>();
     return;
   }
 
@@ -665,7 +728,8 @@ void sm120_nvfp4_nope_decode_kernel(const Nvfp4KvParams p) {
       ? load_row_custom_mask(p.custom_mask, b, qi, p.q_len, p.mask_words_per_row)
       : 0ULL;
   const int32_t prefix_len = static_cast<int32_t>(kv_len) - static_cast<int32_t>(p.q_len);
-  const int32_t* bt_row = p.block_tables + static_cast<size_t>(b) * p.bt_stride_batch;
+  const int32_t* bt_row =
+      p.block_tables + static_cast<size_t>(b) * p.bt_stride_batch + static_cast<size_t>(h_kv) * p.bt_stride_head;
 
   const uint8_t* k_head_base = p.k_cache + static_cast<int64_t>(h_kv) * p.k_stride_head;
   const uint8_t* v_head_base = p.v_cache + static_cast<int64_t>(h_kv) * p.v_stride_head;
@@ -989,12 +1053,14 @@ void sm120_nvfp4_nope_decode_kernel(const Nvfp4KvParams p) {
   }
   __syncthreads();
 
-  PDLTriggerSecondary<PDL>();
-
   if constexpr (!WRITE_DIRECT) {
     if (tid < gqa) {
       p.lse_partials[static_cast<size_t>(row_base_id + tid) * num_splits + split_idx] =
           smem.epi.sLseOut[tid];
+    }
+  } else if (p.lse_out != nullptr) {
+    if (tid < gqa) {
+      p.lse_out[static_cast<size_t>(row_base_id + tid)] = smem.epi.sLseOut[tid];
     }
   }
 
@@ -1030,6 +1096,8 @@ void sm120_nvfp4_nope_decode_kernel(const Nvfp4KvParams p) {
     }
     if (d_half == 0u) __syncthreads();
   }
+  __syncthreads();
+  PDLTriggerSecondary<PDL>();
 }
 
 // ============================================================================
@@ -1055,6 +1123,8 @@ void sm120_nvfp4_nope_decode_d256_kernel(const Nvfp4KvParams p) {
   const uint32_t g = lane >> 2;
   const uint32_t t = lane & 3u;
 
+  PDLWaitPrimary<PDL>();
+
   const uint32_t kv_len = safe_kv_len(__ldg(p.seq_lens + b), p.max_blocks_per_seq, p.page_shift, p.num_pages);
   const uint32_t total_tiles = (kv_len + BN - 1u) / BN;
   const uint32_t num_splits = p.num_splits;
@@ -1068,17 +1138,21 @@ void sm120_nvfp4_nope_decode_d256_kernel(const Nvfp4KvParams p) {
   const uint32_t row_base_id = (b * p.q_len + qi) * num_qo_heads + h_kv * gqa;
 
   if (tile_count == 0u) {
-    PDLTriggerSecondary<PDL>();
     if constexpr (!WRITE_DIRECT) {
       if (tid < gqa) {
         p.lse_partials[static_cast<size_t>(row_base_id + tid) * num_splits + split_idx] = -INFINITY;
       }
     } else {
+      if (p.lse_out != nullptr && tid < gqa) {
+        p.lse_out[static_cast<size_t>(row_base_id + tid)] = -INFINITY;
+      }
       for (uint32_t r = 0; r < gqa; ++r) {
         p.out[static_cast<size_t>(row_base_id + r) * HD + tid] = __float2bfloat16_rn(0.0f);
         p.out[static_cast<size_t>(row_base_id + r) * HD + tid + 128u] = __float2bfloat16_rn(0.0f);
       }
     }
+    __syncthreads();
+    PDLTriggerSecondary<PDL>();
     return;
   }
 
@@ -1106,7 +1180,8 @@ void sm120_nvfp4_nope_decode_d256_kernel(const Nvfp4KvParams p) {
       ? load_row_custom_mask(p.custom_mask, b, qi, p.q_len, p.mask_words_per_row)
       : 0ULL;
   const int32_t prefix_len = static_cast<int32_t>(kv_len) - static_cast<int32_t>(p.q_len);
-  const int32_t* bt_row = p.block_tables + static_cast<size_t>(b) * p.bt_stride_batch;
+  const int32_t* bt_row =
+      p.block_tables + static_cast<size_t>(b) * p.bt_stride_batch + static_cast<size_t>(h_kv) * p.bt_stride_head;
 
   const uint8_t* k_head_base = p.k_cache + static_cast<int64_t>(h_kv) * p.k_stride_head;
   const uint8_t* v_head_base = p.v_cache + static_cast<int64_t>(h_kv) * p.v_stride_head;
@@ -1450,12 +1525,14 @@ void sm120_nvfp4_nope_decode_d256_kernel(const Nvfp4KvParams p) {
   }
   __syncthreads();
 
-  PDLTriggerSecondary<PDL>();
-
   if constexpr (!WRITE_DIRECT) {
     if (tid < gqa) {
       p.lse_partials[static_cast<size_t>(row_base_id + tid) * num_splits + split_idx] =
           smem.epi.sLseOut[tid];
+    }
+  } else if (p.lse_out != nullptr) {
+    if (tid < gqa) {
+      p.lse_out[static_cast<size_t>(row_base_id + tid)] = smem.epi.sLseOut[tid];
     }
   }
 
@@ -1493,6 +1570,8 @@ void sm120_nvfp4_nope_decode_d256_kernel(const Nvfp4KvParams p) {
     }
     if (d_chunk < 3u) __syncthreads();
   }
+  __syncthreads();
+  PDLTriggerSecondary<PDL>();
 }
 
 // ============================================================================
@@ -1537,6 +1616,8 @@ void sm120_nvfp4_nope_verify_kernel(const Nvfp4KvParams p) {
   const uint32_t r_lo = (b * p.q_len + qi_lo) * num_qo_heads + h_kv * gqa + h_lo;
   const uint32_t r_hi = (b * p.q_len + qi_hi) * num_qo_heads + h_kv * gqa + h_hi;
 
+  PDLWaitPrimary<PDL>();
+
   const uint32_t kv_len = safe_kv_len(__ldg(p.seq_lens + b), p.max_blocks_per_seq, p.page_shift, p.num_pages);
   const uint32_t total_tiles = (kv_len + BN - 1u) / BN;
   const uint32_t num_splits = p.num_splits;
@@ -1546,7 +1627,6 @@ void sm120_nvfp4_nope_verify_kernel(const Nvfp4KvParams p) {
   const uint32_t tile_count = base_t + (split_idx < rem_t ? 1u : 0u);
 
   if (tile_count == 0u) {
-    PDLTriggerSecondary<PDL>();
     if constexpr (!WRITE_DIRECT) {
       if (lane < 16u && (warp_r0 + lane) < total_q_rows) {
         const uint32_t lr = warp_r0 + lane;
@@ -1562,6 +1642,9 @@ void sm120_nvfp4_nope_verify_kernel(const Nvfp4KvParams p) {
           const uint32_t qi_z = lr / gqa;
           const uint32_t h_z = lr - qi_z * gqa;
           const uint32_t r_z = (b * p.q_len + qi_z) * num_qo_heads + h_kv * gqa + h_z;
+          if (p.lse_out != nullptr && lane == 0u) {
+            p.lse_out[r_z] = -INFINITY;
+          }
           #pragma unroll
           for (uint32_t d = lane; d < kHeadDim; d += 32u) {
             p.out[static_cast<size_t>(r_z) * kHeadDim + d] = __float2bfloat16_rn(0.0f);
@@ -1569,6 +1652,8 @@ void sm120_nvfp4_nope_verify_kernel(const Nvfp4KvParams p) {
         }
       }
     }
+    __syncthreads();
+    PDLTriggerSecondary<PDL>();
     return;
   }
 
@@ -1619,7 +1704,8 @@ void sm120_nvfp4_nope_verify_kernel(const Nvfp4KvParams p) {
       ? load_row_custom_mask(p.custom_mask, b, qi_hi, p.q_len, p.mask_words_per_row)
       : 0ULL;
   const int32_t prefix_len = static_cast<int32_t>(kv_len) - static_cast<int32_t>(p.q_len);
-  const int32_t* bt_row = p.block_tables + static_cast<size_t>(b) * p.bt_stride_batch;
+  const int32_t* bt_row =
+      p.block_tables + static_cast<size_t>(b) * p.bt_stride_batch + static_cast<size_t>(h_kv) * p.bt_stride_head;
 
   const uint8_t* k_head_base = p.k_cache + static_cast<int64_t>(h_kv) * p.k_stride_head;
   const uint8_t* v_head_base = p.v_cache + static_cast<int64_t>(h_kv) * p.v_stride_head;
@@ -1629,6 +1715,7 @@ void sm120_nvfp4_nope_verify_kernel(const Nvfp4KvParams p) {
       HAS_SCALE ? (p.v_sf + static_cast<int64_t>(h_kv) * p.v_sf_stride_head) : nullptr;
 
   const bool single_page_tile = (p.page_mask + 1u >= BN);
+  const uint64_t kv_l2_policy = make_evict_normal_policy();
 
   const bool ld_is_v = (tid >= 128u);
   const uint32_t ld_id = tid & 127u;
@@ -1649,7 +1736,7 @@ void sm120_nvfp4_nope_verify_kernel(const Nvfp4KvParams p) {
         for (uint32_t pass = 0; pass < 2u; ++pass) {
           const uint32_t r = ld_tok0 + pass * 32u;
           const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sK_raw[st][r][ld_byte_off]));
-          cp_async_16B_cg_pred(dst, kp + static_cast<int64_t>(r) * p.k_stride_tok, src16);
+          cp_async_16B_cg_hint_pred(dst, kp + static_cast<int64_t>(r) * p.k_stride_tok, src16, kv_l2_policy);
         }
       } else {
         const uint8_t* vp = v_head_base + pg * p.v_stride_page + static_cast<int64_t>(in_pg0) * p.v_stride_tok + ld_byte_off;
@@ -1657,7 +1744,7 @@ void sm120_nvfp4_nope_verify_kernel(const Nvfp4KvParams p) {
         for (uint32_t pass = 0; pass < 2u; ++pass) {
           const uint32_t r = ld_tok0 + pass * 32u;
           const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sV_raw[st][r][ld_byte_off]));
-          cp_async_16B_cg_pred(dst, vp + static_cast<int64_t>(r) * p.v_stride_tok, src16);
+          cp_async_16B_cg_hint_pred(dst, vp + static_cast<int64_t>(r) * p.v_stride_tok, src16, kv_l2_policy);
         }
       }
       if constexpr (HAS_SCALE) {
@@ -1938,59 +2025,68 @@ void sm120_nvfp4_nope_verify_kernel(const Nvfp4KvParams p) {
     }
   }
 
-  PDLTriggerSecondary<PDL>();
-  if (!valid_lo_q && !valid_hi_q) return;
+  if (valid_lo_q || valid_hi_q) {
+    const bool valid_lo = valid_lo_q && (l_lo > 0.0f && m_lo > -INFINITY);
+    const bool valid_hi = valid_hi_q && (l_hi > 0.0f && m_hi > -INFINITY);
+    const float inv_lo = valid_lo ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_lo) : 0.0f;
+    const float inv_hi = valid_hi ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_hi) : 0.0f;
 
-  const bool valid_lo = valid_lo_q && (l_lo > 0.0f && m_lo > -INFINITY);
-  const bool valid_hi = valid_hi_q && (l_hi > 0.0f && m_hi > -INFINITY);
-  const float inv_lo = valid_lo ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_lo) : 0.0f;
-  const float inv_hi = valid_hi ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_hi) : 0.0f;
-
-  if constexpr (!WRITE_DIRECT) {
-    if (t == 0u) {
+    if constexpr (!WRITE_DIRECT) {
+      if (t == 0u) {
+        if (valid_lo_q) {
+          p.lse_partials[static_cast<size_t>(r_lo) * num_splits + split_idx] =
+              valid_lo ? (m_lo * sc + log2f(l_lo)) : -INFINITY;
+        }
+        if (valid_hi_q) {
+          p.lse_partials[static_cast<size_t>(r_hi) * num_splits + split_idx] =
+              valid_hi ? (m_hi * sc + log2f(l_hi)) : -INFINITY;
+        }
+      }
+      if (valid_lo) {
+        float* dst_lo = p.o_partials + (static_cast<size_t>(r_lo) * num_splits + split_idx) * kHeadDim;
+        #pragma unroll
+        for (uint32_t dt = 0; dt < 16u; ++dt) {
+          *reinterpret_cast<float2*>(dst_lo + dt * 8u + 2u * t) =
+              make_float2(o_acc[dt][0] * inv_lo, o_acc[dt][1] * inv_lo);
+        }
+      }
+      if (valid_hi) {
+        float* dst_hi = p.o_partials + (static_cast<size_t>(r_hi) * num_splits + split_idx) * kHeadDim;
+        #pragma unroll
+        for (uint32_t dt = 0; dt < 16u; ++dt) {
+          *reinterpret_cast<float2*>(dst_hi + dt * 8u + 2u * t) =
+              make_float2(o_acc[dt][2] * inv_hi, o_acc[dt][3] * inv_hi);
+        }
+      }
+    } else {
+      if (p.lse_out != nullptr && t == 0u) {
+        if (valid_lo_q) {
+          p.lse_out[r_lo] = valid_lo ? (m_lo * sc + log2f(l_lo)) : -INFINITY;
+        }
+        if (valid_hi_q) {
+          p.lse_out[r_hi] = valid_hi ? (m_hi * sc + log2f(l_hi)) : -INFINITY;
+        }
+      }
       if (valid_lo_q) {
-        p.lse_partials[static_cast<size_t>(r_lo) * num_splits + split_idx] =
-            valid_lo ? (m_lo * sc + log2f(l_lo)) : -INFINITY;
+        bf16_t* dst_lo = p.out + static_cast<size_t>(r_lo) * kHeadDim;
+        #pragma unroll
+        for (uint32_t dt = 0; dt < 16u; ++dt) {
+          const __nv_bfloat162 b0 = __floats2bfloat162_rn(o_acc[dt][0] * inv_lo, o_acc[dt][1] * inv_lo);
+          *reinterpret_cast<uint32_t*>(dst_lo + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b0);
+        }
       }
       if (valid_hi_q) {
-        p.lse_partials[static_cast<size_t>(r_hi) * num_splits + split_idx] =
-            valid_hi ? (m_hi * sc + log2f(l_hi)) : -INFINITY;
-      }
-    }
-    if (valid_lo) {
-      float* dst_lo = p.o_partials + (static_cast<size_t>(r_lo) * num_splits + split_idx) * kHeadDim;
-      #pragma unroll
-      for (uint32_t dt = 0; dt < 16u; ++dt) {
-        *reinterpret_cast<float2*>(dst_lo + dt * 8u + 2u * t) =
-            make_float2(o_acc[dt][0] * inv_lo, o_acc[dt][1] * inv_lo);
-      }
-    }
-    if (valid_hi) {
-      float* dst_hi = p.o_partials + (static_cast<size_t>(r_hi) * num_splits + split_idx) * kHeadDim;
-      #pragma unroll
-      for (uint32_t dt = 0; dt < 16u; ++dt) {
-        *reinterpret_cast<float2*>(dst_hi + dt * 8u + 2u * t) =
-            make_float2(o_acc[dt][2] * inv_hi, o_acc[dt][3] * inv_hi);
-      }
-    }
-  } else {
-    if (valid_lo_q) {
-      bf16_t* dst_lo = p.out + static_cast<size_t>(r_lo) * kHeadDim;
-      #pragma unroll
-      for (uint32_t dt = 0; dt < 16u; ++dt) {
-        const __nv_bfloat162 b0 = __floats2bfloat162_rn(o_acc[dt][0] * inv_lo, o_acc[dt][1] * inv_lo);
-        *reinterpret_cast<uint32_t*>(dst_lo + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b0);
-      }
-    }
-    if (valid_hi_q) {
-      bf16_t* dst_hi = p.out + static_cast<size_t>(r_hi) * kHeadDim;
-      #pragma unroll
-      for (uint32_t dt = 0; dt < 16u; ++dt) {
-        const __nv_bfloat162 b1 = __floats2bfloat162_rn(o_acc[dt][2] * inv_hi, o_acc[dt][3] * inv_hi);
-        *reinterpret_cast<uint32_t*>(dst_hi + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b1);
+        bf16_t* dst_hi = p.out + static_cast<size_t>(r_hi) * kHeadDim;
+        #pragma unroll
+        for (uint32_t dt = 0; dt < 16u; ++dt) {
+          const __nv_bfloat162 b1 = __floats2bfloat162_rn(o_acc[dt][2] * inv_hi, o_acc[dt][3] * inv_hi);
+          *reinterpret_cast<uint32_t*>(dst_hi + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b1);
+        }
       }
     }
   }
+  __syncthreads();
+  PDLTriggerSecondary<PDL>();
 }
 
 // ============================================================================
@@ -2036,6 +2132,8 @@ void sm120_nvfp4_nope_verify_d256_kernel(const Nvfp4KvParams p) {
   const uint32_t r_lo = (b * p.q_len + qi_lo) * num_qo_heads + h_kv * gqa + h_lo;
   const uint32_t r_hi = (b * p.q_len + qi_hi) * num_qo_heads + h_kv * gqa + h_hi;
 
+  PDLWaitPrimary<PDL>();
+
   const uint32_t kv_len = safe_kv_len(__ldg(p.seq_lens + b), p.max_blocks_per_seq, p.page_shift, p.num_pages);
   const uint32_t total_tiles = (kv_len + BN - 1u) / BN;
   const uint32_t num_splits = p.num_splits;
@@ -2045,7 +2143,6 @@ void sm120_nvfp4_nope_verify_d256_kernel(const Nvfp4KvParams p) {
   const uint32_t tile_count = base_t + (split_idx < rem_t ? 1u : 0u);
 
   if (tile_count == 0u) {
-    PDLTriggerSecondary<PDL>();
     if constexpr (!WRITE_DIRECT) {
       if (lane < 16u && (warp_r0 + lane) < total_q_rows) {
         const uint32_t lr = warp_r0 + lane;
@@ -2061,6 +2158,9 @@ void sm120_nvfp4_nope_verify_d256_kernel(const Nvfp4KvParams p) {
           const uint32_t qi_z = lr / gqa;
           const uint32_t h_z = lr - qi_z * gqa;
           const uint32_t r_z = (b * p.q_len + qi_z) * num_qo_heads + h_kv * gqa + h_z;
+          if (p.lse_out != nullptr && lane == 0u) {
+            p.lse_out[r_z] = -INFINITY;
+          }
           #pragma unroll
           for (uint32_t d = lane; d < HD; d += 32u) {
             p.out[static_cast<size_t>(r_z) * HD + d] = __float2bfloat16_rn(0.0f);
@@ -2068,6 +2168,8 @@ void sm120_nvfp4_nope_verify_d256_kernel(const Nvfp4KvParams p) {
         }
       }
     }
+    __syncthreads();
+    PDLTriggerSecondary<PDL>();
     return;
   }
 
@@ -2088,7 +2190,8 @@ void sm120_nvfp4_nope_verify_d256_kernel(const Nvfp4KvParams p) {
       ? load_row_custom_mask(p.custom_mask, b, qi_hi, p.q_len, p.mask_words_per_row)
       : 0ULL;
   const int32_t prefix_len = static_cast<int32_t>(kv_len) - static_cast<int32_t>(p.q_len);
-  const int32_t* bt_row = p.block_tables + static_cast<size_t>(b) * p.bt_stride_batch;
+  const int32_t* bt_row =
+      p.block_tables + static_cast<size_t>(b) * p.bt_stride_batch + static_cast<size_t>(h_kv) * p.bt_stride_head;
 
   const uint8_t* k_head_base = p.k_cache + static_cast<int64_t>(h_kv) * p.k_stride_head;
   const uint8_t* v_head_base = p.v_cache + static_cast<int64_t>(h_kv) * p.v_stride_head;
@@ -2098,6 +2201,7 @@ void sm120_nvfp4_nope_verify_d256_kernel(const Nvfp4KvParams p) {
       HAS_SCALE ? (p.v_sf + static_cast<int64_t>(h_kv) * p.v_sf_stride_head) : nullptr;
 
   const bool single_page_tile = (p.page_mask + 1u >= BN);
+  const uint64_t kv_l2_policy = make_evict_normal_policy();
 
   const bool ld_is_v = (tid >= 128u);
   const uint32_t ld_id = tid & 127u;
@@ -2118,7 +2222,7 @@ void sm120_nvfp4_nope_verify_d256_kernel(const Nvfp4KvParams p) {
         for (uint32_t pass = 0; pass < 4u; ++pass) {
           const uint32_t r = ld_tok0 + pass * 16u;
           const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sK_raw[st][r][ld_byte_off]));
-          cp_async_16B_cg_pred(dst, kp + static_cast<int64_t>(r) * p.k_stride_tok, src16);
+          cp_async_16B_cg_hint_pred(dst, kp + static_cast<int64_t>(r) * p.k_stride_tok, src16, kv_l2_policy);
         }
       } else {
         const uint8_t* vp = v_head_base + pg * p.v_stride_page + static_cast<int64_t>(in_pg0) * p.v_stride_tok + ld_byte_off;
@@ -2126,7 +2230,7 @@ void sm120_nvfp4_nope_verify_d256_kernel(const Nvfp4KvParams p) {
         for (uint32_t pass = 0; pass < 4u; ++pass) {
           const uint32_t r = ld_tok0 + pass * 16u;
           const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sV_raw[st][r][ld_byte_off]));
-          cp_async_16B_cg_pred(dst, vp + static_cast<int64_t>(r) * p.v_stride_tok, src16);
+          cp_async_16B_cg_hint_pred(dst, vp + static_cast<int64_t>(r) * p.v_stride_tok, src16, kv_l2_policy);
         }
       }
       if constexpr (HAS_SCALE) {
@@ -2427,78 +2531,89 @@ void sm120_nvfp4_nope_verify_d256_kernel(const Nvfp4KvParams p) {
     }
   }
 
-  PDLTriggerSecondary<PDL>();
-  if (!valid_lo_q && !valid_hi_q) return;
+  if (valid_lo_q || valid_hi_q) {
+    const bool valid_lo = valid_lo_q && (l_lo > 0.0f && m_lo > -INFINITY);
+    const bool valid_hi = valid_hi_q && (l_hi > 0.0f && m_hi > -INFINITY);
+    const float inv_lo = valid_lo ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_lo) : 0.0f;
+    const float inv_hi = valid_hi ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_hi) : 0.0f;
 
-  const bool valid_lo = valid_lo_q && (l_lo > 0.0f && m_lo > -INFINITY);
-  const bool valid_hi = valid_hi_q && (l_hi > 0.0f && m_hi > -INFINITY);
-  const float inv_lo = valid_lo ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_lo) : 0.0f;
-  const float inv_hi = valid_hi ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_hi) : 0.0f;
-
-  if constexpr (!WRITE_DIRECT) {
-    if (t == 0u) {
+    if constexpr (!WRITE_DIRECT) {
+      if (t == 0u) {
+        if (valid_lo_q) {
+          p.lse_partials[static_cast<size_t>(r_lo) * num_splits + split_idx] =
+              valid_lo ? (m_lo * sc + log2f(l_lo)) : -INFINITY;
+        }
+        if (valid_hi_q) {
+          p.lse_partials[static_cast<size_t>(r_hi) * num_splits + split_idx] =
+              valid_hi ? (m_hi * sc + log2f(l_hi)) : -INFINITY;
+        }
+      }
+      if (valid_lo) {
+        float* dst_lo = p.o_partials + (static_cast<size_t>(r_lo) * num_splits + split_idx) * HD;
+        #pragma unroll
+        for (uint32_t dt = 0; dt < 32u; ++dt) {
+          *reinterpret_cast<float2*>(dst_lo + dt * 8u + 2u * t) =
+              make_float2(o_acc[dt][0] * inv_lo, o_acc[dt][1] * inv_lo);
+        }
+      }
+      if (valid_hi) {
+        float* dst_hi = p.o_partials + (static_cast<size_t>(r_hi) * num_splits + split_idx) * HD;
+        #pragma unroll
+        for (uint32_t dt = 0; dt < 32u; ++dt) {
+          *reinterpret_cast<float2*>(dst_hi + dt * 8u + 2u * t) =
+              make_float2(o_acc[dt][2] * inv_hi, o_acc[dt][3] * inv_hi);
+        }
+      }
+    } else {
+      if (p.lse_out != nullptr && t == 0u) {
+        if (valid_lo_q) {
+          p.lse_out[r_lo] = valid_lo ? (m_lo * sc + log2f(l_lo)) : -INFINITY;
+        }
+        if (valid_hi_q) {
+          p.lse_out[r_hi] = valid_hi ? (m_hi * sc + log2f(l_hi)) : -INFINITY;
+        }
+      }
       if (valid_lo_q) {
-        p.lse_partials[static_cast<size_t>(r_lo) * num_splits + split_idx] =
-            valid_lo ? (m_lo * sc + log2f(l_lo)) : -INFINITY;
+        bf16_t* dst_lo = p.out + static_cast<size_t>(r_lo) * HD;
+        #pragma unroll
+        for (uint32_t dt = 0; dt < 32u; ++dt) {
+          const __nv_bfloat162 b0 = __floats2bfloat162_rn(o_acc[dt][0] * inv_lo, o_acc[dt][1] * inv_lo);
+          *reinterpret_cast<uint32_t*>(dst_lo + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b0);
+        }
       }
       if (valid_hi_q) {
-        p.lse_partials[static_cast<size_t>(r_hi) * num_splits + split_idx] =
-            valid_hi ? (m_hi * sc + log2f(l_hi)) : -INFINITY;
-      }
-    }
-    if (valid_lo) {
-      float* dst_lo = p.o_partials + (static_cast<size_t>(r_lo) * num_splits + split_idx) * HD;
-      #pragma unroll
-      for (uint32_t dt = 0; dt < 32u; ++dt) {
-        *reinterpret_cast<float2*>(dst_lo + dt * 8u + 2u * t) =
-            make_float2(o_acc[dt][0] * inv_lo, o_acc[dt][1] * inv_lo);
-      }
-    }
-    if (valid_hi) {
-      float* dst_hi = p.o_partials + (static_cast<size_t>(r_hi) * num_splits + split_idx) * HD;
-      #pragma unroll
-      for (uint32_t dt = 0; dt < 32u; ++dt) {
-        *reinterpret_cast<float2*>(dst_hi + dt * 8u + 2u * t) =
-            make_float2(o_acc[dt][2] * inv_hi, o_acc[dt][3] * inv_hi);
-      }
-    }
-  } else {
-    if (valid_lo_q) {
-      bf16_t* dst_lo = p.out + static_cast<size_t>(r_lo) * HD;
-      #pragma unroll
-      for (uint32_t dt = 0; dt < 32u; ++dt) {
-        const __nv_bfloat162 b0 = __floats2bfloat162_rn(o_acc[dt][0] * inv_lo, o_acc[dt][1] * inv_lo);
-        *reinterpret_cast<uint32_t*>(dst_lo + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b0);
-      }
-    }
-    if (valid_hi_q) {
-      bf16_t* dst_hi = p.out + static_cast<size_t>(r_hi) * HD;
-      #pragma unroll
-      for (uint32_t dt = 0; dt < 32u; ++dt) {
-        const __nv_bfloat162 b1 = __floats2bfloat162_rn(o_acc[dt][2] * inv_hi, o_acc[dt][3] * inv_hi);
-        *reinterpret_cast<uint32_t*>(dst_hi + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b1);
+        bf16_t* dst_hi = p.out + static_cast<size_t>(r_hi) * HD;
+        #pragma unroll
+        for (uint32_t dt = 0; dt < 32u; ++dt) {
+          const __nv_bfloat162 b1 = __floats2bfloat162_rn(o_acc[dt][2] * inv_hi, o_acc[dt][3] * inv_hi);
+          *reinterpret_cast<uint32_t*>(dst_hi + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b1);
+        }
       }
     }
   }
+  __syncthreads();
+  PDLTriggerSecondary<PDL>();
 }
 
 // ============================================================================
-// Kernel 3: Fast SM120a BM=256 FP8 Tensor Core Verify Kernel (845.6 TFLOPS!)
-//   BM = 256 (8 warps x 2 query tokens = 32 Q rows per warp!) ->
-//   At q_len=16, num_q_tiles=1 (1 SINGLE PASS OVER KV, 2x less dequant/ldmatrix!).
-//   v4 Zero-Spill / Zero-Bank-Conflict / Zero-Shuffle Architecture:
-//     - sQ_fp8 in SMEM (32 KB) frees 32 regs/thread -> 0 spills & full BN=64
-//       single online softmax (1x o_acc rescale / tile instead of 2x!).
-//     - Permutation-matched V storage in swizzle_v64B sV_fp8_T[128*64] (0 bank
-//       conflicts on both writes and ldmatrix_x4 reads) + log2(448) folded into
-//       softmax bias -> ZERO shuffles, ZERO prmts, ZERO *448 muls in P-pack!
+// Kernel 3 / 3B: Fast SM120a Dense-BM=256 FP8 / Native NVFP4 QK^T Verify Kernel
+//   - Dense-BM=256 packs (q_len * gqa) rows across all 256 M-rows of the CTA:
+//     * Muse (GQA=16): q_len=16 -> 1 Q-tile (single KV pass); q_len=64 -> 4 Q-tiles
+//       co-scheduled along blockIdx.x with L2::evict_normal so all 4 Q-tiles share
+//       a single GDDR7 KV wave in GB202's 128 MB L2!
+//     * Qwen3 (GQA=8): q_len=32 -> 1 Q-tile (2x fewer KV passes!).
+//     * Qwen3.5 (GQA=4): q_len=64 -> 1 Q-tile (4x fewer KV passes!).
+//   - USE_NVFP4_QK=false (Kernel 3): FP8 E4M3 mma_fp8_m16n8k32 for QK^T & PV.
+//   - USE_NVFP4_QK=true  (Kernel 3B): Native SM120a PTX 9.1 block-scaled NVFP4
+//     mma_nvfp4_m16n8k64 directly on raw NVFP4 K in sK_raw[st] (0 K dequant ops,
+//     2x fewer QK^T MMAs, 1,690 TFLOPS NVFP4 TC!) + full FP8 PV for value fidelity!
 // ============================================================================
-template <bool HAS_SCALE, bool WRITE_DIRECT, bool PDL>
+template <bool HAS_SCALE, bool WRITE_DIRECT, bool PDL, bool USE_NVFP4_QK = false>
 __global__ __launch_bounds__(256, 1)
 void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
   constexpr uint32_t BN = 64u;
   constexpr uint32_t STAGES = 3u;
-  constexpr uint32_t Q_PER_CTA = 16u;
+  constexpr uint32_t BM = 256u;
   constexpr float kFp8Max = 448.0f;
   constexpr float kLog2Fp8Max = 8.807354922057604f;  // log2(448.0f)
 
@@ -2514,16 +2629,28 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
   const uint32_t g = lane >> 2;
   const uint32_t t = lane & 3u;
 
+  PDLWaitPrimary<PDL>();
+
   const uint32_t gqa = p.gqa_group;
-  const uint32_t qi[2] = {q_tile * Q_PER_CTA + warp * 2u, q_tile * Q_PER_CTA + warp * 2u + 1u};
-  const bool valid_q[2] = {qi[0] < p.q_len, qi[1] < p.q_len};
-  const bool valid_lo_h = (g < gqa);
-  const bool valid_hi_h = ((g + 8u) < gqa);
   const uint32_t num_qo_heads = p.num_kv_heads * gqa;
-  const uint32_t row_base[2] = {
-      (b * p.q_len + (valid_q[0] ? qi[0] : 0u)) * num_qo_heads + h_kv * gqa,
-      (b * p.q_len + (valid_q[1] ? qi[1] : 0u)) * num_qo_heads + h_kv * gqa,
-  };
+  const uint32_t total_q_rows = p.q_len * gqa;
+
+  uint32_t r_lo[2], r_hi[2], qi_lo[2], qi_hi[2];
+  bool valid_lo_q[2], valid_hi_q[2];
+  #pragma unroll
+  for (uint32_t m = 0; m < 2u; ++m) {
+    const uint32_t warp_r0 = q_tile * BM + warp * 32u + m * 16u;
+    const uint32_t lr_lo = warp_r0 + g;
+    const uint32_t lr_hi = warp_r0 + g + 8u;
+    valid_lo_q[m] = (lr_lo < total_q_rows);
+    valid_hi_q[m] = (lr_hi < total_q_rows);
+    qi_lo[m] = valid_lo_q[m] ? (lr_lo / gqa) : 0u;
+    const uint32_t h_lo = valid_lo_q[m] ? (lr_lo - qi_lo[m] * gqa) : 0u;
+    qi_hi[m] = valid_hi_q[m] ? (lr_hi / gqa) : 0u;
+    const uint32_t h_hi = valid_hi_q[m] ? (lr_hi - qi_hi[m] * gqa) : 0u;
+    r_lo[m] = (b * p.q_len + qi_lo[m]) * num_qo_heads + h_kv * gqa + h_lo;
+    r_hi[m] = (b * p.q_len + qi_hi[m]) * num_qo_heads + h_kv * gqa + h_hi;
+  }
 
   const uint32_t kv_len = safe_kv_len(__ldg(p.seq_lens + b), p.max_blocks_per_seq, p.page_shift, p.num_pages);
   const uint32_t total_tiles = (kv_len + BN - 1u) / BN;
@@ -2534,24 +2661,37 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
   const uint32_t tile_count = base_t + (split_idx < rem_t ? 1u : 0u);
 
   if (tile_count == 0u) {
-    PDLTriggerSecondary<PDL>();
     #pragma unroll
     for (uint32_t m = 0; m < 2u; ++m) {
-      if (valid_q[m]) {
-        if constexpr (!WRITE_DIRECT) {
-          if (lane < gqa) {
-            p.lse_partials[static_cast<size_t>(row_base[m] + lane) * num_splits + split_idx] = -INFINITY;
-          }
-        } else {
-          for (uint32_t r = 0; r < gqa; ++r) {
+      const uint32_t warp_r0 = q_tile * BM + warp * 32u + m * 16u;
+      if constexpr (!WRITE_DIRECT) {
+        if (lane < 16u && (warp_r0 + lane) < total_q_rows) {
+          const uint32_t lr = warp_r0 + lane;
+          const uint32_t qi_z = lr / gqa;
+          const uint32_t h_z = lr - qi_z * gqa;
+          const uint32_t r_z = (b * p.q_len + qi_z) * num_qo_heads + h_kv * gqa + h_z;
+          p.lse_partials[static_cast<size_t>(r_z) * num_splits + split_idx] = -INFINITY;
+        }
+      } else {
+        for (uint32_t off = 0; off < 16u; ++off) {
+          const uint32_t lr = warp_r0 + off;
+          if (lr < total_q_rows) {
+            const uint32_t qi_z = lr / gqa;
+            const uint32_t h_z = lr - qi_z * gqa;
+            const uint32_t r_z = (b * p.q_len + qi_z) * num_qo_heads + h_kv * gqa + h_z;
+            if (p.lse_out != nullptr && lane == 0u) {
+              p.lse_out[r_z] = -INFINITY;
+            }
             #pragma unroll
             for (uint32_t d = lane; d < kHeadDim; d += 32u) {
-              p.out[static_cast<size_t>(row_base[m] + r) * kHeadDim + d] = __float2bfloat16_rn(0.0f);
+              p.out[static_cast<size_t>(r_z) * kHeadDim + d] = __float2bfloat16_rn(0.0f);
             }
           }
         }
       }
     }
+    __syncthreads();
+    PDLTriggerSecondary<PDL>();
     return;
   }
 
@@ -2563,111 +2703,145 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
   auto& sSFV = smem.sSFV;
   uint8_t* const sK_fp8 = smem.sK_fp8;
   uint8_t* const sV_fp8_T = smem.sV_fp8_T;
-  auto& sQ_fp8 = smem.sQ_fp8;
   auto& sSc = smem.sSc;
 
-  // Quantize 2 x [gqa<=16, 128] Q tiles per warp into swizzled SMEM (frees 32 regs/thread -> 0 spills!)
-  #pragma unroll
-  for (uint32_t m = 0; m < 2u; ++m) {
-    float scl_m = p.bmm1_scale_log2e;
-    float sch_m = p.bmm1_scale_log2e;
-    uint8_t* sq_m = sQ_fp8[warp][m];
-    if (valid_q[m] && valid_lo_h) {
-      const bf16_t* q_lo_ptr = p.q + static_cast<size_t>(row_base[m] + g) * kHeadDim;
-      float qf_lo[4][8];
-      float amax_lo = 1e-12f;
-      #pragma unroll
-      for (uint32_t k32 = 0; k32 < 4u; ++k32) {
-        const uint32_t c0 = k32 * 32u + 4u * t;
-        const uint32_t c1 = c0 + 16u;
-        const __nv_bfloat162* pl0 = reinterpret_cast<const __nv_bfloat162*>(q_lo_ptr + c0);
-        const __nv_bfloat162* pl1 = reinterpret_cast<const __nv_bfloat162*>(q_lo_ptr + c1);
-        float2 a0 = __bfloat1622float2(pl0[0]), a1 = __bfloat1622float2(pl0[1]);
-        float2 a2 = __bfloat1622float2(pl1[0]), a3 = __bfloat1622float2(pl1[1]);
-        qf_lo[k32][0] = a0.x; qf_lo[k32][1] = a0.y; qf_lo[k32][2] = a1.x; qf_lo[k32][3] = a1.y;
-        qf_lo[k32][4] = a2.x; qf_lo[k32][5] = a2.y; qf_lo[k32][6] = a3.x; qf_lo[k32][7] = a3.y;
+  // Stage 2 x [16, 128] Q tiles per warp into SMEM (either FP8 E4M3 or block-16 NVFP4!)
+  if constexpr (!USE_NVFP4_QK) {
+    auto quant_q_fp8_row = [&](bool valid, uint32_t r_glob, uint8_t* sq_m, uint32_t sm_r, float& out_sc) {
+      if (valid) {
+        const bf16_t* q_ptr = p.q + static_cast<size_t>(r_glob) * kHeadDim;
+        float qf[4][8];
+        float amax = 1e-12f;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) amax_lo = fmaxf(amax_lo, fabsf(qf_lo[k32][i]));
+        for (uint32_t k32 = 0; k32 < 4u; ++k32) {
+          const uint32_t c0 = k32 * 32u + 4u * t;
+          const uint32_t c1 = c0 + 16u;
+          const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(q_ptr + c0);
+          const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(q_ptr + c1);
+          float2 a0 = __bfloat1622float2(p0[0]), a1 = __bfloat1622float2(p0[1]);
+          float2 a2 = __bfloat1622float2(p1[0]), a3 = __bfloat1622float2(p1[1]);
+          qf[k32][0] = a0.x; qf[k32][1] = a0.y; qf[k32][2] = a1.x; qf[k32][3] = a1.y;
+          qf[k32][4] = a2.x; qf[k32][5] = a2.y; qf[k32][6] = a3.x; qf[k32][7] = a3.y;
+          #pragma unroll
+          for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(qf[k32][i]));
+        }
+        const uint32_t gmask = 0xFu << (g << 2);
+        amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 2));
+        const float inv_q = kFp8Max / amax;
+        out_sc = (amax / kFp8Max) * p.bmm1_scale_log2e;
+        #pragma unroll
+        for (uint32_t k32 = 0; k32 < 4u; ++k32) {
+          uint16_t e0 = pack_f32x2_to_e4m3x2(qf[k32][0] * inv_q, qf[k32][1] * inv_q);
+          uint16_t e1 = pack_f32x2_to_e4m3x2(qf[k32][2] * inv_q, qf[k32][3] * inv_q);
+          uint16_t e2 = pack_f32x2_to_e4m3x2(qf[k32][4] * inv_q, qf[k32][5] * inv_q);
+          uint16_t e3 = pack_f32x2_to_e4m3x2(qf[k32][6] * inv_q, qf[k32][7] * inv_q);
+          uint32_t w0, w1;
+          asm("mov.b32 %0, {%1, %2};\n" : "=r"(w0) : "h"(e0), "h"(e1));
+          asm("mov.b32 %0, {%1, %2};\n" : "=r"(w1) : "h"(e2), "h"(e3));
+          *reinterpret_cast<uint32_t*>(sq_m + swizzle_128B(sm_r, k32 * 2u) + 4u * t) = w0;
+          *reinterpret_cast<uint32_t*>(sq_m + swizzle_128B(sm_r, k32 * 2u + 1u) + 4u * t) = w1;
+        }
+      } else {
+        out_sc = p.bmm1_scale_log2e;
+        #pragma unroll
+        for (uint32_t k32 = 0; k32 < 4u; ++k32) {
+          *reinterpret_cast<uint32_t*>(sq_m + swizzle_128B(sm_r, k32 * 2u) + 4u * t) = 0u;
+          *reinterpret_cast<uint32_t*>(sq_m + swizzle_128B(sm_r, k32 * 2u + 1u) + 4u * t) = 0u;
+        }
       }
-      const uint32_t gmask = 0xFu << (g << 2);
-      amax_lo = fmaxf(amax_lo, __shfl_xor_sync(gmask, amax_lo, 1));
-      amax_lo = fmaxf(amax_lo, __shfl_xor_sync(gmask, amax_lo, 2));
-      const float inv_lo_q = kFp8Max / amax_lo;
-      scl_m = (amax_lo / kFp8Max) * p.bmm1_scale_log2e;
-      #pragma unroll
-      for (uint32_t k32 = 0; k32 < 4u; ++k32) {
-        uint16_t l0 = pack_f32x2_to_e4m3x2(qf_lo[k32][0] * inv_lo_q, qf_lo[k32][1] * inv_lo_q);
-        uint16_t l1 = pack_f32x2_to_e4m3x2(qf_lo[k32][2] * inv_lo_q, qf_lo[k32][3] * inv_lo_q);
-        uint16_t l2 = pack_f32x2_to_e4m3x2(qf_lo[k32][4] * inv_lo_q, qf_lo[k32][5] * inv_lo_q);
-        uint16_t l3 = pack_f32x2_to_e4m3x2(qf_lo[k32][6] * inv_lo_q, qf_lo[k32][7] * inv_lo_q);
-        uint32_t ql0, ql1;
-        asm("mov.b32 %0, {%1, %2};\n" : "=r"(ql0) : "h"(l0), "h"(l1));
-        asm("mov.b32 %0, {%1, %2};\n" : "=r"(ql1) : "h"(l2), "h"(l3));
-        *reinterpret_cast<uint32_t*>(sq_m + swizzle_128B(g, k32 * 2u) + 4u * t) = ql0;
-        *reinterpret_cast<uint32_t*>(sq_m + swizzle_128B(g, k32 * 2u + 1u) + 4u * t) = ql1;
-      }
-    } else {
-      #pragma unroll
-      for (uint32_t k32 = 0; k32 < 4u; ++k32) {
-        *reinterpret_cast<uint32_t*>(sq_m + swizzle_128B(g, k32 * 2u) + 4u * t) = 0u;
-        *reinterpret_cast<uint32_t*>(sq_m + swizzle_128B(g, k32 * 2u + 1u) + 4u * t) = 0u;
+    };
+    #pragma unroll
+    for (uint32_t m = 0; m < 2u; ++m) {
+      float scl_m = p.bmm1_scale_log2e;
+      float sch_m = p.bmm1_scale_log2e;
+      quant_q_fp8_row(valid_lo_q[m], r_lo[m], smem.sQ_fp8[warp][m], g, scl_m);
+      quant_q_fp8_row(valid_hi_q[m], r_hi[m], smem.sQ_fp8[warp][m], g + 8u, sch_m);
+      if (t == 0u) {
+        sSc[warp][m][g] = scl_m;
+        sSc[warp][m][g + 8u] = sch_m;
       }
     }
-    if (valid_q[m] && valid_hi_h) {
-      const bf16_t* q_hi_ptr = p.q + static_cast<size_t>(row_base[m] + g + 8u) * kHeadDim;
-      float qf_hi[4][8];
-      float amax_hi = 1e-12f;
-      #pragma unroll
-      for (uint32_t k32 = 0; k32 < 4u; ++k32) {
-        const uint32_t c0 = k32 * 32u + 4u * t;
-        const uint32_t c1 = c0 + 16u;
-        const __nv_bfloat162* ph0 = reinterpret_cast<const __nv_bfloat162*>(q_hi_ptr + c0);
-        const __nv_bfloat162* ph1 = reinterpret_cast<const __nv_bfloat162*>(q_hi_ptr + c1);
-        float2 b0 = __bfloat1622float2(ph0[0]), b1 = __bfloat1622float2(ph0[1]);
-        float2 b2 = __bfloat1622float2(ph1[0]), b3 = __bfloat1622float2(ph1[1]);
-        qf_hi[k32][0] = b0.x; qf_hi[k32][1] = b0.y; qf_hi[k32][2] = b1.x; qf_hi[k32][3] = b1.y;
-        qf_hi[k32][4] = b2.x; qf_hi[k32][5] = b2.y; qf_hi[k32][6] = b3.x; qf_hi[k32][7] = b3.y;
+  } else {
+    // Kernel 3B: Quantize Q into block-16 NVFP4 (e2m1x2 + ue4m3 block scales) directly into smem.q4!
+    // Thread t in 0..3 owns two complete 16-element blocks: blk=t (k64=0) and blk=4+t (k64=1).
+    auto quant_q_nvfp4_row = [&](bool valid, uint32_t r_glob, uint8_t* sq4_m, uint8_t sfq_m[16][8], uint32_t sm_r, float& out_sc) {
+      if (valid) {
+        const bf16_t* q_ptr = p.q + static_cast<size_t>(r_glob) * kHeadDim;
+        float qv[2][16];
+        float blk_amax[2] = {0.0f, 0.0f};
         #pragma unroll
-        for (int i = 0; i < 8; ++i) amax_hi = fmaxf(amax_hi, fabsf(qf_hi[k32][i]));
+        for (uint32_t k64 = 0; k64 < 2u; ++k64) {
+          const __nv_bfloat162* src = reinterpret_cast<const __nv_bfloat162*>(q_ptr + k64 * 64u + t * 16u);
+          #pragma unroll
+          for (uint32_t i = 0; i < 8u; ++i) {
+            float2 f = __bfloat1622float2(src[i]);
+            qv[k64][2u * i] = f.x;
+            qv[k64][2u * i + 1u] = f.y;
+            blk_amax[k64] = fmaxf(blk_amax[k64], fmaxf(fabsf(f.x), fabsf(f.y)));
+          }
+        }
+        float row_amax = fmaxf(fmaxf(blk_amax[0], blk_amax[1]), 1e-12f);
+        const uint32_t gmask = 0xFu << (g << 2);
+        row_amax = fmaxf(row_amax, __shfl_xor_sync(gmask, row_amax, 1));
+        row_amax = fmaxf(row_amax, __shfl_xor_sync(gmask, row_amax, 2));
+        // Scale global factor so peak block ue4m3 scale lands cleanly near 256.0 (within [0, 448]).
+        const float q_gscale = fmaxf(row_amax * (1.0f / 1536.0f), 1e-12f);
+        const float inv_6g = rcp_approx_attn(6.0f * q_gscale);
+        out_sc = q_gscale * p.bmm1_scale_log2e;
+        #pragma unroll
+        for (uint32_t k64 = 0; k64 < 2u; ++k64) {
+          __nv_fp8_e4m3 sf_e4m3(blk_amax[k64] * inv_6g);
+          sfq_m[sm_r][k64 * 4u + t] = sf_e4m3.__x;
+          const float sf_val = static_cast<float>(sf_e4m3);
+          const float inv_q = (sf_val > 0.0f) ? rcp_approx_attn(sf_val * q_gscale) : 0.0f;
+          uint32_t w0 = 0u, w1 = 0u;
+          #pragma unroll
+          for (uint32_t i = 0; i < 4u; ++i) {
+            w0 |= (cvt_fp4x2_u32(qv[k64][2u * i + 1u] * inv_q, qv[k64][2u * i] * inv_q) << (i * 8u));
+            w1 |= (cvt_fp4x2_u32(qv[k64][8u + 2u * i + 1u] * inv_q, qv[k64][8u + 2u * i] * inv_q) << (i * 8u));
+          }
+          const uint32_t c16 = k64 * 2u + (t >> 1);
+          const uint32_t in16 = (t & 1u) << 3;
+          *reinterpret_cast<uint2*>(sq4_m + swizzle_v64B(sm_r, c16) + in16) = make_uint2(w0, w1);
+        }
+      } else {
+        out_sc = p.bmm1_scale_log2e;
+        #pragma unroll
+        for (uint32_t k64 = 0; k64 < 2u; ++k64) {
+          sfq_m[sm_r][k64 * 4u + t] = 0u;
+          const uint32_t c16 = k64 * 2u + (t >> 1);
+          const uint32_t in16 = (t & 1u) << 3;
+          *reinterpret_cast<uint2*>(sq4_m + swizzle_v64B(sm_r, c16) + in16) = make_uint2(0u, 0u);
+        }
       }
-      const uint32_t gmask = 0xFu << (g << 2);
-      amax_hi = fmaxf(amax_hi, __shfl_xor_sync(gmask, amax_hi, 1));
-      amax_hi = fmaxf(amax_hi, __shfl_xor_sync(gmask, amax_hi, 2));
-      const float inv_hi_q = kFp8Max / amax_hi;
-      sch_m = (amax_hi / kFp8Max) * p.bmm1_scale_log2e;
-      #pragma unroll
-      for (uint32_t k32 = 0; k32 < 4u; ++k32) {
-        uint16_t h0 = pack_f32x2_to_e4m3x2(qf_hi[k32][0] * inv_hi_q, qf_hi[k32][1] * inv_hi_q);
-        uint16_t h1 = pack_f32x2_to_e4m3x2(qf_hi[k32][2] * inv_hi_q, qf_hi[k32][3] * inv_hi_q);
-        uint16_t h2 = pack_f32x2_to_e4m3x2(qf_hi[k32][4] * inv_hi_q, qf_hi[k32][5] * inv_hi_q);
-        uint16_t h3 = pack_f32x2_to_e4m3x2(qf_hi[k32][6] * inv_hi_q, qf_hi[k32][7] * inv_hi_q);
-        uint32_t qh0, qh1;
-        asm("mov.b32 %0, {%1, %2};\n" : "=r"(qh0) : "h"(h0), "h"(h1));
-        asm("mov.b32 %0, {%1, %2};\n" : "=r"(qh1) : "h"(h2), "h"(h3));
-        *reinterpret_cast<uint32_t*>(sq_m + swizzle_128B(g + 8u, k32 * 2u) + 4u * t) = qh0;
-        *reinterpret_cast<uint32_t*>(sq_m + swizzle_128B(g + 8u, k32 * 2u + 1u) + 4u * t) = qh1;
+    };
+    #pragma unroll
+    for (uint32_t m = 0; m < 2u; ++m) {
+      float scl_m = p.bmm1_scale_log2e;
+      float sch_m = p.bmm1_scale_log2e;
+      quant_q_nvfp4_row(valid_lo_q[m], r_lo[m], smem.q4.sQ_fp4[warp][m], smem.q4.sSFQ[warp][m], g, scl_m);
+      quant_q_nvfp4_row(valid_hi_q[m], r_hi[m], smem.q4.sQ_fp4[warp][m], smem.q4.sSFQ[warp][m], g + 8u, sch_m);
+      if (t == 0u) {
+        sSc[warp][m][g] = scl_m;
+        sSc[warp][m][g + 8u] = sch_m;
       }
-    } else {
-      #pragma unroll
-      for (uint32_t k32 = 0; k32 < 4u; ++k32) {
-        *reinterpret_cast<uint32_t*>(sq_m + swizzle_128B(g + 8u, k32 * 2u) + 4u * t) = 0u;
-        *reinterpret_cast<uint32_t*>(sq_m + swizzle_128B(g + 8u, k32 * 2u + 1u) + 4u * t) = 0u;
-      }
-    }
-    if (t == 0u) {
-      sSc[warp][m][g] = scl_m;
-      sSc[warp][m][g + 8u] = sch_m;
     }
   }
   __syncwarp();
 
   const bool has_custom_mask = (p.custom_mask != nullptr);
-  const uint64_t row_mask[2] = {
-      (has_custom_mask && valid_q[0]) ? load_row_custom_mask(p.custom_mask, b, qi[0], p.q_len, p.mask_words_per_row) : 0ULL,
-      (has_custom_mask && valid_q[1]) ? load_row_custom_mask(p.custom_mask, b, qi[1], p.q_len, p.mask_words_per_row) : 0ULL,
+  const uint64_t row_mask_lo[2] = {
+      (has_custom_mask && valid_lo_q[0]) ? load_row_custom_mask(p.custom_mask, b, qi_lo[0], p.q_len, p.mask_words_per_row) : 0ULL,
+      (has_custom_mask && valid_lo_q[1]) ? load_row_custom_mask(p.custom_mask, b, qi_lo[1], p.q_len, p.mask_words_per_row) : 0ULL,
+  };
+  const uint64_t row_mask_hi[2] = {
+      (has_custom_mask && valid_hi_q[0]) ? load_row_custom_mask(p.custom_mask, b, qi_hi[0], p.q_len, p.mask_words_per_row) : 0ULL,
+      (has_custom_mask && valid_hi_q[1]) ? load_row_custom_mask(p.custom_mask, b, qi_hi[1], p.q_len, p.mask_words_per_row) : 0ULL,
   };
   const int32_t prefix_len = static_cast<int32_t>(kv_len) - static_cast<int32_t>(p.q_len);
-  const int32_t* bt_row = p.block_tables + static_cast<size_t>(b) * p.bt_stride_batch;
+  const int32_t* bt_row =
+      p.block_tables + static_cast<size_t>(b) * p.bt_stride_batch + static_cast<size_t>(h_kv) * p.bt_stride_head;
 
   const uint8_t* k_head_base = p.k_cache + static_cast<int64_t>(h_kv) * p.k_stride_head;
   const uint8_t* v_head_base = p.v_cache + static_cast<int64_t>(h_kv) * p.v_stride_head;
@@ -2677,6 +2851,7 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
       HAS_SCALE ? (p.v_sf + static_cast<int64_t>(h_kv) * p.v_sf_stride_head) : nullptr;
 
   const bool single_page_tile = (p.page_mask + 1u >= BN);
+  const uint64_t kv_l2_policy = make_evict_normal_policy();
 
   const bool ld_is_v = (tid >= 128u);
   const uint32_t ld_id = tid & 127u;
@@ -2698,7 +2873,7 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
         for (uint32_t pass = 0; pass < 2u; ++pass) {
           const uint32_t r = ld_tok0 + pass * 32u;
           const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(sK_raw[st] + swizzle_v64B(r, ld_c16)));
-          cp_async_16B_cg_pred(dst, kp + static_cast<int64_t>(r) * p.k_stride_tok, src16);
+          cp_async_16B_cg_hint_pred(dst, kp + static_cast<int64_t>(r) * p.k_stride_tok, src16, kv_l2_policy);
         }
       } else {
         const uint8_t* vp = v_head_base + pg * p.v_stride_page + static_cast<int64_t>(in_pg0) * p.v_stride_tok + ld_byte_off;
@@ -2706,7 +2881,7 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
         for (uint32_t pass = 0; pass < 2u; ++pass) {
           const uint32_t r = ld_tok0 + pass * 32u;
           const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(sV_raw[st] + swizzle_v64B(r, ld_c16)));
-          cp_async_16B_cg_pred(dst, vp + static_cast<int64_t>(r) * p.v_stride_tok, src16);
+          cp_async_16B_cg_hint_pred(dst, vp + static_cast<int64_t>(r) * p.v_stride_tok, src16, kv_l2_policy);
         }
       }
       if constexpr (HAS_SCALE) {
@@ -2733,10 +2908,10 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
         const int64_t in_pg = static_cast<int64_t>(abs_tok & p.page_mask);
         if (!ld_is_v) {
           const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(sK_raw[st] + swizzle_v64B(r, ld_c16)));
-          cp_async_16B_cg_pred(dst, k_head_base + pg * p.k_stride_page + in_pg * p.k_stride_tok + ld_byte_off, src16);
+          cp_async_16B_cg_hint_pred(dst, k_head_base + pg * p.k_stride_page + in_pg * p.k_stride_tok + ld_byte_off, src16, kv_l2_policy);
         } else {
           const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(sV_raw[st] + swizzle_v64B(r, ld_c16)));
-          cp_async_16B_cg_pred(dst, v_head_base + pg * p.v_stride_page + in_pg * p.v_stride_tok + ld_byte_off, src16);
+          cp_async_16B_cg_hint_pred(dst, v_head_base + pg * p.v_stride_page + in_pg * p.v_stride_tok + ld_byte_off, src16, kv_l2_policy);
         }
       }
       if constexpr (HAS_SCALE) {
@@ -2779,8 +2954,10 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
 
   const uint32_t sK_fp8_base = static_cast<uint32_t>(__cvta_generic_to_shared(sK_fp8));
   const uint32_t sV_fp8_T_base = static_cast<uint32_t>(__cvta_generic_to_shared(sV_fp8_T));
-  const uint32_t sQ0_base = static_cast<uint32_t>(__cvta_generic_to_shared(sQ_fp8[warp][0]));
-  const uint32_t sQ1_base = static_cast<uint32_t>(__cvta_generic_to_shared(sQ_fp8[warp][1]));
+  const uint32_t sQ0_base = static_cast<uint32_t>(__cvta_generic_to_shared(
+      USE_NVFP4_QK ? smem.q4.sQ_fp4[warp][0] : smem.sQ_fp8[warp][0]));
+  const uint32_t sQ1_base = static_cast<uint32_t>(__cvta_generic_to_shared(
+      USE_NVFP4_QK ? smem.q4.sQ_fp4[warp][1] : smem.sQ_fp8[warp][1]));
 
   const uint32_t ldm_m_id = lane >> 3;
   const uint32_t ldm_r8 = lane & 7u;
@@ -2788,6 +2965,7 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
   const uint32_t ldm_c16_bit = ldm_m_id & 1u;
   const uint32_t ldm_q_row = ((ldm_m_id & 1u) << 3) + ldm_r8;
   const uint32_t ldm_q_c16_bit = ldm_m_id >> 1;
+  const uint32_t sfa_row = g + ((lane & 1u) << 3);
 
   float o_acc[2][16][4];
   #pragma unroll
@@ -2832,22 +3010,25 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
     }
     __syncthreads();
 
-    // Cooperative NVFP4 -> FP8 E4M3 dequant of 64 K+V tokens (swizzle_v64B on raw & V_T!)
+    // Cooperative NVFP4 -> FP8 E4M3 dequant of V (and K only when USE_NVFP4_QK == false!)
     const uint32_t dq_raw_c16 = dq_blk >> 1;
     const uint32_t dq_raw_in16 = (dq_blk & 1u) << 3;
     #pragma unroll
     for (uint32_t pass = 0; pass < 2u; ++pass) {
-      const uint32_t r_k = pass * 32u + g * 4u + dq_tk;
+      if constexpr (!USE_NVFP4_QK) {
+        const uint32_t r_k = pass * 32u + g * 4u + dq_tk;
+        uint2 kw = *reinterpret_cast<const uint2*>(sK_raw[st] + swizzle_v64B(r_k, dq_raw_c16) + dq_raw_in16);
+        uint8_t ksf = HAS_SCALE ? sSFK[st][r_k][dq_blk] : 0u;
+        uint4 ke;
+        dequant_nvfp4x16_to_e4m3x16<HAS_SCALE>(ke, kw, ksf);
+        *reinterpret_cast<uint4*>(sK_fp8 + swizzle_128B(r_k, dq_blk)) = ke;
+      }
       const uint32_t b16 = pass * 2u + (g >> 2);
       const uint32_t r_v = b16 * 16u + dq_v_in16_row;
-      uint2 kw = *reinterpret_cast<const uint2*>(sK_raw[st] + swizzle_v64B(r_k, dq_raw_c16) + dq_raw_in16);
       uint2 vw = *reinterpret_cast<const uint2*>(sV_raw[st] + swizzle_v64B(r_v, dq_raw_c16) + dq_raw_in16);
-      uint8_t ksf = HAS_SCALE ? sSFK[st][r_k][dq_blk] : 0u;
       uint8_t vsf = HAS_SCALE ? sSFV[st][r_v][dq_blk] : 0u;
-      uint4 ke, ve;
-      dequant_nvfp4x16_to_e4m3x16<HAS_SCALE>(ke, kw, ksf);
+      uint4 ve;
       dequant_nvfp4x16_to_e4m3x16<HAS_SCALE>(ve, vw, vsf);
-      *reinterpret_cast<uint4*>(sK_fp8 + swizzle_128B(r_k, dq_blk)) = ke;
 
       uint32_t vt0 = transpose_4x4_bytes(ve.x);
       uint32_t vt1 = transpose_4x4_bytes(ve.y);
@@ -2864,7 +3045,7 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
       issue_tile(tile_idx + 2u, (it + 2u) % STAGES);
     }
 
-    // 1. Full BN=64 QK^T (16 FP8 MMAs per Q load, 4 FP8 MMAs per K load, double-buffered prefetch!)
+    // 1. Full BN=64 QK^T: either FP8 TC (4 k32 steps) or Native SM120a NVFP4 TC (2 k64 steps!)
     float s[2][8][4];
     #pragma unroll
     for (uint32_t m = 0; m < 2u; ++m) {
@@ -2874,34 +3055,76 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
       }
     }
 
-    uint32_t kb_cur[4], kb_nxt[4];
-    ldmatrix_x4(kb_cur[0], kb_cur[1], kb_cur[2], kb_cur[3],
-                sK_fp8_base + swizzle_128B(ldm_row_off, ldm_c16_bit));
+    if constexpr (!USE_NVFP4_QK) {
+      uint32_t kb_cur[4], kb_nxt[4];
+      ldmatrix_x4(kb_cur[0], kb_cur[1], kb_cur[2], kb_cur[3],
+                  sK_fp8_base + swizzle_128B(ldm_row_off, ldm_c16_bit));
 
-    #pragma unroll
-    for (uint32_t k32 = 0; k32 < 4u; ++k32) {
-      uint32_t qa0[4], qa1[4];
-      const uint32_t q_off = swizzle_128B(ldm_q_row, k32 * 2u + ldm_q_c16_bit);
-      ldmatrix_x4(qa0[0], qa0[1], qa0[2], qa0[3], sQ0_base + q_off);
-      ldmatrix_x4(qa1[0], qa1[1], qa1[2], qa1[3], sQ1_base + q_off);
       #pragma unroll
-      for (uint32_t q16 = 0; q16 < 4u; ++q16) {
-        const uint32_t nxt_q16 = (q16 + 1u) & 3u;
-        const uint32_t nxt_k32 = k32 + ((q16 == 3u) ? 1u : 0u);
-        if (nxt_k32 < 4u) {
-          ldmatrix_x4(kb_nxt[0], kb_nxt[1], kb_nxt[2], kb_nxt[3],
-                      sK_fp8_base + swizzle_128B(nxt_q16 * 16u + ldm_row_off, nxt_k32 * 2u + ldm_c16_bit));
+      for (uint32_t k32 = 0; k32 < 4u; ++k32) {
+        uint32_t qa0[4], qa1[4];
+        const uint32_t q_off = swizzle_128B(ldm_q_row, k32 * 2u + ldm_q_c16_bit);
+        ldmatrix_x4(qa0[0], qa0[1], qa0[2], qa0[3], sQ0_base + q_off);
+        ldmatrix_x4(qa1[0], qa1[1], qa1[2], qa1[3], sQ1_base + q_off);
+        #pragma unroll
+        for (uint32_t q16 = 0; q16 < 4u; ++q16) {
+          const uint32_t nxt_q16 = (q16 + 1u) & 3u;
+          const uint32_t nxt_k32 = k32 + ((q16 == 3u) ? 1u : 0u);
+          if (nxt_k32 < 4u) {
+            ldmatrix_x4(kb_nxt[0], kb_nxt[1], kb_nxt[2], kb_nxt[3],
+                        sK_fp8_base + swizzle_128B(nxt_q16 * 16u + ldm_row_off, nxt_k32 * 2u + ldm_c16_bit));
+          }
+          mma_fp8_m16n8k32(s[0][q16 * 2u][0], s[0][q16 * 2u][1], s[0][q16 * 2u][2], s[0][q16 * 2u][3],
+                           qa0[0], qa0[1], qa0[2], qa0[3], kb_cur[0], kb_cur[1]);
+          mma_fp8_m16n8k32(s[0][q16 * 2u + 1u][0], s[0][q16 * 2u + 1u][1], s[0][q16 * 2u + 1u][2], s[0][q16 * 2u + 1u][3],
+                           qa0[0], qa0[1], qa0[2], qa0[3], kb_cur[2], kb_cur[3]);
+          mma_fp8_m16n8k32(s[1][q16 * 2u][0], s[1][q16 * 2u][1], s[1][q16 * 2u][2], s[1][q16 * 2u][3],
+                           qa1[0], qa1[1], qa1[2], qa1[3], kb_cur[0], kb_cur[1]);
+          mma_fp8_m16n8k32(s[1][q16 * 2u + 1u][0], s[1][q16 * 2u + 1u][1], s[1][q16 * 2u + 1u][2], s[1][q16 * 2u + 1u][3],
+                           qa1[0], qa1[1], qa1[2], qa1[3], kb_cur[2], kb_cur[3]);
+          kb_cur[0] = kb_nxt[0]; kb_cur[1] = kb_nxt[1];
+          kb_cur[2] = kb_nxt[2]; kb_cur[3] = kb_nxt[3];
         }
-        mma_fp8_m16n8k32(s[0][q16 * 2u][0], s[0][q16 * 2u][1], s[0][q16 * 2u][2], s[0][q16 * 2u][3],
-                         qa0[0], qa0[1], qa0[2], qa0[3], kb_cur[0], kb_cur[1]);
-        mma_fp8_m16n8k32(s[0][q16 * 2u + 1u][0], s[0][q16 * 2u + 1u][1], s[0][q16 * 2u + 1u][2], s[0][q16 * 2u + 1u][3],
-                         qa0[0], qa0[1], qa0[2], qa0[3], kb_cur[2], kb_cur[3]);
-        mma_fp8_m16n8k32(s[1][q16 * 2u][0], s[1][q16 * 2u][1], s[1][q16 * 2u][2], s[1][q16 * 2u][3],
-                         qa1[0], qa1[1], qa1[2], qa1[3], kb_cur[0], kb_cur[1]);
-        mma_fp8_m16n8k32(s[1][q16 * 2u + 1u][0], s[1][q16 * 2u + 1u][1], s[1][q16 * 2u + 1u][2], s[1][q16 * 2u + 1u][3],
-                         qa1[0], qa1[1], qa1[2], qa1[3], kb_cur[2], kb_cur[3]);
-        kb_cur[0] = kb_nxt[0]; kb_cur[1] = kb_nxt[1];
-        kb_cur[2] = kb_nxt[2]; kb_cur[3] = kb_nxt[3];
+      }
+    } else {
+      const uint32_t sK_raw_st_base = static_cast<uint32_t>(__cvta_generic_to_shared(sK_raw[st]));
+      uint32_t kb_cur[4], kb_nxt[4];
+      ldmatrix_x4(kb_cur[0], kb_cur[1], kb_cur[2], kb_cur[3],
+                  sK_raw_st_base + swizzle_v64B(ldm_row_off, ldm_c16_bit));
+
+      #pragma unroll
+      for (uint32_t k64 = 0; k64 < 2u; ++k64) {
+        uint32_t qa0[4], qa1[4];
+        const uint32_t q_off = swizzle_v64B(ldm_q_row, k64 * 2u + ldm_q_c16_bit);
+        ldmatrix_x4(qa0[0], qa0[1], qa0[2], qa0[3], sQ0_base + q_off);
+        ldmatrix_x4(qa1[0], qa1[1], qa1[2], qa1[3], sQ1_base + q_off);
+        const uint32_t sfa0 = *reinterpret_cast<const uint32_t*>(&smem.q4.sSFQ[warp][0][sfa_row][k64 * 4u]);
+        const uint32_t sfa1 = *reinterpret_cast<const uint32_t*>(&smem.q4.sSFQ[warp][1][sfa_row][k64 * 4u]);
+        #pragma unroll
+        for (uint32_t q16 = 0; q16 < 4u; ++q16) {
+          const uint32_t nxt_q16 = (q16 + 1u) & 3u;
+          const uint32_t nxt_k64 = k64 + ((q16 == 3u) ? 1u : 0u);
+          if (nxt_k64 < 2u) {
+            ldmatrix_x4(kb_nxt[0], kb_nxt[1], kb_nxt[2], kb_nxt[3],
+                        sK_raw_st_base + swizzle_v64B(nxt_q16 * 16u + ldm_row_off, nxt_k64 * 2u + ldm_c16_bit));
+          }
+          const uint32_t sfb0 = HAS_SCALE
+              ? *reinterpret_cast<const uint32_t*>(&sSFK[st][q16 * 16u + g][k64 * 4u])
+              : 0x38383838u;
+          const uint32_t sfb1 = HAS_SCALE
+              ? *reinterpret_cast<const uint32_t*>(&sSFK[st][q16 * 16u + 8u + g][k64 * 4u])
+              : 0x38383838u;
+          mma_nvfp4_m16n8k64(s[0][q16 * 2u][0], s[0][q16 * 2u][1], s[0][q16 * 2u][2], s[0][q16 * 2u][3],
+                             qa0[0], qa0[1], qa0[2], qa0[3], kb_cur[0], kb_cur[1], sfa0, sfb0);
+          mma_nvfp4_m16n8k64(s[0][q16 * 2u + 1u][0], s[0][q16 * 2u + 1u][1], s[0][q16 * 2u + 1u][2], s[0][q16 * 2u + 1u][3],
+                             qa0[0], qa0[1], qa0[2], qa0[3], kb_cur[2], kb_cur[3], sfa0, sfb1);
+          mma_nvfp4_m16n8k64(s[1][q16 * 2u][0], s[1][q16 * 2u][1], s[1][q16 * 2u][2], s[1][q16 * 2u][3],
+                             qa1[0], qa1[1], qa1[2], qa1[3], kb_cur[0], kb_cur[1], sfa1, sfb0);
+          mma_nvfp4_m16n8k64(s[1][q16 * 2u + 1u][0], s[1][q16 * 2u + 1u][1], s[1][q16 * 2u + 1u][2], s[1][q16 * 2u + 1u][3],
+                             qa1[0], qa1[1], qa1[2], qa1[3], kb_cur[2], kb_cur[3], sfa1, sfb1);
+          kb_cur[0] = kb_nxt[0]; kb_cur[1] = kb_nxt[1];
+          kb_cur[2] = kb_nxt[2]; kb_cur[3] = kb_nxt[3];
+        }
       }
     }
 
@@ -2913,11 +3136,17 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
         for (uint32_t nt = 0; nt < 8u; ++nt) {
           const uint32_t k0 = tok_abs_base + nt * 8u + 2u * t;
           const uint32_t k1 = k0 + 1u;
-          if (!is_kv_visible(k0, kv_len, prefix_len, qi[m], p.causal, has_custom_mask, row_mask[m])) {
-            s[m][nt][0] = -INFINITY; s[m][nt][2] = -INFINITY;
+          if (!is_kv_visible(k0, kv_len, prefix_len, qi_lo[m], p.causal, has_custom_mask, row_mask_lo[m])) {
+            s[m][nt][0] = -INFINITY;
           }
-          if (!is_kv_visible(k1, kv_len, prefix_len, qi[m], p.causal, has_custom_mask, row_mask[m])) {
-            s[m][nt][1] = -INFINITY; s[m][nt][3] = -INFINITY;
+          if (!is_kv_visible(k1, kv_len, prefix_len, qi_lo[m], p.causal, has_custom_mask, row_mask_lo[m])) {
+            s[m][nt][1] = -INFINITY;
+          }
+          if (!is_kv_visible(k0, kv_len, prefix_len, qi_hi[m], p.causal, has_custom_mask, row_mask_hi[m])) {
+            s[m][nt][2] = -INFINITY;
+          }
+          if (!is_kv_visible(k1, kv_len, prefix_len, qi_hi[m], p.causal, has_custom_mask, row_mask_hi[m])) {
+            s[m][nt][3] = -INFINITY;
           }
         }
       }
@@ -2939,7 +3168,7 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
       m_t_hi = fmaxf(m_t_hi, __shfl_xor_sync(0xffffffffu, m_t_hi, 1));
       m_t_hi = fmaxf(m_t_hi, __shfl_xor_sync(0xffffffffu, m_t_hi, 2));
 
-      if (valid_q[m] && (g < gqa) && m_t_lo > -INFINITY) {
+      if (valid_lo_q[m] && m_t_lo > -INFINITY) {
         any_pv = true;
         const float m_new = fmaxf(m_lo[m], m_t_lo);
         const float scl = sSc[warp][m][g];
@@ -2971,7 +3200,7 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
         for (uint32_t nt = 0; nt < 8u; ++nt) { s[m][nt][0] = 0.0f; s[m][nt][1] = 0.0f; }
       }
 
-      if (valid_q[m] && ((g + 8u) < gqa) && m_t_hi > -INFINITY) {
+      if (valid_hi_q[m] && m_t_hi > -INFINITY) {
         any_pv = true;
         const float m_new = fmaxf(m_hi[m], m_t_hi);
         const float sch = sSc[warp][m][g + 8u];
@@ -3055,35 +3284,30 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
     }
   }
 
-  PDLTriggerSecondary<PDL>();
-
   #pragma unroll
   for (uint32_t m = 0; m < 2u; ++m) {
-    if (!valid_q[m]) continue;
-    const bool valid_lo = valid_lo_h && (l_lo[m] > 0.0f && m_lo[m] > -INFINITY);
-    const bool valid_hi = valid_hi_h && (l_hi[m] > 0.0f && m_hi[m] > -INFINITY);
+    if (!valid_lo_q[m] && !valid_hi_q[m]) continue;
+    const bool valid_lo = valid_lo_q[m] && (l_lo[m] > 0.0f && m_lo[m] > -INFINITY);
+    const bool valid_hi = valid_hi_q[m] && (l_hi[m] > 0.0f && m_hi[m] > -INFINITY);
     // Both o_acc and l_lo/hi carry the folded kFp8Max factor -> exact cancellation!
     const float inv_lo = valid_lo ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_lo[m]) : 0.0f;
     const float inv_hi = valid_hi ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_hi[m]) : 0.0f;
 
-    const uint32_t r_lo = row_base[m] + g;
-    const uint32_t r_hi = row_base[m] + g + 8u;
-
     if constexpr (!WRITE_DIRECT) {
       if (t == 0u) {
-        if (valid_lo_h) {
-          p.lse_partials[static_cast<size_t>(r_lo) * num_splits + split_idx] =
+        if (valid_lo_q[m]) {
+          p.lse_partials[static_cast<size_t>(r_lo[m]) * num_splits + split_idx] =
               valid_lo ? (m_lo[m] * sSc[warp][m][g] + log2f(l_lo[m]) - kLog2Fp8Max) : -INFINITY;
         }
-        if (valid_hi_h) {
-          p.lse_partials[static_cast<size_t>(r_hi) * num_splits + split_idx] =
+        if (valid_hi_q[m]) {
+          p.lse_partials[static_cast<size_t>(r_hi[m]) * num_splits + split_idx] =
               valid_hi ? (m_hi[m] * sSc[warp][m][g + 8u] + log2f(l_hi[m]) - kLog2Fp8Max) : -INFINITY;
         }
       }
       // Write compact FP16 partials (half2 = 2x less Stage-1 write & Stage-2 read traffic!)
       __half* o_half = reinterpret_cast<__half*>(p.o_partials);
       if (valid_lo) {
-        __half* dst_lo = o_half + (static_cast<size_t>(r_lo) * num_splits + split_idx) * kHeadDim;
+        __half* dst_lo = o_half + (static_cast<size_t>(r_lo[m]) * num_splits + split_idx) * kHeadDim;
         #pragma unroll
         for (uint32_t dt = 0; dt < 16u; ++dt) {
           const __half2 h0 = __floats2half2_rn(o_acc[m][dt][0] * inv_lo, o_acc[m][dt][1] * inv_lo);
@@ -3091,7 +3315,7 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
         }
       }
       if (valid_hi) {
-        __half* dst_hi = o_half + (static_cast<size_t>(r_hi) * num_splits + split_idx) * kHeadDim;
+        __half* dst_hi = o_half + (static_cast<size_t>(r_hi[m]) * num_splits + split_idx) * kHeadDim;
         #pragma unroll
         for (uint32_t dt = 0; dt < 16u; ++dt) {
           const __half2 h1 = __floats2half2_rn(o_acc[m][dt][2] * inv_hi, o_acc[m][dt][3] * inv_hi);
@@ -3099,16 +3323,26 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
         }
       }
     } else {
-      if (valid_lo_h) {
-        bf16_t* dst_lo = p.out + static_cast<size_t>(r_lo) * kHeadDim;
+      if (p.lse_out != nullptr && t == 0u) {
+        if (valid_lo_q[m]) {
+          p.lse_out[static_cast<size_t>(r_lo[m])] =
+              valid_lo ? (m_lo[m] * sSc[warp][m][g] + log2f(l_lo[m]) - kLog2Fp8Max) : -INFINITY;
+        }
+        if (valid_hi_q[m]) {
+          p.lse_out[static_cast<size_t>(r_hi[m])] =
+              valid_hi ? (m_hi[m] * sSc[warp][m][g + 8u] + log2f(l_hi[m]) - kLog2Fp8Max) : -INFINITY;
+        }
+      }
+      if (valid_lo_q[m]) {
+        bf16_t* dst_lo = p.out + static_cast<size_t>(r_lo[m]) * kHeadDim;
         #pragma unroll
         for (uint32_t dt = 0; dt < 16u; ++dt) {
           const __nv_bfloat162 b0 = __floats2bfloat162_rn(o_acc[m][dt][0] * inv_lo, o_acc[m][dt][1] * inv_lo);
           *reinterpret_cast<uint32_t*>(dst_lo + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b0);
         }
       }
-      if (valid_hi_h) {
-        bf16_t* dst_hi = p.out + static_cast<size_t>(r_hi) * kHeadDim;
+      if (valid_hi_q[m]) {
+        bf16_t* dst_hi = p.out + static_cast<size_t>(r_hi[m]) * kHeadDim;
         #pragma unroll
         for (uint32_t dt = 0; dt < 16u; ++dt) {
           const __nv_bfloat162 b1 = __floats2bfloat162_rn(o_acc[m][dt][2] * inv_hi, o_acc[m][dt][3] * inv_hi);
@@ -3117,6 +3351,8 @@ void sm120_nvfp4_nope_verify_fp8_kernel(const Nvfp4KvParams p) {
       }
     }
   }
+  __syncthreads();
+  PDLTriggerSecondary<PDL>();
 }
 
 // ============================================================================
@@ -3133,7 +3369,8 @@ void sm120_nvfp4_nope_reduce_kernel(
     bf16_t* __restrict__ out,
     uint32_t num_rows,
     uint32_t num_splits,
-    float bmm2_scale) {
+    float bmm2_scale,
+    float* __restrict__ lse_out = nullptr) {
   constexpr uint32_t kNumHalves = HEAD_DIM / 128u;
   constexpr uint32_t kVec4PerRow = HEAD_DIM / 4u;
   const uint32_t row_id = blockIdx.x;
@@ -3201,20 +3438,26 @@ void sm120_nvfp4_nope_reduce_kernel(
     ws += __shfl_xor_sync(0xffffffffu, ws, 1);
     ws += __shfl_xor_sync(0xffffffffu, ws, 2);
     ws += __shfl_xor_sync(0xffffffffu, ws, 4);
-    if (lane == 0u) s_scale_inv = (ws > 0.0f) ? (bmm2_scale / ws) : 0.0f;
+    if (lane == 0u) {
+      s_scale_inv = (ws > 0.0f) ? (bmm2_scale / ws) : 0.0f;
+      if (lse_out != nullptr) {
+        lse_out[row_id] = (ws > 0.0f && m_global > -INFINITY) ? (m_global + log2f(ws)) : -INFINITY;
+      }
+    }
   }
   __syncthreads();
 
   const float scale_inv = s_scale_inv;
   uint2* dst_u2 = reinterpret_cast<uint2*>(out + static_cast<size_t>(row_id) * HEAD_DIM);
   if (scale_inv == 0.0f) {
-    PDLTriggerSecondary<PDL>();
     if (warp == 0u) {
       #pragma unroll
       for (uint32_t dh = 0; dh < kNumHalves; ++dh) {
         dst_u2[dh * 32u + lane] = make_uint2(0u, 0u);
       }
     }
+    __syncthreads();
+    PDLTriggerSecondary<PDL>();
     return;
   }
 
@@ -3280,10 +3523,6 @@ void sm120_nvfp4_nope_reduce_kernel(
     s_o_red[warp][lane] = acc;
     __syncthreads();
 
-    if (dh + 1u == kNumHalves) {
-      PDLTriggerSecondary<PDL>();
-    }
-
     if (warp == 0u) {
       float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
       #pragma unroll
@@ -3301,6 +3540,8 @@ void sm120_nvfp4_nope_reduce_kernel(
       __syncthreads();
     }
   }
+  __syncthreads();
+  PDLTriggerSecondary<PDL>();
 }
 
 // ============================================================================
@@ -3320,6 +3561,7 @@ struct Bf16SwaParams {
   float* o_partials;
   float* lse_partials;
   bf16_t* out;
+  float* lse_out;  // optional [B * q_len * H_q] log2 LSE output for Cascade Attention (nullptr disables)
 
   int64_t k_stride_page;
   int64_t k_stride_head;
@@ -3368,6 +3610,8 @@ void sm120_bf16_swa_verify_kernel(const Bf16SwaParams p) {
   const uint32_t row_base_id =
       (b * p.q_len + (warp_valid ? qi : 0u)) * num_qo_heads + h_kv * kGqaGroup;
 
+  PDLWaitPrimary<PDL>();
+
   const uint32_t kv_len = safe_kv_len(__ldg(p.seq_lens + b), p.max_blocks_per_seq, p.page_shift, p.num_pages);
   const int32_t prefix_len = static_cast<int32_t>(kv_len) - static_cast<int32_t>(p.q_len);
   const int64_t win_diff = static_cast<int64_t>(prefix_len) - static_cast<int64_t>(p.window_left);
@@ -3382,13 +3626,15 @@ void sm120_bf16_swa_verify_kernel(const Bf16SwaParams p) {
   const uint32_t tile_count = base_t + (split_idx < rem_t ? 1u : 0u);
 
   if (tile_count == 0u) {
-    PDLTriggerSecondary<PDL>();
     if (warp_valid) {
       if constexpr (!WRITE_DIRECT) {
         if (lane < kGqaGroup) {
           p.lse_partials[static_cast<size_t>(row_base_id + lane) * num_splits + split_idx] = -INFINITY;
         }
       } else {
+        if (p.lse_out != nullptr && lane < kGqaGroup) {
+          p.lse_out[static_cast<size_t>(row_base_id + lane)] = -INFINITY;
+        }
         #pragma unroll
         for (uint32_t r = 0; r < kGqaGroup; ++r) {
           #pragma unroll
@@ -3398,6 +3644,8 @@ void sm120_bf16_swa_verify_kernel(const Bf16SwaParams p) {
         }
       }
     }
+    __syncthreads();
+    PDLTriggerSecondary<PDL>();
     return;
   }
 
@@ -3680,51 +3928,56 @@ void sm120_bf16_swa_verify_kernel(const Bf16SwaParams p) {
     }
   }
 
-  PDLTriggerSecondary<PDL>();
-  if (!warp_valid) return;
+  if (warp_valid) {
+    const bool valid_lo = (l_lo > 0.0f && m_lo > -INFINITY);
+    const bool valid_hi = (l_hi > 0.0f && m_hi > -INFINITY);
+    const float inv_lo = valid_lo ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_lo) : 0.0f;
+    const float inv_hi = valid_hi ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_hi) : 0.0f;
 
-  const bool valid_lo = (l_lo > 0.0f && m_lo > -INFINITY);
-  const bool valid_hi = (l_hi > 0.0f && m_hi > -INFINITY);
-  const float inv_lo = valid_lo ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_lo) : 0.0f;
-  const float inv_hi = valid_hi ? ((WRITE_DIRECT ? p.bmm2_scale : 1.0f) / l_hi) : 0.0f;
+    const uint32_t r_lo = row_base_id + g;
+    const uint32_t r_hi = row_base_id + g + 8u;
 
-  const uint32_t r_lo = row_base_id + g;
-  const uint32_t r_hi = row_base_id + g + 8u;
-
-  if constexpr (!WRITE_DIRECT) {
-    if (t == 0u) {
-      p.lse_partials[static_cast<size_t>(r_lo) * num_splits + split_idx] =
-          valid_lo ? (m_lo * sc + log2f(l_lo)) : -INFINITY;
-      p.lse_partials[static_cast<size_t>(r_hi) * num_splits + split_idx] =
-          valid_hi ? (m_hi * sc + log2f(l_hi)) : -INFINITY;
-    }
-    if (valid_lo) {
-      float* dst_lo = p.o_partials + (static_cast<size_t>(r_lo) * num_splits + split_idx) * kHeadDim;
+    if constexpr (!WRITE_DIRECT) {
+      if (t == 0u) {
+        p.lse_partials[static_cast<size_t>(r_lo) * num_splits + split_idx] =
+            valid_lo ? (m_lo * sc + log2f(l_lo)) : -INFINITY;
+        p.lse_partials[static_cast<size_t>(r_hi) * num_splits + split_idx] =
+            valid_hi ? (m_hi * sc + log2f(l_hi)) : -INFINITY;
+      }
+      if (valid_lo) {
+        float* dst_lo = p.o_partials + (static_cast<size_t>(r_lo) * num_splits + split_idx) * kHeadDim;
+        #pragma unroll
+        for (uint32_t dt = 0; dt < 16u; ++dt) {
+          *reinterpret_cast<float2*>(dst_lo + dt * 8u + 2u * t) =
+              make_float2(o_acc[dt][0] * inv_lo, o_acc[dt][1] * inv_lo);
+        }
+      }
+      if (valid_hi) {
+        float* dst_hi = p.o_partials + (static_cast<size_t>(r_hi) * num_splits + split_idx) * kHeadDim;
+        #pragma unroll
+        for (uint32_t dt = 0; dt < 16u; ++dt) {
+          *reinterpret_cast<float2*>(dst_hi + dt * 8u + 2u * t) =
+              make_float2(o_acc[dt][2] * inv_hi, o_acc[dt][3] * inv_hi);
+        }
+      }
+    } else {
+      if (p.lse_out != nullptr && t == 0u) {
+        p.lse_out[r_lo] = valid_lo ? (m_lo * sc + log2f(l_lo)) : -INFINITY;
+        p.lse_out[r_hi] = valid_hi ? (m_hi * sc + log2f(l_hi)) : -INFINITY;
+      }
+      bf16_t* dst_lo = p.out + static_cast<size_t>(r_lo) * kHeadDim;
+      bf16_t* dst_hi = p.out + static_cast<size_t>(r_hi) * kHeadDim;
       #pragma unroll
       for (uint32_t dt = 0; dt < 16u; ++dt) {
-        *reinterpret_cast<float2*>(dst_lo + dt * 8u + 2u * t) =
-            make_float2(o_acc[dt][0] * inv_lo, o_acc[dt][1] * inv_lo);
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(o_acc[dt][0] * inv_lo, o_acc[dt][1] * inv_lo);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(o_acc[dt][2] * inv_hi, o_acc[dt][3] * inv_hi);
+        *reinterpret_cast<uint32_t*>(dst_lo + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b0);
+        *reinterpret_cast<uint32_t*>(dst_hi + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b1);
       }
-    }
-    if (valid_hi) {
-      float* dst_hi = p.o_partials + (static_cast<size_t>(r_hi) * num_splits + split_idx) * kHeadDim;
-      #pragma unroll
-      for (uint32_t dt = 0; dt < 16u; ++dt) {
-        *reinterpret_cast<float2*>(dst_hi + dt * 8u + 2u * t) =
-            make_float2(o_acc[dt][2] * inv_hi, o_acc[dt][3] * inv_hi);
-      }
-    }
-  } else {
-    bf16_t* dst_lo = p.out + static_cast<size_t>(r_lo) * kHeadDim;
-    bf16_t* dst_hi = p.out + static_cast<size_t>(r_hi) * kHeadDim;
-    #pragma unroll
-    for (uint32_t dt = 0; dt < 16u; ++dt) {
-      const __nv_bfloat162 b0 = __floats2bfloat162_rn(o_acc[dt][0] * inv_lo, o_acc[dt][1] * inv_lo);
-      const __nv_bfloat162 b1 = __floats2bfloat162_rn(o_acc[dt][2] * inv_hi, o_acc[dt][3] * inv_hi);
-      *reinterpret_cast<uint32_t*>(dst_lo + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b0);
-      *reinterpret_cast<uint32_t*>(dst_hi + dt * 8u + 2u * t) = *reinterpret_cast<const uint32_t*>(&b1);
     }
   }
+  __syncthreads();
+  PDLTriggerSecondary<PDL>();
 }
 
 // ============================================================================
@@ -3814,10 +4067,14 @@ inline void init_carveouts() {
   (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_d256_kernel<false, false, true>>(sizeof(VerifyBf16D256Smem));
   (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_d256_kernel<true, true, true>>(sizeof(VerifyBf16D256Smem));
   (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_d256_kernel<false, true, true>>(sizeof(VerifyBf16D256Smem));
-  (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_fp8_kernel<true, false, true>>(sizeof(VerifyFp8Smem));
-  (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_fp8_kernel<false, false, true>>(sizeof(VerifyFp8Smem));
-  (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_fp8_kernel<true, true, true>>(sizeof(VerifyFp8Smem));
-  (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_fp8_kernel<false, true, true>>(sizeof(VerifyFp8Smem));
+  (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_fp8_kernel<true, false, true, false>>(sizeof(VerifyFp8Smem));
+  (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_fp8_kernel<false, false, true, false>>(sizeof(VerifyFp8Smem));
+  (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_fp8_kernel<true, true, true, false>>(sizeof(VerifyFp8Smem));
+  (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_fp8_kernel<false, true, true, false>>(sizeof(VerifyFp8Smem));
+  (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_fp8_kernel<true, false, true, true>>(sizeof(VerifyFp8Smem));
+  (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_fp8_kernel<false, false, true, true>>(sizeof(VerifyFp8Smem));
+  (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_fp8_kernel<true, true, true, true>>(sizeof(VerifyFp8Smem));
+  (void)ensure_dynamic_smem_config<sm120_nvfp4_nope_verify_fp8_kernel<false, true, true, true>>(sizeof(VerifyFp8Smem));
   (void)ensure_dynamic_smem_config<sm120_bf16_swa_verify_kernel<false, true>>(sizeof(Bf16SwaSmem));
   (void)ensure_dynamic_smem_config<sm120_bf16_swa_verify_kernel<true, true>>(sizeof(Bf16SwaSmem));
 }
@@ -3877,7 +4134,9 @@ inline cudaError_t launch_nvfp4_nope_attn(
     uint32_t max_seq_len_hint,
     bool use_fp8_tc,
     int device_id,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool use_nvfp4_qk = false,
+    bool enable_pdl = true) {
   if (params.batch_size == 0u || params.num_kv_heads == 0u || params.q_len == 0u || params.gqa_group == 0u) {
     return cudaSuccess;
   }
@@ -3885,13 +4144,14 @@ inline cudaError_t launch_nvfp4_nope_attn(
   const bool is_d256 = (params.head_dim == 256u);
   const bool has_scale = (params.k_sf != nullptr && params.v_sf != nullptr);
   const bool use_decode_kernel = (params.q_len <= 4u);
-  const bool eff_fp8_tc = (!is_d256 && !use_decode_kernel && use_fp8_tc);
+  const bool eff_nvfp4_qk = (!is_d256 && !use_decode_kernel && use_nvfp4_qk);
+  const bool eff_fp8_tc = (!is_d256 && !use_decode_kernel && (use_fp8_tc || eff_nvfp4_qk));
   const bool gqa_gt8 = (params.gqa_group > 8u);
 
   const uint32_t num_q_tiles = use_decode_kernel
       ? params.q_len
       : (eff_fp8_tc
-             ? ((params.q_len + 15u) / 16u)
+             ? ((params.q_len * params.gqa_group + 255u) / 256u)
              : ((params.q_len * params.gqa_group + 127u) / 128u));
   const uint32_t num_rows = params.batch_size * params.q_len * params.num_kv_heads * params.gqa_group;
 
@@ -3923,96 +4183,222 @@ inline cudaError_t launch_nvfp4_nope_attn(
       ? dim3(params.batch_size * params.num_kv_heads, num_q_tiles, num_splits)
       : dim3(num_q_tiles, num_splits, params.batch_size * params.num_kv_heads);
   const dim3 block(use_decode_kernel ? 128u : 256u);
-  const bool pdl = (num_splits > 1u);
 
-  cudaError_t err = cudaSuccess;
-  auto launch_stage1 = [&]<bool HS, bool WD>() -> cudaError_t {
-    if (use_decode_kernel) {
-      if (!is_d256) {
-        constexpr auto fn = sm120_nvfp4_nope_decode_kernel<HS, WD, true>;
-        ensure_max_shared_carveout<fn>(stream);
-        return launch_kernel_pdl(grid, block, stream, pdl, fn, params);
-      } else if (gqa_gt8) {
-        constexpr auto fn = sm120_nvfp4_nope_decode_d256_kernel<HS, WD, true, true>;
-        cudaError_t cfg_err = ensure_dynamic_smem_config<fn>(sizeof(DecodeD256Smem), stream);
+  auto dispatch_all = [&]<bool PDL>() -> cudaError_t {
+    auto launch_stage1 = [&]<bool HS, bool WD>() -> cudaError_t {
+      if (use_decode_kernel) {
+        if (!is_d256) {
+          constexpr auto fn = sm120_nvfp4_nope_decode_kernel<HS, WD, PDL>;
+          ensure_max_shared_carveout<fn>(stream);
+          return launch_kernel_pdl(grid, block, stream, PDL, fn, params);
+        } else if (gqa_gt8) {
+          constexpr auto fn = sm120_nvfp4_nope_decode_d256_kernel<HS, WD, PDL, true>;
+          cudaError_t cfg_err = ensure_dynamic_smem_config<fn>(sizeof(DecodeD256Smem), stream);
+          if (cfg_err != cudaSuccess) return cfg_err;
+          return launch_kernel_pdl_smem(grid, block, sizeof(DecodeD256Smem), stream, PDL, fn, params);
+        } else {
+          constexpr auto fn = sm120_nvfp4_nope_decode_d256_kernel<HS, WD, PDL, false>;
+          cudaError_t cfg_err = ensure_dynamic_smem_config<fn>(sizeof(DecodeD256Smem), stream);
+          if (cfg_err != cudaSuccess) return cfg_err;
+          return launch_kernel_pdl_smem(grid, block, sizeof(DecodeD256Smem), stream, PDL, fn, params);
+        }
+      } else if (eff_nvfp4_qk) {
+        constexpr auto fn = sm120_nvfp4_nope_verify_fp8_kernel<HS, WD, PDL, true>;
+        cudaError_t cfg_err = ensure_dynamic_smem_config<fn>(sizeof(VerifyFp8Smem), stream);
         if (cfg_err != cudaSuccess) return cfg_err;
-        return launch_kernel_pdl_smem(grid, block, sizeof(DecodeD256Smem), stream, pdl, fn, params);
+        return launch_kernel_pdl_smem(grid, block, sizeof(VerifyFp8Smem), stream, PDL, fn, params);
+      } else if (eff_fp8_tc) {
+        constexpr auto fn = sm120_nvfp4_nope_verify_fp8_kernel<HS, WD, PDL, false>;
+        cudaError_t cfg_err = ensure_dynamic_smem_config<fn>(sizeof(VerifyFp8Smem), stream);
+        if (cfg_err != cudaSuccess) return cfg_err;
+        return launch_kernel_pdl_smem(grid, block, sizeof(VerifyFp8Smem), stream, PDL, fn, params);
+      } else if (!is_d256) {
+        constexpr auto fn = sm120_nvfp4_nope_verify_kernel<HS, WD, PDL>;
+        cudaError_t cfg_err = ensure_dynamic_smem_config<fn>(sizeof(VerifyBf16Smem), stream);
+        if (cfg_err != cudaSuccess) return cfg_err;
+        return launch_kernel_pdl_smem(grid, block, sizeof(VerifyBf16Smem), stream, PDL, fn, params);
       } else {
-        constexpr auto fn = sm120_nvfp4_nope_decode_d256_kernel<HS, WD, true, false>;
-        cudaError_t cfg_err = ensure_dynamic_smem_config<fn>(sizeof(DecodeD256Smem), stream);
+        constexpr auto fn = sm120_nvfp4_nope_verify_d256_kernel<HS, WD, PDL>;
+        cudaError_t cfg_err = ensure_dynamic_smem_config<fn>(sizeof(VerifyBf16D256Smem), stream);
         if (cfg_err != cudaSuccess) return cfg_err;
-        return launch_kernel_pdl_smem(grid, block, sizeof(DecodeD256Smem), stream, pdl, fn, params);
+        return launch_kernel_pdl_smem(grid, block, sizeof(VerifyBf16D256Smem), stream, PDL, fn, params);
       }
-    } else if (eff_fp8_tc) {
-      constexpr auto fn = sm120_nvfp4_nope_verify_fp8_kernel<HS, WD, true>;
-      cudaError_t cfg_err = ensure_dynamic_smem_config<fn>(sizeof(VerifyFp8Smem), stream);
-      if (cfg_err != cudaSuccess) return cfg_err;
-      return launch_kernel_pdl_smem(grid, block, sizeof(VerifyFp8Smem), stream, pdl, fn, params);
-    } else if (!is_d256) {
-      constexpr auto fn = sm120_nvfp4_nope_verify_kernel<HS, WD, true>;
-      cudaError_t cfg_err = ensure_dynamic_smem_config<fn>(sizeof(VerifyBf16Smem), stream);
-      if (cfg_err != cudaSuccess) return cfg_err;
-      return launch_kernel_pdl_smem(grid, block, sizeof(VerifyBf16Smem), stream, pdl, fn, params);
+    };
+
+    cudaError_t err = cudaSuccess;
+    if (has_scale) {
+      err = (num_splits == 1u) ? launch_stage1.template operator()<true, true>()
+                               : launch_stage1.template operator()<true, false>();
     } else {
-      constexpr auto fn = sm120_nvfp4_nope_verify_d256_kernel<HS, WD, true>;
-      cudaError_t cfg_err = ensure_dynamic_smem_config<fn>(sizeof(VerifyBf16D256Smem), stream);
-      if (cfg_err != cudaSuccess) return cfg_err;
-      return launch_kernel_pdl_smem(grid, block, sizeof(VerifyBf16D256Smem), stream, pdl, fn, params);
+      err = (num_splits == 1u) ? launch_stage1.template operator()<false, true>()
+                               : launch_stage1.template operator()<false, false>();
     }
+    if (err != cudaSuccess) return err;
+
+    if (num_splits > 1u) {
+      if (is_d256) {
+        err = launch_kernel_pdl(
+            dim3(num_rows),
+            dim3(256u),
+            stream,
+            PDL,
+            sm120_nvfp4_nope_reduce_kernel<256u, false, PDL>,
+            static_cast<const float*>(params.o_partials),
+            static_cast<const float*>(params.lse_partials),
+            params.out,
+            num_rows,
+            num_splits,
+            params.bmm2_scale,
+            params.lse_out);
+      } else if (use_half_partials) {
+        err = launch_kernel_pdl(
+            dim3(num_rows),
+            dim3(256u),
+            stream,
+            PDL,
+            sm120_nvfp4_nope_reduce_kernel<128u, true, PDL>,
+            static_cast<const float*>(params.o_partials),
+            static_cast<const float*>(params.lse_partials),
+            params.out,
+            num_rows,
+            num_splits,
+            params.bmm2_scale,
+            params.lse_out);
+      } else {
+        err = launch_kernel_pdl(
+            dim3(num_rows),
+            dim3(256u),
+            stream,
+            PDL,
+            sm120_nvfp4_nope_reduce_kernel<128u, false, PDL>,
+            static_cast<const float*>(params.o_partials),
+            static_cast<const float*>(params.lse_partials),
+            params.out,
+            num_rows,
+            num_splits,
+            params.bmm2_scale,
+            params.lse_out);
+      }
+    }
+    return err;
   };
+  return enable_pdl ? dispatch_all.template operator()<true>() : dispatch_all.template operator()<false>();
+}
 
-  if (has_scale) {
-    err = (num_splits == 1u) ? launch_stage1.template operator()<true, true>()
-                             : launch_stage1.template operator()<true, false>();
-  } else {
-    err = (num_splits == 1u) ? launch_stage1.template operator()<false, true>()
-                             : launch_stage1.template operator()<false, false>();
+// ============================================================================
+// Layer 6: 2-Level Shared-Prefix Cascade Attention Online-Softmax LSE Merge
+//   Merges (o_prefix, lse_prefix) from a single batched shared-prefix pass
+//   with (o_suffix, lse_suffix) from each request's unique suffix pass:
+//     m = max(lse_pre, lse_suf)
+//     w_pre = exp(lse_pre - m), w_suf = exp(lse_suf - m)
+//     out = (w_pre * o_pre + w_suf * o_suf) / (w_pre + w_suf)
+//     lse_out = m + log(w_pre + w_suf)
+//   Supports both log2 LSE (SM120a native NVFP4 attention) and ln LSE
+//   (FlashInfer / FlashAttention), arbitrary head_dim % 4 == 0, PDL-chained.
+// ============================================================================
+template <bool LSE_IS_LOG2, bool PDL>
+__global__ __launch_bounds__(256)
+void sm120_nvfp4_cascade_prefix_merge_kernel(
+    const bf16_t* __restrict__ o_prefix,
+    const float* __restrict__ lse_prefix,
+    const bf16_t* __restrict__ o_suffix,
+    const float* __restrict__ lse_suffix,
+    bf16_t* __restrict__ out,
+    float* __restrict__ lse_out,
+    uint32_t num_rows,
+    uint32_t head_dim) {
+  const uint32_t row = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+  if (row >= num_rows) return;
+
+  PDLWaitPrimary<PDL>();
+
+  const float lp = __ldg(lse_prefix + row);
+  const float ls = __ldg(lse_suffix + row);
+  const bool valid_p = isfinite(lp);
+  const bool valid_s = isfinite(ls);
+  float a_p = 0.0f;
+  float a_s = 0.0f;
+  float merged_lse = -INFINITY;
+  if (valid_p && valid_s) {
+    const float m = fmaxf(lp, ls);
+    const float wp = LSE_IS_LOG2 ? fast_exp2f(lp - m) : fast_exp2f((lp - m) * kLog2E);
+    const float ws = LSE_IS_LOG2 ? fast_exp2f(ls - m) : fast_exp2f((ls - m) * kLog2E);
+    const float denom = wp + ws;
+    if (denom > 0.0f) {
+      const float inv = 1.0f / denom;
+      a_p = wp * inv;
+      a_s = ws * inv;
+      merged_lse = m + (LSE_IS_LOG2 ? log2f(denom) : logf(denom));
+    }
+  } else if (valid_p) {
+    a_p = 1.0f;
+    merged_lse = lp;
+  } else if (valid_s) {
+    a_s = 1.0f;
+    merged_lse = ls;
   }
-  if (err != cudaSuccess) return err;
 
-  if (num_splits > 1u) {
-    if (is_d256) {
-      err = launch_kernel_pdl(
-          dim3(num_rows),
-          dim3(256u),
-          stream,
-          true,
-          sm120_nvfp4_nope_reduce_kernel<256u, false, true>,
-          static_cast<const float*>(params.o_partials),
-          static_cast<const float*>(params.lse_partials),
-          params.out,
-          num_rows,
-          num_splits,
-          params.bmm2_scale);
-    } else if (use_half_partials) {
-      err = launch_kernel_pdl(
-          dim3(num_rows),
-          dim3(256u),
-          stream,
-          true,
-          sm120_nvfp4_nope_reduce_kernel<128u, true, true>,
-          static_cast<const float*>(params.o_partials),
-          static_cast<const float*>(params.lse_partials),
-          params.out,
-          num_rows,
-          num_splits,
-          params.bmm2_scale);
+  if (lse_out != nullptr && tid == 0u) {
+    lse_out[row] = merged_lse;
+  }
+
+  const uint32_t vec4_cols = head_dim >> 2;
+  const uint2* p_row = reinterpret_cast<const uint2*>(o_prefix + static_cast<size_t>(row) * head_dim);
+  const uint2* s_row = reinterpret_cast<const uint2*>(o_suffix + static_cast<size_t>(row) * head_dim);
+  uint2* d_row = reinterpret_cast<uint2*>(out + static_cast<size_t>(row) * head_dim);
+
+  for (uint32_t c = tid; c < vec4_cols; c += 256u) {
+    if (a_p == 0.0f && a_s == 0.0f) {
+      d_row[c] = make_uint2(0u, 0u);
+    } else if (a_p == 0.0f) {
+      d_row[c] = s_row[c];
+    } else if (a_s == 0.0f) {
+      d_row[c] = p_row[c];
     } else {
-      err = launch_kernel_pdl(
-          dim3(num_rows),
-          dim3(256u),
-          stream,
-          true,
-          sm120_nvfp4_nope_reduce_kernel<128u, false, true>,
-          static_cast<const float*>(params.o_partials),
-          static_cast<const float*>(params.lse_partials),
-          params.out,
-          num_rows,
-          num_splits,
-          params.bmm2_scale);
+      const uint2 pv = p_row[c];
+      const uint2 sv = s_row[c];
+      const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv.x));
+      const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv.y));
+      const float2 s0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.x));
+      const float2 s1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.y));
+      const __nv_bfloat162 b0 = __floats2bfloat162_rn(a_p * p0.x + a_s * s0.x, a_p * p0.y + a_s * s0.y);
+      const __nv_bfloat162 b1 = __floats2bfloat162_rn(a_p * p1.x + a_s * s1.x, a_p * p1.y + a_s * s1.y);
+      d_row[c] = make_uint2(
+          *reinterpret_cast<const uint32_t*>(&b0),
+          *reinterpret_cast<const uint32_t*>(&b1));
     }
   }
-  return err;
+  __syncthreads();
+  PDLTriggerSecondary<PDL>();
+}
+
+inline cudaError_t launch_nvfp4_cascade_prefix_merge(
+    const bf16_t* o_prefix,
+    const float* lse_prefix,
+    const bf16_t* o_suffix,
+    const float* lse_suffix,
+    bf16_t* out,
+    float* lse_out,
+    uint32_t num_rows,
+    uint32_t head_dim,
+    bool lse_is_log2,
+    cudaStream_t stream,
+    bool enable_pdl = true) {
+  if (num_rows == 0u || head_dim == 0u) return cudaSuccess;
+  const dim3 grid(num_rows);
+  const dim3 block(256u);
+  auto dispatch = [&]<bool PDL>() -> cudaError_t {
+    if (lse_is_log2) {
+      return launch_kernel_pdl(
+          grid, block, stream, PDL, sm120_nvfp4_cascade_prefix_merge_kernel<true, PDL>,
+          o_prefix, lse_prefix, o_suffix, lse_suffix, out, lse_out, num_rows, head_dim);
+    }
+    return launch_kernel_pdl(
+        grid, block, stream, PDL, sm120_nvfp4_cascade_prefix_merge_kernel<false, PDL>,
+        o_prefix, lse_prefix, o_suffix, lse_suffix, out, lse_out, num_rows, head_dim);
+  };
+  return enable_pdl ? dispatch.template operator()<true>() : dispatch.template operator()<false>();
 }
 
 inline cudaError_t launch_bf16_swa_attn(
@@ -4020,7 +4406,8 @@ inline cudaError_t launch_bf16_swa_attn(
     float* workspace_f32,
     int64_t workspace_floats,
     int device_id,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool enable_pdl = true) {
   if (params.batch_size == 0u || params.num_kv_heads == 0u || params.q_len == 0u) {
     return cudaSuccess;
   }
@@ -4066,33 +4453,36 @@ inline cudaError_t launch_bf16_swa_attn(
 
   const dim3 grid(num_q_tiles, num_splits, params.batch_size * params.num_kv_heads);
   const dim3 block(256u);
-  const bool pdl = (num_splits > 1u);
-  cudaError_t err = cudaSuccess;
-  if (num_splits == 1u) {
-    constexpr auto fn = sm120_bf16_swa_verify_kernel<true, true>;
-    err = ensure_dynamic_smem_config<fn>(sizeof(Bf16SwaSmem), stream);
-    if (err != cudaSuccess) return err;
-    err = launch_kernel_pdl_smem(grid, block, sizeof(Bf16SwaSmem), stream, false, fn, params);
-  } else {
-    constexpr auto fn = sm120_bf16_swa_verify_kernel<false, true>;
-    err = ensure_dynamic_smem_config<fn>(sizeof(Bf16SwaSmem), stream);
-    if (err != cudaSuccess) return err;
-    err = launch_kernel_pdl_smem(grid, block, sizeof(Bf16SwaSmem), stream, pdl, fn, params);
-    if (err != cudaSuccess) return err;
-    err = launch_kernel_pdl(
-        dim3(num_rows),
-        dim3(256u),
-        stream,
-        true,
-        sm120_nvfp4_nope_reduce_kernel<128u, false, true>,
-        static_cast<const float*>(params.o_partials),
-        static_cast<const float*>(params.lse_partials),
-        params.out,
-        num_rows,
-        num_splits,
-        params.bmm2_scale);
-  }
-  return err;
+  auto dispatch = [&]<bool PDL>() -> cudaError_t {
+    cudaError_t err = cudaSuccess;
+    if (num_splits == 1u) {
+      constexpr auto fn = sm120_bf16_swa_verify_kernel<true, PDL>;
+      err = ensure_dynamic_smem_config<fn>(sizeof(Bf16SwaSmem), stream);
+      if (err != cudaSuccess) return err;
+      err = launch_kernel_pdl_smem(grid, block, sizeof(Bf16SwaSmem), stream, PDL, fn, params);
+    } else {
+      constexpr auto fn = sm120_bf16_swa_verify_kernel<false, PDL>;
+      err = ensure_dynamic_smem_config<fn>(sizeof(Bf16SwaSmem), stream);
+      if (err != cudaSuccess) return err;
+      err = launch_kernel_pdl_smem(grid, block, sizeof(Bf16SwaSmem), stream, PDL, fn, params);
+      if (err != cudaSuccess) return err;
+      err = launch_kernel_pdl(
+          dim3(num_rows),
+          dim3(256u),
+          stream,
+          PDL,
+          sm120_nvfp4_nope_reduce_kernel<128u, false, PDL>,
+          static_cast<const float*>(params.o_partials),
+          static_cast<const float*>(params.lse_partials),
+          params.out,
+          num_rows,
+          num_splits,
+          params.bmm2_scale,
+          params.lse_out);
+    }
+    return err;
+  };
+  return enable_pdl ? dispatch.template operator()<true>() : dispatch.template operator()<false>();
 }
 
 }  // namespace nvfp4_attn

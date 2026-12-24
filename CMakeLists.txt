@@ -83,6 +83,7 @@ endif()
 set(BW_CPP_SOURCES
   csrc/bindings/register_ops.cpp
   csrc/cpu/suffix_matcher.cpp
+  csrc/cpu/step_controller.cpp
 )
 
 set(BW_CUDA_GEMM_SOURCES
@@ -90,6 +91,13 @@ set(BW_CUDA_GEMM_SOURCES
   csrc/bindings/w4a8_ops.cu
   csrc/bindings/w4a16_ops.cu
   csrc/bindings/nvfp4_attn_ops.cu
+  csrc/bindings/vocab_topk_ops.cu
+  csrc/bindings/cublaslt_nvfp4.cu
+  csrc/bindings/precision_moe_ops.cu
+  csrc/bindings/cond_graph_runner.cu
+  csrc/bindings/mtp_gdn_ops.cu
+  csrc/bindings/teal_ops.cu
+  csrc/bindings/hadamard_kv_ops.cu
 )
 
 set(BW_CUDA_SPEC_SOURCES
@@ -151,7 +159,7 @@ if(TORCH_PYTHON_LIBRARY)
   target_link_libraries(_C PRIVATE "${TORCH_PYTHON_LIBRARY}")
 endif()
 if(NOT BLACKWELL_NVFP4_CPU_ONLY)
-  target_link_libraries(_C PRIVATE CUDA::cudart)
+  target_link_libraries(_C PRIVATE CUDA::cudart CUDA::cublasLt)
 endif()
 
 if(APPLE)

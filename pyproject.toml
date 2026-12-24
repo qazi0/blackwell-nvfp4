@@ -7,7 +7,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "blackwell-nvfp4"
-version = "0.2.0"
+version = "0.3.0"
 description = "SM120a Blackwell Dense NVFP4 (W4A4/W4A8/W4A16) PTX Kernels And Hybrid Speculative Ops"
 readme = "README.md"
 license = { file = "LICENSE" }

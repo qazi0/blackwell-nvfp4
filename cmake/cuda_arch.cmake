@@ -63,6 +63,7 @@ function(blackwell_nvfp4_configure_cuda_flags OUT_GEMM_FLAGS OUT_SPEC_FLAGS)
     -std=c++20
     ${_gencode_flags}
     ${_ptx91_defs}
+    --extra-device-vectorization
     --expt-relaxed-constexpr
     --expt-extended-lambda
     "--threads=${_nvcc_threads}"

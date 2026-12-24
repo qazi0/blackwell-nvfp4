@@ -4,6 +4,7 @@
 #include "suffix_matcher.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <unordered_map>
 
@@ -451,6 +452,10 @@ void SuffixMatcherEngine::clear() {
   lru_head_ = kInvalidSlot;
   lru_tail_ = kInvalidSlot;
   active_count_ = 0;
+  session_map_.clear();
+  session_lru_.clear();
+  workspace_map_.clear();
+  workspace_lru_.clear();
 }
 
 void SuffixMatcherEngine::erase(int64_t req_key) {
@@ -806,7 +811,7 @@ void SuffixMatcherEngine::append_i32(int64_t req_key, const int32_t* tokens,
 }
 
 void SuffixMatcherEngine::record_outcome_nolock(int64_t req_key, int32_t mode_id,
-                                                int32_t /*match_len*/,
+                                                int32_t match_len,
                                                 int32_t accept_len) {
   if (mode_id == kSuffixModeNone) {
     return;
@@ -817,6 +822,14 @@ void SuffixMatcherEngine::record_outcome_nolock(int64_t req_key, int32_t mode_id
   }
   touch_lru_nolock(slot_idx);
   RequestSlot& st = slots_[slot_idx];
+  if ((mode_id == kSuffixModeTierBGraft || mode_id == kSuffixModeStage0Linear) &&
+      match_len > 0) {
+    const float obs_cont = static_cast<float>(std::max<int32_t>(0, accept_len - 1));
+    const float obs_ratio = obs_cont / static_cast<float>(match_len);
+    const float next_alpha =
+        kSuffixGraftEmaDecay * st.graft_alpha + (1.0f - kSuffixGraftEmaDecay) * obs_ratio;
+    st.graft_alpha = std::clamp(next_alpha, kSuffixGraftAlphaMin, kSuffixGraftAlphaMax);
+  }
   if (mode_id == kSuffixModeStage0Linear) {
     if (accept_len < 16) {
       st.stage0_cooldown = (accept_len <= 8) ? 4 : 2;
@@ -930,7 +943,8 @@ MatchResult SuffixMatcherEngine::match_one_nolock(int64_t req_key, int64_t ancho
 
   int32_t best_len = 0;
   int32_t best_pos = -1;
-  int32_t best_arena = -1;  // -1 = raw tokens, >=0 = shadow_arenas[best_arena]
+  int32_t best_arena = -1;   // -1 = raw, >=0 = arena index inside source
+  int32_t best_source = 0;   // 0=Tier1 req, 1=Tier2 session raw, 2=Tier2 session shadow, 3=Tier3 workspace
 
   // 1. Search raw prompt + generated output first (wins ties over shadow views).
   const FlatGram3Map::LookupResult raw_lookup = st.gram3.find(key);
@@ -1033,6 +1047,120 @@ MatchResult SuffixMatcherEngine::match_one_nolock(int64_t req_key, int64_t ancho
     }
   }
 
+  // 2B. AgSpec Tier-2: Bound Session Arena (strict > preserves Tier-1 priority).
+  const SessionEntry* bound_session =
+      (st.session_key > 0 && best_len < kSuffixMaxBackMatch)
+          ? find_session_nolock(st.session_key)
+          : nullptr;
+  if (bound_session != nullptr) {
+    auto search_framed_buf = [&](const std::vector<int32_t>& buf,
+                                 const FlatGram3Map& map,
+                                 int32_t src_tag,
+                                 int32_t arena_idx) {
+      const FlatGram3Map::LookupResult lu = map.find(key);
+      if (!lu.found) {
+        return;
+      }
+      const int32_t* sdata = buf.data();
+      const int32_t slen = static_cast<int32_t>(buf.size());
+      auto eval_p = [&](int32_t pos) {
+        if (pos < 3 || pos >= slen - 1) {
+          return;
+        }
+        if (sdata[pos] != t2 || sdata[pos - 1] != t1 || sdata[pos - 2] != t0) {
+          return;
+        }
+        int32_t mlen = 3;
+        const int32_t max_mlen =
+            std::min<int32_t>(kSuffixMaxBackMatch, std::min<int32_t>(pos, last_idx + 1));
+        while (mlen < max_mlen && sdata[pos - mlen] >= 0 &&
+               sdata[pos - mlen] == data[last_idx - mlen]) {
+          ++mlen;
+        }
+        if (mlen > best_len) {
+          best_len = mlen;
+          best_pos = pos;
+          best_arena = arena_idx;
+          best_source = src_tag;
+        }
+      };
+      if (lu.ring == nullptr) {
+        eval_p(lu.single_pos);
+      } else {
+        const Ring16* cands = lu.ring;
+        for (uint8_t k = 0; k < cands->count; ++k) {
+          eval_p(cands->newest(k));
+          if (best_len >= kSuffixMaxBackMatch) {
+            break;
+          }
+        }
+      }
+    };
+
+    if (!bound_session->tokens.empty()) {
+      search_framed_buf(bound_session->tokens, bound_session->gram3, 1, -1);
+    }
+    for (int32_t a = 0;
+         a < static_cast<int32_t>(bound_session->shadow_arenas.size()) &&
+         best_len < kSuffixMaxBackMatch;
+         ++a) {
+      search_framed_buf(bound_session->shadow_arenas[static_cast<size_t>(a)].tokens,
+                        bound_session->shadow_arenas[static_cast<size_t>(a)].gram3, 2, a);
+    }
+  }
+
+  // 2C. AgSpec Tier-3: Bound Workspace/Repo Arena (queried ONLY when Tiers 1-2 return match_len < 6).
+  const WorkspaceEntry* bound_ws =
+      (st.workspace_key > 0 && best_len < kSuffixWorkspaceTriggerMaxMatch)
+          ? find_workspace_nolock(st.workspace_key)
+          : nullptr;
+  if (bound_ws != nullptr) {
+    for (int32_t a = 0;
+         a < static_cast<int32_t>(bound_ws->arenas.size()) &&
+         best_len < kSuffixMaxBackMatch;
+         ++a) {
+      const ShadowArena& arena = bound_ws->arenas[static_cast<size_t>(a)];
+      const FlatGram3Map::LookupResult lu = arena.gram3.find(key);
+      if (!lu.found) {
+        continue;
+      }
+      const int32_t* sdata = arena.tokens.data();
+      const int32_t slen = static_cast<int32_t>(arena.tokens.size());
+      auto eval_ws = [&](int32_t pos) {
+        if (pos < 3 || pos >= slen - 1) {
+          return;
+        }
+        if (sdata[pos] != t2 || sdata[pos - 1] != t1 || sdata[pos - 2] != t0) {
+          return;
+        }
+        int32_t mlen = 3;
+        const int32_t max_mlen =
+            std::min<int32_t>(kSuffixMaxBackMatch, std::min<int32_t>(pos, last_idx + 1));
+        while (mlen < max_mlen && sdata[pos - mlen] >= 0 &&
+               sdata[pos - mlen] == data[last_idx - mlen]) {
+          ++mlen;
+        }
+        if (mlen > best_len) {
+          best_len = mlen;
+          best_pos = pos;
+          best_arena = a;
+          best_source = 3;
+        }
+      };
+      if (lu.ring == nullptr) {
+        eval_ws(lu.single_pos);
+      } else {
+        const Ring16* cands = lu.ring;
+        for (uint8_t k = 0; k < cands->count; ++k) {
+          eval_ws(cands->newest(k));
+          if (best_len >= kSuffixMaxBackMatch) {
+            break;
+          }
+        }
+      }
+    }
+  }
+
   if (best_len >= min_match && best_pos >= 0) {
     // Update long-copied-span tracker for general sibling-string / divider jump.
     const int32_t out_start_candidate = n - best_len;
@@ -1061,12 +1189,12 @@ MatchResult SuffixMatcherEngine::match_one_nolock(int64_t req_key, int64_t ancho
       st.anchor_output_end = n;
     }
 
-    // Activate / refresh cursor tracker only on strong edit matches (>= 12 tokens
-    // or active >= 16-token span) so short boilerplate during fresh code gen never
-    // arms speculative cursor jumps.
-    if ((best_len >= kSuffixCursorMinActivateMatch &&
-         st.cur_span_len >= kSuffixCursorMinActivateSpan) ||
-        (st.cursor_active && best_len >= min_match)) {
+    // Activate / refresh cursor tracker only on strong Tier-1 edit matches
+    // so short boilerplate or cross-tier matches never mispoint Tier-1 cursor.
+    if (best_source == 0 &&
+        ((best_len >= kSuffixCursorMinActivateMatch &&
+          st.cur_span_len >= kSuffixCursorMinActivateSpan) ||
+         (st.cursor_active && best_len >= min_match))) {
       st.cursor_active = true;
       st.cursor_arena = best_arena;
       st.cursor_pos = best_pos;
@@ -1076,7 +1204,7 @@ MatchResult SuffixMatcherEngine::match_one_nolock(int64_t req_key, int64_t ancho
     }
 
     int32_t cont_len = 0;
-    if (best_arena < 0) {
+    if (best_source == 0 && best_arena < 0) {
       const int32_t start = best_pos + 1;
       const int32_t end = std::min<int32_t>(start + max_draft, n);
       cont_len = end - start;
@@ -1086,16 +1214,27 @@ MatchResult SuffixMatcherEngine::match_one_nolock(int64_t req_key, int64_t ancho
         }
       }
     } else {
-      const auto& stoks = st.shadow_arenas[static_cast<size_t>(best_arena)].tokens;
-      const int32_t* sdata = stoks.data();
-      const int32_t slen = static_cast<int32_t>(stoks.size());
-      const int32_t start = best_pos + 1;
-      const int32_t max_end = std::min<int32_t>(start + max_draft, slen);
-      while (start + cont_len < max_end && sdata[start + cont_len] >= 0) {
-        if (out_cont_tokens != nullptr) {
-          out_cont_tokens[cont_len] = static_cast<int64_t>(sdata[start + cont_len]);
+      const std::vector<int32_t>* src_vec = nullptr;
+      if (best_source == 0) {
+        src_vec = &st.shadow_arenas[static_cast<size_t>(best_arena)].tokens;
+      } else if (best_source == 1 && bound_session != nullptr) {
+        src_vec = &bound_session->tokens;
+      } else if (best_source == 2 && bound_session != nullptr) {
+        src_vec = &bound_session->shadow_arenas[static_cast<size_t>(best_arena)].tokens;
+      } else if (best_source == 3 && bound_ws != nullptr) {
+        src_vec = &bound_ws->arenas[static_cast<size_t>(best_arena)].tokens;
+      }
+      if (src_vec != nullptr) {
+        const int32_t* sdata = src_vec->data();
+        const int32_t slen = static_cast<int32_t>(src_vec->size());
+        const int32_t start = best_pos + 1;
+        const int32_t max_end = std::min<int32_t>(start + max_draft, slen);
+        while (start + cont_len < max_end && sdata[start + cont_len] >= 0) {
+          if (out_cont_tokens != nullptr) {
+            out_cont_tokens[cont_len] = static_cast<int64_t>(sdata[start + cont_len]);
+          }
+          ++cont_len;
         }
-        ++cont_len;
       }
     }
     res.best_match_len = best_len;
@@ -1324,6 +1463,399 @@ int64_t SuffixMatcherEngine::shadow_arena_count(int64_t req_key) const {
 }
 
 // ---------------------------------------------------------------------------
+// AgSpec Tier-2 Session Arena (LRU 64), Tier-3 Workspace Arena (LRU 16),
+// And Online EMA Proportional Graft Cap
+// ---------------------------------------------------------------------------
+
+SuffixMatcherEngine::SessionEntry* SuffixMatcherEngine::get_or_create_session_nolock(
+    int64_t session_key) {
+  if (session_key <= 0) {
+    return nullptr;
+  }
+  auto it = session_map_.find(session_key);
+  if (it != session_map_.end()) {
+    session_lru_.splice(session_lru_.begin(), session_lru_, it->second);
+    return &(*it->second);
+  }
+  while (static_cast<int32_t>(session_lru_.size()) >= kSuffixMaxSessions) {
+    const int64_t victim = session_lru_.back().session_key;
+    session_map_.erase(victim);
+    session_lru_.pop_back();
+  }
+  session_lru_.emplace_front();
+  session_lru_.front().session_key = session_key;
+  session_lru_.front().generation = next_session_gen_++;
+  session_map_[session_key] = session_lru_.begin();
+  return &session_lru_.front();
+}
+
+const SuffixMatcherEngine::SessionEntry* SuffixMatcherEngine::find_session_nolock(
+    int64_t session_key) {
+  if (session_key <= 0) {
+    return nullptr;
+  }
+  auto it = session_map_.find(session_key);
+  if (it == session_map_.end()) {
+    return nullptr;
+  }
+  session_lru_.splice(session_lru_.begin(), session_lru_, it->second);
+  return &(*it->second);
+}
+
+SuffixMatcherEngine::WorkspaceEntry* SuffixMatcherEngine::get_or_create_workspace_nolock(
+    int64_t workspace_key) {
+  if (workspace_key <= 0) {
+    return nullptr;
+  }
+  auto it = workspace_map_.find(workspace_key);
+  if (it != workspace_map_.end()) {
+    workspace_lru_.splice(workspace_lru_.begin(), workspace_lru_, it->second);
+    return &(*it->second);
+  }
+  while (static_cast<int32_t>(workspace_lru_.size()) >= kSuffixMaxWorkspaces) {
+    const int64_t victim = workspace_lru_.back().workspace_key;
+    workspace_map_.erase(victim);
+    workspace_lru_.pop_back();
+  }
+  workspace_lru_.emplace_front();
+  workspace_lru_.front().workspace_key = workspace_key;
+  workspace_map_[workspace_key] = workspace_lru_.begin();
+  return &workspace_lru_.front();
+}
+
+const SuffixMatcherEngine::WorkspaceEntry* SuffixMatcherEngine::find_workspace_nolock(
+    int64_t workspace_key) {
+  if (workspace_key <= 0) {
+    return nullptr;
+  }
+  auto it = workspace_map_.find(workspace_key);
+  if (it == workspace_map_.end()) {
+    return nullptr;
+  }
+  workspace_lru_.splice(workspace_lru_.begin(), workspace_lru_, it->second);
+  return &(*it->second);
+}
+
+void SuffixMatcherEngine::bind_session(int64_t req_key, int64_t session_key) {
+  std::lock_guard<std::mutex> lk(mu_);
+  const uint32_t slot_idx = get_or_create_slot_nolock(req_key);
+  slots_[slot_idx].session_key = session_key > 0 ? session_key : 0;
+}
+
+template <typename IntT>
+void SuffixMatcherEngine::session_append_impl(int64_t session_key,
+                                              const IntT* tokens,
+                                              int64_t num_tokens) {
+  if (session_key <= 0 || tokens == nullptr || num_tokens <= 0 ||
+      max_prompt_tokens_ <= 0) {
+    return;
+  }
+  const int64_t cap = max_prompt_tokens_ + 32768;
+  const int64_t use_len = std::min(num_tokens, cap);
+  const IntT* src = tokens + (num_tokens - use_len);
+
+  std::vector<int32_t> trimmed;
+  size_t snap_size = 0;
+  uint64_t snap_gen = 0;
+  bool do_compact = false;
+
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    SessionEntry* entry = get_or_create_session_nolock(session_key);
+    if (entry == nullptr) {
+      return;
+    }
+    auto& dst = entry->tokens;
+
+    // Maintain sentinel -1 framing so turns never stitch false cross-turn 3-grams.
+    if (dst.empty()) {
+      dst.push_back(-1);
+    }
+    const size_t seg_start = dst.size();
+    dst.reserve(dst.size() + static_cast<size_t>(use_len) + 1u);
+    for (int64_t i = 0; i < use_len; ++i) {
+      const int32_t v = static_cast<int32_t>(src[i]);
+      dst.push_back(v >= 0 ? v : -1);
+    }
+    dst.push_back(-1);
+
+    // If total buffer exceeds 2 * cap and no compaction is already in flight,
+    // snapshot the newest cap tokens and rebuild FlatGram3Map outside mu_.
+    if (static_cast<int64_t>(dst.size()) > cap * 2 && !entry->compacting) {
+      const size_t keep_from = dst.size() - static_cast<size_t>(cap);
+      trimmed.reserve(static_cast<size_t>(cap) + 2u);
+      trimmed.push_back(-1);
+      trimmed.insert(trimmed.end(),
+                     dst.begin() + static_cast<std::ptrdiff_t>(keep_from),
+                     dst.end());
+      if (trimmed.back() != -1) {
+        trimmed.push_back(-1);
+      }
+      snap_size = dst.size();
+      snap_gen = entry->generation;
+      entry->compacting = true;
+      do_compact = true;
+    } else {
+      const size_t pend = dst.size() - 1u;  // exclude trailing sentinel -1
+      if (pend > seg_start + 2u) {
+        const size_t p0 = seg_start + 2u;
+        entry->gram3.reserve_for_insert(pend - p0);
+        for (size_t p = p0; p < pend; ++p) {
+          if (dst[p - 2] >= 0 && dst[p - 1] >= 0 && dst[p] >= 0) {
+            entry->gram3.insert_reserved(
+                pack3_tokens(dst[p - 2], dst[p - 1], dst[p]),
+                static_cast<int32_t>(p));
+          }
+        }
+      }
+      return;
+    }
+  }
+
+  if (!do_compact) {
+    return;
+  }
+
+  // Lock-free FlatGram3Map compaction outside mu_.
+  FlatGram3Map rebuilt_gram3;
+  rebuilt_gram3.reserve_for_insert(trimmed.size());
+  for (size_t p = 3u; p + 1u < trimmed.size(); ++p) {
+    if (trimmed[p - 2] >= 0 && trimmed[p - 1] >= 0 && trimmed[p] >= 0) {
+      rebuilt_gram3.insert_reserved(
+          pack3_tokens(trimmed[p - 2], trimmed[p - 1], trimmed[p]),
+          static_cast<int32_t>(p));
+    }
+  }
+
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = session_map_.find(session_key);
+  if (it == session_map_.end()) {
+    return;  // Session was erased or LRU-evicted while rebuilding.
+  }
+  SessionEntry& entry = *it->second;
+  if (entry.generation != snap_gen) {
+    // Do NOT mutate entry.compacting here: a newer session generation may have
+    // its own active compaction in flight.
+    return;
+  }
+  // Merge any tokens appended concurrently while mu_ was unlocked.
+  if (entry.tokens.size() > snap_size) {
+    const size_t extra_start = trimmed.size();
+    trimmed.insert(trimmed.end(),
+                   entry.tokens.begin() + static_cast<std::ptrdiff_t>(snap_size),
+                   entry.tokens.end());
+    const size_t extra_p0 = (extra_start >= 2u) ? extra_start : 2u;
+    if (trimmed.size() > extra_p0 + 1u) {
+      rebuilt_gram3.reserve_for_insert(trimmed.size() - extra_p0);
+      for (size_t p = extra_p0; p + 1u < trimmed.size(); ++p) {
+        if (trimmed[p - 2] >= 0 && trimmed[p - 1] >= 0 && trimmed[p] >= 0) {
+          rebuilt_gram3.insert_reserved(
+              pack3_tokens(trimmed[p - 2], trimmed[p - 1], trimmed[p]),
+              static_cast<int32_t>(p));
+        }
+      }
+    }
+  }
+  entry.tokens.swap(trimmed);
+  entry.gram3 = std::move(rebuilt_gram3);
+  entry.generation = next_session_gen_++;
+  entry.compacting = false;
+}
+
+void SuffixMatcherEngine::session_append_i64(int64_t session_key,
+                                             const int64_t* tokens,
+                                             int64_t num_tokens) {
+  session_append_impl(session_key, tokens, num_tokens);
+}
+
+void SuffixMatcherEngine::session_append_i32(int64_t session_key,
+                                             const int32_t* tokens,
+                                             int64_t num_tokens) {
+  session_append_impl(session_key, tokens, num_tokens);
+}
+
+void SuffixMatcherEngine::session_seed_shadow_i64(int64_t session_key,
+                                                  const int64_t* tokens,
+                                                  int64_t num_tokens) {
+  if (session_key <= 0 || tokens == nullptr || num_tokens <= 0 ||
+      max_prompt_tokens_ <= 0) {
+    return;
+  }
+  // Lock-free arena construction outside mu_.
+  const int64_t per_arena_cap = max_prompt_tokens_ + 32768;
+  std::vector<ShadowArena> built;
+  int64_t seg_start = 0;
+  while (seg_start < num_tokens &&
+         built.size() < static_cast<size_t>(kSuffixMaxShadowArenas)) {
+    while (seg_start < num_tokens && tokens[seg_start] < 0) {
+      ++seg_start;
+    }
+    if (seg_start >= num_tokens) break;
+    int64_t seg_end = seg_start;
+    while (seg_end < num_tokens && tokens[seg_end] >= 0) {
+      ++seg_end;
+    }
+    const int64_t seg_len = seg_end - seg_start;
+    if (seg_len >= 3) {
+      const int64_t use_len = std::min(seg_len, per_arena_cap);
+      const int64_t* src = tokens + (seg_end - use_len);
+      ShadowArena arena{};
+      arena.tokens.resize(static_cast<size_t>(use_len) + 2u);
+      arena.tokens[0] = -1;
+      for (int64_t i = 0; i < use_len; ++i) {
+        arena.tokens[static_cast<size_t>(i) + 1u] = static_cast<int32_t>(src[i]);
+      }
+      arena.tokens[static_cast<size_t>(use_len) + 1u] = -1;
+      const size_t p0 = 3u;
+      const size_t pend = static_cast<size_t>(use_len) + 1u;
+      arena.gram3.reserve_for_insert(pend - p0);
+      arena.gram3.insert_bulk_reserved(arena.tokens.data(), p0, pend);
+      built.push_back(std::move(arena));
+    }
+    seg_start = seg_end;
+  }
+  if (built.empty()) return;
+
+  std::lock_guard<std::mutex> lk(mu_);
+  SessionEntry* entry = get_or_create_session_nolock(session_key);
+  if (entry == nullptr) return;
+  for (auto& a : built) {
+    if (entry->shadow_arenas.size() >= static_cast<size_t>(kSuffixMaxShadowArenas)) {
+      entry->shadow_arenas.erase(entry->shadow_arenas.begin());
+    }
+    entry->shadow_arenas.push_back(std::move(a));
+  }
+}
+
+void SuffixMatcherEngine::session_erase(int64_t session_key) {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = session_map_.find(session_key);
+  if (it != session_map_.end()) {
+    session_lru_.erase(it->second);
+    session_map_.erase(it);
+  }
+}
+
+void SuffixMatcherEngine::bind_workspace(int64_t req_key, int64_t workspace_key) {
+  std::lock_guard<std::mutex> lk(mu_);
+  const uint32_t slot_idx = get_or_create_slot_nolock(req_key);
+  slots_[slot_idx].workspace_key = workspace_key > 0 ? workspace_key : 0;
+}
+
+template <typename IntT>
+void SuffixMatcherEngine::workspace_seed_impl(int64_t workspace_key,
+                                              const IntT* tokens,
+                                              int64_t num_tokens) {
+  if (workspace_key <= 0 || tokens == nullptr || num_tokens <= 0 ||
+      max_prompt_tokens_ <= 0) {
+    return;
+  }
+  // Build all sentinel-delimited repo/shadow arenas lock-free outside mu_.
+  const int64_t per_arena_cap = max_prompt_tokens_ + 32768;
+  std::vector<ShadowArena> built;
+  int64_t seg_start = 0;
+  while (seg_start < num_tokens &&
+         built.size() < static_cast<size_t>(kSuffixMaxWorkspaceArenas)) {
+    while (seg_start < num_tokens && static_cast<int64_t>(tokens[seg_start]) < 0) {
+      ++seg_start;
+    }
+    if (seg_start >= num_tokens) break;
+    int64_t seg_end = seg_start;
+    while (seg_end < num_tokens && static_cast<int64_t>(tokens[seg_end]) >= 0) {
+      ++seg_end;
+    }
+    const int64_t seg_len = seg_end - seg_start;
+    if (seg_len >= 3) {
+      const int64_t use_len = std::min(seg_len, per_arena_cap);
+      const IntT* src = tokens + (seg_end - use_len);
+      ShadowArena arena{};
+      arena.tokens.resize(static_cast<size_t>(use_len) + 2u);
+      arena.tokens[0] = -1;
+      for (int64_t i = 0; i < use_len; ++i) {
+        arena.tokens[static_cast<size_t>(i) + 1u] = static_cast<int32_t>(src[i]);
+      }
+      arena.tokens[static_cast<size_t>(use_len) + 1u] = -1;
+      const size_t p0 = 3u;
+      const size_t pend = static_cast<size_t>(use_len) + 1u;
+      arena.gram3.reserve_for_insert(pend - p0);
+      arena.gram3.insert_bulk_reserved(arena.tokens.data(), p0, pend);
+      built.push_back(std::move(arena));
+    }
+    seg_start = seg_end;
+  }
+  if (built.empty()) return;
+
+  std::lock_guard<std::mutex> lk(mu_);
+  WorkspaceEntry* entry = get_or_create_workspace_nolock(workspace_key);
+  if (entry == nullptr) return;
+  for (auto& a : built) {
+    if (entry->arenas.size() >= static_cast<size_t>(kSuffixMaxWorkspaceArenas)) {
+      entry->arenas.erase(entry->arenas.begin());
+    }
+    entry->arenas.push_back(std::move(a));
+  }
+}
+
+void SuffixMatcherEngine::workspace_seed_i64(int64_t workspace_key,
+                                             const int64_t* tokens,
+                                             int64_t num_tokens) {
+  workspace_seed_impl(workspace_key, tokens, num_tokens);
+}
+
+void SuffixMatcherEngine::workspace_seed_i32(int64_t workspace_key,
+                                             const int32_t* tokens,
+                                             int64_t num_tokens) {
+  workspace_seed_impl(workspace_key, tokens, num_tokens);
+}
+
+void SuffixMatcherEngine::workspace_erase(int64_t workspace_key) {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = workspace_map_.find(workspace_key);
+  if (it != workspace_map_.end()) {
+    workspace_lru_.erase(it->second);
+    workspace_map_.erase(it);
+  }
+}
+
+int32_t SuffixMatcherEngine::compute_graft_cap(int64_t req_key,
+                                               int32_t match_len,
+                                               int32_t max_graft) const {
+  if (match_len <= 0 || max_graft <= 0) {
+    return 0;
+  }
+  float alpha = kSuffixDefaultGraftAlpha;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint32_t slot_idx = find_slot_nolock(req_key);
+    if (slot_idx != kInvalidSlot) {
+      alpha = slots_[slot_idx].graft_alpha;
+    }
+  }
+  const int32_t rounded = static_cast<int32_t>(
+      std::lround(alpha * static_cast<float>(match_len)));
+  return std::clamp(rounded, 1, max_graft);
+}
+
+float SuffixMatcherEngine::get_graft_alpha(int64_t req_key) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  const uint32_t slot_idx = find_slot_nolock(req_key);
+  if (slot_idx == kInvalidSlot) {
+    return kSuffixDefaultGraftAlpha;
+  }
+  return slots_[slot_idx].graft_alpha;
+}
+
+int64_t SuffixMatcherEngine::active_sessions() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return static_cast<int64_t>(session_lru_.size());
+}
+
+int64_t SuffixMatcherEngine::active_workspaces() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return static_cast<int64_t>(workspace_lru_.size());
+}
+
+// ---------------------------------------------------------------------------
 // Global Store Registry
 // ---------------------------------------------------------------------------
 
@@ -1519,6 +2051,84 @@ BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_shadow_count(int64_t store_id,
                                                          int64_t req_key) {
   auto eng = blackwell_nvfp4::suffix_store_get(store_id);
   return eng ? eng->shadow_arena_count(req_key) : 0;
+}
+
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_bind_session(int64_t store_id, int64_t req_key,
+                                                      int64_t session_key) {
+  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+    eng->bind_session(req_key, session_key);
+  }
+}
+
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_session_append_i64(int64_t store_id,
+                                                            int64_t session_key,
+                                                            const int64_t* tokens,
+                                                            int64_t num_tokens) {
+  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+    eng->session_append_i64(session_key, tokens, num_tokens);
+  }
+}
+
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_session_seed_shadow_i64(int64_t store_id,
+                                                                 int64_t session_key,
+                                                                 const int64_t* tokens,
+                                                                 int64_t num_tokens) {
+  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+    eng->session_seed_shadow_i64(session_key, tokens, num_tokens);
+  }
+}
+
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_session_erase(int64_t store_id,
+                                                       int64_t session_key) {
+  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+    eng->session_erase(session_key);
+  }
+}
+
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_bind_workspace(int64_t store_id, int64_t req_key,
+                                                        int64_t workspace_key) {
+  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+    eng->bind_workspace(req_key, workspace_key);
+  }
+}
+
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_workspace_seed_i64(int64_t store_id,
+                                                            int64_t workspace_key,
+                                                            const int64_t* tokens,
+                                                            int64_t num_tokens) {
+  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+    eng->workspace_seed_i64(workspace_key, tokens, num_tokens);
+  }
+}
+
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_workspace_erase(int64_t store_id,
+                                                         int64_t workspace_key) {
+  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+    eng->workspace_erase(workspace_key);
+  }
+}
+
+BWNVFP4_EXPORT int32_t bwnvfp4_suffix_store_graft_cap(int64_t store_id, int64_t req_key,
+                                                      int32_t match_len,
+                                                      int32_t max_graft) {
+  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  return eng ? eng->compute_graft_cap(req_key, match_len, max_graft) : 0;
+}
+
+BWNVFP4_EXPORT float bwnvfp4_suffix_store_get_graft_alpha(int64_t store_id,
+                                                          int64_t req_key) {
+  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  return eng ? eng->get_graft_alpha(req_key) : blackwell_nvfp4::kSuffixDefaultGraftAlpha;
+}
+
+BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_active_sessions(int64_t store_id) {
+  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  return eng ? eng->active_sessions() : 0;
+}
+
+BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_active_workspaces(int64_t store_id) {
+  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  return eng ? eng->active_workspaces() : 0;
 }
 
 }  // extern "C"
@@ -1782,12 +2392,100 @@ void torch_suffix_store_sync_and_match_batch(
   }
 }
 
+void torch_suffix_store_bind_session(int64_t store_id, int64_t req_key,
+                                     int64_t session_key) {
+  if (auto eng = suffix_store_get(store_id)) {
+    eng->bind_session(req_key, session_key);
+  }
+}
+
+void torch_suffix_store_session_append(int64_t store_id, int64_t session_key,
+                                       const at::Tensor& tokens_cpu) {
+  TORCH_CHECK(tokens_cpu.device().is_cpu(), "tokens_cpu must be CPU");
+  auto eng = suffix_store_get(store_id);
+  TORCH_CHECK(eng != nullptr, "Invalid suffix store_id: ", store_id);
+  at::Tensor t = tokens_cpu.contiguous().view({-1});
+  if (t.scalar_type() == at::kLong) {
+    eng->session_append_i64(session_key, t.data_ptr<int64_t>(), t.numel());
+  } else if (t.scalar_type() == at::kInt) {
+    eng->session_append_i32(session_key, t.data_ptr<int32_t>(), t.numel());
+  } else {
+    at::Tensor t64 = t.to(at::kLong).contiguous();
+    eng->session_append_i64(session_key, t64.data_ptr<int64_t>(), t64.numel());
+  }
+}
+
+void torch_suffix_store_session_seed_shadow(int64_t store_id, int64_t session_key,
+                                            const at::Tensor& shadow_tokens_cpu) {
+  TORCH_CHECK(shadow_tokens_cpu.device().is_cpu(), "shadow_tokens_cpu must be CPU");
+  auto eng = suffix_store_get(store_id);
+  TORCH_CHECK(eng != nullptr, "Invalid suffix store_id: ", store_id);
+  at::Tensor t64 = shadow_tokens_cpu.to(at::kLong).contiguous().view({-1});
+  eng->session_seed_shadow_i64(session_key, t64.data_ptr<int64_t>(), t64.numel());
+}
+
+void torch_suffix_store_session_erase(int64_t store_id, int64_t session_key) {
+  if (auto eng = suffix_store_get(store_id)) {
+    eng->session_erase(session_key);
+  }
+}
+
+void torch_suffix_store_bind_workspace(int64_t store_id, int64_t req_key,
+                                       int64_t workspace_key) {
+  if (auto eng = suffix_store_get(store_id)) {
+    eng->bind_workspace(req_key, workspace_key);
+  }
+}
+
+void torch_suffix_store_workspace_seed(int64_t store_id, int64_t workspace_key,
+                                       const at::Tensor& tokens_cpu) {
+  TORCH_CHECK(tokens_cpu.device().is_cpu(), "tokens_cpu must be CPU");
+  auto eng = suffix_store_get(store_id);
+  TORCH_CHECK(eng != nullptr, "Invalid suffix store_id: ", store_id);
+  at::Tensor t = tokens_cpu.contiguous().view({-1});
+  if (t.scalar_type() == at::kLong) {
+    eng->workspace_seed_i64(workspace_key, t.data_ptr<int64_t>(), t.numel());
+  } else if (t.scalar_type() == at::kInt) {
+    eng->workspace_seed_i32(workspace_key, t.data_ptr<int32_t>(), t.numel());
+  } else {
+    at::Tensor t64 = t.to(at::kLong).contiguous();
+    eng->workspace_seed_i64(workspace_key, t64.data_ptr<int64_t>(), t64.numel());
+  }
+}
+
+void torch_suffix_store_clear(int64_t store_id) {
+  if (auto eng = suffix_store_get(store_id)) {
+    eng->clear();
+  }
+}
+
+void torch_suffix_store_workspace_erase(int64_t store_id, int64_t workspace_key) {
+  if (auto eng = suffix_store_get(store_id)) {
+    eng->workspace_erase(workspace_key);
+  }
+}
+
+int64_t torch_suffix_store_graft_cap(int64_t store_id, int64_t req_key,
+                                     int64_t match_len, int64_t max_graft) {
+  auto eng = suffix_store_get(store_id);
+  if (!eng) return 0;
+  return static_cast<int64_t>(eng->compute_graft_cap(
+      req_key, static_cast<int32_t>(match_len), static_cast<int32_t>(max_graft)));
+}
+
+double torch_suffix_store_get_graft_alpha(int64_t store_id, int64_t req_key) {
+  auto eng = suffix_store_get(store_id);
+  return eng ? static_cast<double>(eng->get_graft_alpha(req_key))
+             : static_cast<double>(kSuffixDefaultGraftAlpha);
+}
+
 }  // namespace
 }  // namespace blackwell_nvfp4
 
 TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
   m.def("suffix_store_create(int max_requests, int max_prompt_tokens) -> int");
   m.def("suffix_store_destroy(int store_id) -> ()");
+  m.def("suffix_store_clear(int store_id) -> ()");
   m.def("suffix_store_erase(int store_id, int req_key) -> ()");
   m.def("suffix_store_seed(int store_id, int req_key, Tensor tokens_cpu) -> ()");
   m.def(
@@ -1811,14 +2509,41 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "Tensor prev_tokens_cpu, Tensor prev_lens_cpu, Tensor prev_mode_ids_cpu, "
       "Tensor prev_match_lens_cpu, Tensor anchor_ids_cpu, int max_draft, "
       "int min_match, Tensor(a!) out_cont_tokens, Tensor(b!) out_meta) -> ()");
+  m.def("suffix_store_bind_session(int store_id, int req_key, int session_key) -> ()");
+  m.def(
+      "suffix_store_session_append(int store_id, int session_key, "
+      "Tensor tokens_cpu) -> ()");
+  m.def(
+      "suffix_store_session_seed_shadow(int store_id, int session_key, "
+      "Tensor shadow_tokens_cpu) -> ()");
+  m.def("suffix_store_session_erase(int store_id, int session_key) -> ()");
+  m.def("suffix_store_bind_workspace(int store_id, int req_key, int workspace_key) -> ()");
+  m.def(
+      "suffix_store_workspace_seed(int store_id, int workspace_key, "
+      "Tensor tokens_cpu) -> ()");
+  m.def("suffix_store_workspace_erase(int store_id, int workspace_key) -> ()");
+  m.def(
+      "suffix_store_graft_cap(int store_id, int req_key, int match_len, "
+      "int max_graft) -> int");
+  m.def("suffix_store_get_graft_alpha(int store_id, int req_key) -> float");
 }
 
 TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m) {
   m.impl("suffix_store_create", &blackwell_nvfp4::torch_suffix_store_create);
   m.impl("suffix_store_destroy", &blackwell_nvfp4::torch_suffix_store_destroy);
+  m.impl("suffix_store_clear", &blackwell_nvfp4::torch_suffix_store_clear);
   m.impl("suffix_store_erase", &blackwell_nvfp4::torch_suffix_store_erase);
   m.impl("suffix_store_record_outcome",
          &blackwell_nvfp4::torch_suffix_store_record_outcome);
+  m.impl("suffix_store_bind_session", &blackwell_nvfp4::torch_suffix_store_bind_session);
+  m.impl("suffix_store_session_erase", &blackwell_nvfp4::torch_suffix_store_session_erase);
+  m.impl("suffix_store_bind_workspace",
+         &blackwell_nvfp4::torch_suffix_store_bind_workspace);
+  m.impl("suffix_store_workspace_erase",
+         &blackwell_nvfp4::torch_suffix_store_workspace_erase);
+  m.impl("suffix_store_graft_cap", &blackwell_nvfp4::torch_suffix_store_graft_cap);
+  m.impl("suffix_store_get_graft_alpha",
+         &blackwell_nvfp4::torch_suffix_store_get_graft_alpha);
 }
 
 TORCH_LIBRARY_IMPL(blackwell_nvfp4, CPU, m) {
@@ -1830,6 +2555,12 @@ TORCH_LIBRARY_IMPL(blackwell_nvfp4, CPU, m) {
   m.impl("suffix_store_match_batch", &blackwell_nvfp4::torch_suffix_store_match_batch);
   m.impl("suffix_store_sync_and_match_batch",
          &blackwell_nvfp4::torch_suffix_store_sync_and_match_batch);
+  m.impl("suffix_store_session_append",
+         &blackwell_nvfp4::torch_suffix_store_session_append);
+  m.impl("suffix_store_session_seed_shadow",
+         &blackwell_nvfp4::torch_suffix_store_session_seed_shadow);
+  m.impl("suffix_store_workspace_seed",
+         &blackwell_nvfp4::torch_suffix_store_workspace_seed);
 }
 
 #endif  // BLACKWELL_NVFP4_WITH_TORCH

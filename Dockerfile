@@ -4,7 +4,7 @@ FROM lmsysorg/sglang:dev-cu13-muse-glimmer-15@sha256:b3bf08e765265b5e5e49a33d1f0
 LABEL org.opencontainers.image.source="https://github.com/qazi0/blackwell-nvfp4" \
       org.opencontainers.image.description="SM120a Blackwell dense NVFP4 PTX kernels, Split-KV FlashAttention, and hybrid speculative SGLang image" \
       org.opencontainers.image.licenses="MITNC-1.0" \
-      org.opencontainers.image.version="0.2.0"
+      org.opencontainers.image.version="0.3.0"
 
 ARG BLACKWELL_NVFP4_CPU_ONLY=OFF
 ARG BLACKWELL_NVFP4_INCLUDE_PTX=OFF
@@ -24,11 +24,20 @@ RUN chmod +x /opt/blackwell-nvfp4/scripts/install_overlays.sh \
        python3 -m pip install --no-cache-dir --no-build-isolation --no-deps --progress-bar off /opt/blackwell-nvfp4 \
     && python3 -c "import blackwell_nvfp4; assert blackwell_nvfp4.is_native_available(), 'native _C missing'"
 
-ENV SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
+ENV CUDA_MODULE_LOADING=EAGER \
+    SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
     SM120_NVFP4_MLP=1 \
     SM120_NVFP4_GEMM=1 \
     SM120_NVFP4_MAX_M=128 \
     SM120_NVFP4_WIDE_MAX_M=64 \
+    BLACKWELL_NVFP4_CUBLASLT_PREFILL=1 \
+    BLACKWELL_NVFP4_A16_CUBLASLT_PREFILL=1 \
+    BLACKWELL_NVFP4_SPARSE_LAST_LAYER=1 \
+    BLACKWELL_NVFP4_SPEC_MODE=ze \
+    BLACKWELL_NVFP4_ZE_BETA=0.25 \
+    BLACKWELL_NVFP4_ADAPTIVE_K=0 \
+    BLACKWELL_NVFP4_ATTN_BRIDGE=1 \
+    BLACKWELL_NVFP4_DRAFT_PREFILL_TAIL_CAP=1 \
     MUSE_TURBO_FUSED_QKV_GATE=1 \
     MUSE_TURBO_FUSED_DRAFT_KV=1 \
     MUSE_TURBO_SM120_MLP_T4A=1 \

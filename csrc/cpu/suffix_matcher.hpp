@@ -15,8 +15,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -32,6 +34,14 @@ inline constexpr uint64_t kSuffixTokenMask = (uint64_t{1} << kSuffixTokenBits) -
 inline constexpr int32_t kSuffixMaxPosPer3Gram = 16;
 inline constexpr int32_t kSuffixMaxBackMatch = 64;
 inline constexpr int32_t kSuffixMaxShadowArenas = 8;
+inline constexpr int32_t kSuffixMaxSessions = 64;
+inline constexpr int32_t kSuffixMaxWorkspaces = 16;
+inline constexpr int32_t kSuffixMaxWorkspaceArenas = 16;
+inline constexpr int32_t kSuffixWorkspaceTriggerMaxMatch = 6;
+inline constexpr float kSuffixDefaultGraftAlpha = 2.0f;
+inline constexpr float kSuffixGraftAlphaMin = 0.5f;
+inline constexpr float kSuffixGraftAlphaMax = 8.0f;
+inline constexpr float kSuffixGraftEmaDecay = 0.75f;
 inline constexpr int32_t kSuffixAnchorMinSpan = 20;
 inline constexpr int32_t kSuffixAnchorJumpMatchLen = 16;
 inline constexpr int32_t kSuffixCursorMinActivateMatch = 12;
@@ -189,6 +199,24 @@ class SuffixMatcherEngine {
   void record_outcome(int64_t req_key, int32_t mode_id, int32_t match_len,
                       int32_t accept_len);
 
+  // AgSpec Tier-2 Session Arena (LRU 64) and Tier-3 Workspace/Repo Arena (LRU 16),
+  // plus online EMA proportional graft cap L_graft = clip(round(alpha * match_len), 1, L_max).
+  void bind_session(int64_t req_key, int64_t session_key);
+  void session_append_i64(int64_t session_key, const int64_t* tokens, int64_t num_tokens);
+  void session_append_i32(int64_t session_key, const int32_t* tokens, int64_t num_tokens);
+  void session_seed_shadow_i64(int64_t session_key, const int64_t* tokens, int64_t num_tokens);
+  void session_erase(int64_t session_key);
+
+  void bind_workspace(int64_t req_key, int64_t workspace_key);
+  void workspace_seed_i64(int64_t workspace_key, const int64_t* tokens, int64_t num_tokens);
+  void workspace_seed_i32(int64_t workspace_key, const int32_t* tokens, int64_t num_tokens);
+  void workspace_erase(int64_t workspace_key);
+
+  int32_t compute_graft_cap(int64_t req_key, int32_t match_len, int32_t max_graft) const;
+  float get_graft_alpha(int64_t req_key) const;
+  int64_t active_sessions() const;
+  int64_t active_workspaces() const;
+
   MatchResult match_one(int64_t req_key, int64_t anchor_id, int32_t max_draft,
                         int32_t min_match, int64_t* out_cont_tokens);
 
@@ -262,6 +290,20 @@ class SuffixMatcherEngine {
     FlatGram3Map gram3;
   };
 
+  struct SessionEntry {
+    int64_t session_key = 0;
+    uint64_t generation = 0;
+    bool compacting = false;
+    std::vector<int32_t> tokens;  // sentinel -1 framed segments
+    FlatGram3Map gram3;
+    std::vector<ShadowArena> shadow_arenas;
+  };
+
+  struct WorkspaceEntry {
+    int64_t workspace_key = 0;
+    std::vector<ShadowArena> arenas;
+  };
+
   struct RequestSlot {
     int64_t req_key = 0;
     uint64_t slot_generation = 0;
@@ -292,6 +334,9 @@ class SuffixMatcherEngine {
     bool last_match_was_cursor_jump = false;
     bool prompt_seeded = false;
     bool in_use = false;
+    int64_t session_key = 0;
+    int64_t workspace_key = 0;
+    float graft_alpha = kSuffixDefaultGraftAlpha;
 
     void reset() {
       ++slot_generation;
@@ -325,6 +370,9 @@ class SuffixMatcherEngine {
       last_match_was_cursor_jump = false;
       prompt_seeded = false;
       in_use = false;
+      session_key = 0;
+      workspace_key = 0;
+      graft_alpha = kSuffixDefaultGraftAlpha;
     }
   };
 
@@ -363,6 +411,17 @@ class SuffixMatcherEngine {
   void seed_shadow_impl(int64_t req_key, const IntT* tokens, int64_t num_tokens);
 
   template <typename IntT>
+  void session_append_impl(int64_t session_key, const IntT* tokens, int64_t num_tokens);
+
+  template <typename IntT>
+  void workspace_seed_impl(int64_t workspace_key, const IntT* tokens, int64_t num_tokens);
+
+  SessionEntry* get_or_create_session_nolock(int64_t session_key);
+  const SessionEntry* find_session_nolock(int64_t session_key);
+  WorkspaceEntry* get_or_create_workspace_nolock(int64_t workspace_key);
+  const WorkspaceEntry* find_workspace_nolock(int64_t workspace_key);
+
+  template <typename IntT>
   void append_slot_nolock(RequestSlot& slot, const IntT* tokens, int64_t num_tokens,
                           bool is_output);
 
@@ -382,6 +441,12 @@ class SuffixMatcherEngine {
   uint32_t lru_head_ = kInvalidSlot;
   uint32_t lru_tail_ = kInvalidSlot;
   int64_t active_count_ = 0;
+
+  std::list<SessionEntry> session_lru_;
+  std::unordered_map<int64_t, std::list<SessionEntry>::iterator> session_map_;
+  uint64_t next_session_gen_ = 1;
+  std::list<WorkspaceEntry> workspace_lru_;
+  std::unordered_map<int64_t, std::list<WorkspaceEntry>::iterator> workspace_map_;
 };
 
 // Global thread-safe store registry (store_id >= 1).
@@ -446,5 +511,32 @@ BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_request_len(int64_t store_id,
                                                         int64_t req_key);
 BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_shadow_count(int64_t store_id,
                                                          int64_t req_key);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_bind_session(int64_t store_id, int64_t req_key,
+                                                      int64_t session_key);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_session_append_i64(int64_t store_id,
+                                                            int64_t session_key,
+                                                            const int64_t* tokens,
+                                                            int64_t num_tokens);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_session_seed_shadow_i64(int64_t store_id,
+                                                                 int64_t session_key,
+                                                                 const int64_t* tokens,
+                                                                 int64_t num_tokens);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_session_erase(int64_t store_id,
+                                                       int64_t session_key);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_bind_workspace(int64_t store_id, int64_t req_key,
+                                                        int64_t workspace_key);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_workspace_seed_i64(int64_t store_id,
+                                                            int64_t workspace_key,
+                                                            const int64_t* tokens,
+                                                            int64_t num_tokens);
+BWNVFP4_EXPORT void bwnvfp4_suffix_store_workspace_erase(int64_t store_id,
+                                                         int64_t workspace_key);
+BWNVFP4_EXPORT int32_t bwnvfp4_suffix_store_graft_cap(int64_t store_id, int64_t req_key,
+                                                      int32_t match_len,
+                                                      int32_t max_graft);
+BWNVFP4_EXPORT float bwnvfp4_suffix_store_get_graft_alpha(int64_t store_id,
+                                                          int64_t req_key);
+BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_active_sessions(int64_t store_id);
+BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_active_workspaces(int64_t store_id);
 
 }  // extern "C"

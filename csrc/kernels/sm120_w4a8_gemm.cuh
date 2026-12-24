@@ -8,9 +8,11 @@
 //      both 188-SM RTX PRO 6000 and 170-SM RTX 5090 (zero hardcoded 188/104/208).
 //   3. Opt-in template path (USE_MXF8=true) emitting Blackwell's 2x FP8 MMA
 //      instruction mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X
-//      .m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 with constant unit (0x7F)
-//      ue8m0 scales (matching CUTLASS SM120_16x8x32_TN_VS and QuACK sm120.py),
-//      while preserving the verified kind::f8f6f4 default (USE_MXF8=false).
+//      .m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 with hardware exponent scaling
+//      (common block-32 ue8m0 exponent routed into the MMA scale port + 3-bit
+//      mantissa PRMT/LOP3 LUT eliminating all FP16 CVT/MUL instructions in the
+//      inner loop), while preserving the verified kind::f8f6f4 default
+//      (USE_MXF8=false).
 
 #include "../common/sm120_common.cuh"
 
@@ -80,10 +82,12 @@ template <bool USE_MXF8>
 __device__ __forceinline__ void mma_fp8_m16n8k32_zero(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1) {
+    uint32_t b0, uint32_t b1,
+    uint32_t sfb_ue8m0 = 0x7fu) {
   const float z = 0.0f;
   if constexpr (USE_MXF8) {
-    // Unit UE8M0 scale = 0x7F (2^(127-127) = 1.0) unlocks 2x FP8 MMA rate on sm_120a.
+    // sfa stays unit 0x7F (activation 1x128 FP32 scales apply after K=128);
+    // sfb carries the block-32 common ue8m0 exponent for weight row g = lane >> 2.
     constexpr uint32_t unit_ue8m0 = 0x7fu;
     constexpr uint16_t bid = 0u;
     constexpr uint16_t tid = 0u;
@@ -99,8 +103,9 @@ __device__ __forceinline__ void mma_fp8_m16n8k32_zero(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
           "r"(b0), "r"(b1), "f"(z),
           "r"(unit_ue8m0), "h"(bid), "h"(tid),
-          "r"(unit_ue8m0), "h"(bid), "h"(tid));
+          "r"(sfb_ue8m0), "h"(bid), "h"(tid));
   } else {
+    (void)sfb_ue8m0;
     asm volatile(
         "mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};\n"
@@ -114,7 +119,8 @@ template <bool USE_MXF8>
 __device__ __forceinline__ void mma_fp8_m16n8k32(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1) {
+    uint32_t b0, uint32_t b1,
+    uint32_t sfb_ue8m0 = 0x7fu) {
   if constexpr (USE_MXF8) {
     constexpr uint32_t unit_ue8m0 = 0x7fu;
     constexpr uint16_t bid = 0u;
@@ -131,8 +137,9 @@ __device__ __forceinline__ void mma_fp8_m16n8k32(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
           "r"(b0), "r"(b1),
           "r"(unit_ue8m0), "h"(bid), "h"(tid),
-          "r"(unit_ue8m0), "h"(bid), "h"(tid));
+          "r"(sfb_ue8m0), "h"(bid), "h"(tid));
   } else {
+    (void)sfb_ue8m0;
     asm volatile(
         "mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
@@ -140,6 +147,138 @@ __device__ __forceinline__ void mma_fp8_m16n8k32(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
           "r"(b0), "r"(b1));
   }
+}
+
+// ============================================================================
+// Pure INT32/PRMT/LOP3 NVFP4 -> E4M3 + Hardware UE8M0 Exponent Dequantizer
+//
+// Each 32-element K-chunk has two block-16 ue4m3 scale bytes (sf0, sf1).
+// We factor out the larger base-2 exponent into sfb_ue8m0 = 115 + e_max
+// (applying 2^(e_max - 12) = 2^(e_max - 7) * 2^-5 in the mxf8f6f4 scale port),
+// while a 64-byte constant table maps the 3-bit scale mantissa m in [0..7]
+// and 3-bit e2m1 magnitude [0..7] directly to e4m3 bytes prescaled by 2^5.
+// Because every non-zero LUT byte has e4m3 exponent in [11..15], any relative
+// half-block exponent shift delta_e in [1..10] is a single integer subtract
+// on the 2-word LUT before a 1-cycle prmt.b32 4-way table lookup.
+// Zero FP16 CVT or HMUL instructions; dual-issues cleanly with Tensor Cores.
+// ============================================================================
+__device__ __forceinline__ void normalize_ue4m3_scale(
+    uint32_t sf_byte, int32_t& e_eff, uint32_t& m_eff, bool& is_zero) {
+  uint32_t s = sf_byte & 0x7fu;
+  if (s == 0u) {
+    e_eff = -16;
+    m_eff = 0u;
+    is_zero = true;
+    return;
+  }
+  if (s == 0x7fu) s = 0x7eu;  // Clamp non-finite NaN sentinel to max finite 448.0
+  is_zero = false;
+  const uint32_t e = s >> 3;
+  const uint32_t m = s & 7u;
+  if (e != 0u) {
+    e_eff = static_cast<int32_t>(e);
+    m_eff = m;
+  } else if (m >= 4u) {
+    e_eff = 0;
+    m_eff = (m - 4u) << 1;
+  } else if (m >= 2u) {
+    e_eff = -1;
+    m_eff = (m - 2u) << 2;
+  } else {
+    e_eff = -2;
+    m_eff = 0u;
+  }
+}
+
+__device__ __forceinline__ uint8_t shift_e4m3_byte_subnormal_safe(uint8_t b, int32_t delta_e) {
+  if (b == 0u) return 0u;
+  const int32_t exp = static_cast<int32_t>((b >> 3) & 0xFu);
+  const int32_t man = static_cast<int32_t>(b & 7u);
+  if (exp > delta_e) {
+    return static_cast<uint8_t>(((exp - delta_e) << 3) | man);
+  }
+  const int32_t sh = (delta_e - exp) + 1;
+  if (sh >= 5) return 0u;
+  const int32_t sub_m = ((8 + man) + (1 << (sh - 1))) >> sh;
+  return static_cast<uint8_t>(sub_m & 7);
+}
+
+__device__ __forceinline__ uint2 adjust_nvfp4_lut_for_delta(uint2 lut, int32_t delta_e) {
+  if (delta_e == 0) {
+    return lut;
+  }
+  if (delta_e <= 10) {
+    const uint32_t d = static_cast<uint32_t>(delta_e);
+    return make_uint2(lut.x - d * 0x08080800u, lut.y - d * 0x08080808u);
+  }
+  if (delta_e >= 14) {
+    // Intentional underflow truncation: for delta_e in 14..17, the smaller adjacent block's
+    // scale is < 2^-14 (~6.1e-5) relative to the larger block max, well below FP8 E4M3 precision.
+    return make_uint2(0u, 0u);
+  }
+  // Rare 11 <= delta_e <= 13: exact subnormal rounding across 7 non-zero entries.
+  uint32_t lo = 0u;
+  uint32_t hi = 0u;
+  #pragma unroll
+  for (int i = 1; i < 4; ++i) {
+    uint8_t nb = shift_e4m3_byte_subnormal_safe(static_cast<uint8_t>((lut.x >> (8 * i)) & 0xFFu), delta_e);
+    lo |= static_cast<uint32_t>(nb) << (8 * i);
+  }
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    uint8_t nb = shift_e4m3_byte_subnormal_safe(static_cast<uint8_t>((lut.y >> (8 * i)) & 0xFFu), delta_e);
+    hi |= static_cast<uint32_t>(nb) << (8 * i);
+  }
+  return make_uint2(lo, hi);
+}
+
+__device__ __forceinline__ uint32_t prmt_dequant_4x_e2m1(uint16_t w16, uint2 lut) {
+  const uint32_t w32 = static_cast<uint32_t>(w16);
+  const uint32_t sel = w32 & 0x7777u;
+  uint32_t mag, sp, out;
+  asm("prmt.b32 %0, %1, %2, %3;\n" : "=r"(mag) : "r"(lut.x), "r"(lut.y), "r"(sel));
+  asm("prmt.b32 %0, %1, 0, 0x1100;\n" : "=r"(sp) : "r"(w32));
+  // lop3 imm 0xF8 = A | (B & C): inject sign bits s1, s3 (bits 15, 31) and s0, s2 (bits 7, 23).
+  asm("lop3.b32 %0, %1, %2, %3, 0xF8;\n" : "=r"(out) : "r"(mag), "r"(sp), "r"(0x80008000u));
+  asm("lop3.b32 %0, %1, %2, %3, 0xF8;\n" : "=r"(out) : "r"(out), "r"(sp << 4), "r"(0x00800080u));
+  return out;
+}
+
+__device__ __forceinline__ void dequant_nvfp4x8_to_e4m3x8_mxf8(
+    uint32_t& b0, uint32_t& b1, uint32_t& sfb_ue8m0,
+    uint16_t w_lo16, uint16_t w_hi16, uint16_t sf_pair) {
+  static constexpr uint2 kNvfp4MantLut[8] = {
+      {0x64605800u, 0x74706c68u},  // m=0: (1 + 0/8) * 32 * e2m1_mag
+      {0x66615900u, 0x76716e69u},  // m=1: (1 + 1/8) * 32 * e2m1_mag
+      {0x67625a00u, 0x77726f6au},  // m=2: (1 + 2/8) * 32 * e2m1_mag
+      {0x68635b00u, 0x7873706bu},  // m=3: (1 + 3/8) * 32 * e2m1_mag
+      {0x69645c00u, 0x7974716cu},  // m=4: (1 + 4/8) * 32 * e2m1_mag
+      {0x6a655d00u, 0x7a75726du},  // m=5: (1 + 5/8) * 32 * e2m1_mag
+      {0x6a665e00u, 0x7a76726eu},  // m=6: (1 + 6/8) * 32 * e2m1_mag
+      {0x6b675f00u, 0x7b77736fu},  // m=7: (1 + 7/8) * 32 * e2m1_mag
+  };
+
+  int32_t e0, e1;
+  uint32_t m0, m1;
+  bool z0, z1;
+  normalize_ue4m3_scale(static_cast<uint32_t>(sf_pair & 0xFFu), e0, m0, z0);
+  normalize_ue4m3_scale(static_cast<uint32_t>(sf_pair >> 8), e1, m1, z1);
+
+  if (z0 && z1) {
+    b0 = 0u;
+    b1 = 0u;
+    sfb_ue8m0 = 0x7fu;
+    return;
+  }
+
+  const int32_t e_max = z0 ? e1 : (z1 ? e0 : (e0 > e1 ? e0 : e1));
+  sfb_ue8m0 = static_cast<uint32_t>(115 + e_max);
+
+  const uint2 lut0 = z0 ? make_uint2(0u, 0u) : adjust_nvfp4_lut_for_delta(kNvfp4MantLut[m0], e_max - e0);
+  const uint2 lut1 = z1 ? make_uint2(0u, 0u) : adjust_nvfp4_lut_for_delta(kNvfp4MantLut[m1], e_max - e1);
+
+  b0 = prmt_dequant_4x_e2m1(w_lo16, lut0);
+  b1 = prmt_dequant_4x_e2m1(w_hi16, lut1);
 }
 
 __device__ __forceinline__ void dequant_nvfp4x8_to_e4m3x8_prescaled(
@@ -156,25 +295,24 @@ __device__ __forceinline__ void dequant_nvfp4x8_to_e4m3x8_prescaled(
   uint32_t w_packed;
   asm("mov.b32 %0, {%1, %2};\n" : "=r"(w_packed) : "h"(w_lo16), "h"(w_hi16));
 
-  uint32_t f01, f23, f45, f67;
   uint16_t p01, p23, p45, p67;
   asm("{ .reg .b8 x0, x1, x2, x3;\n\t"
-      "  mov.b32 {x0, x1, x2, x3}, %8;\n\t"
-      "  cvt.rn.f16x2.e2m1x2 %0, x0;\n\t"
-      "  cvt.rn.f16x2.e2m1x2 %1, x1;\n\t"
-      "  cvt.rn.f16x2.e2m1x2 %2, x2;\n\t"
-      "  cvt.rn.f16x2.e2m1x2 %3, x3;\n\t"
-      "  mul.rn.f16x2 %0, %0, %9;\n\t"
-      "  mul.rn.f16x2 %1, %1, %9;\n\t"
-      "  mul.rn.f16x2 %2, %2, %10;\n\t"
-      "  mul.rn.f16x2 %3, %3, %10;\n\t"
-      "  cvt.rn.satfinite.e4m3x2.f16x2 %4, %0;\n\t"
-      "  cvt.rn.satfinite.e4m3x2.f16x2 %5, %1;\n\t"
-      "  cvt.rn.satfinite.e4m3x2.f16x2 %6, %2;\n\t"
-      "  cvt.rn.satfinite.e4m3x2.f16x2 %7, %3;\n\t"
+      "  .reg .b32 f0, f1, f2, f3;\n\t"
+      "  mov.b32 {x0, x1, x2, x3}, %4;\n\t"
+      "  cvt.rn.f16x2.e2m1x2 f0, x0;\n\t"
+      "  cvt.rn.f16x2.e2m1x2 f1, x1;\n\t"
+      "  cvt.rn.f16x2.e2m1x2 f2, x2;\n\t"
+      "  cvt.rn.f16x2.e2m1x2 f3, x3;\n\t"
+      "  mul.rn.f16x2 f0, f0, %5;\n\t"
+      "  mul.rn.f16x2 f1, f1, %5;\n\t"
+      "  mul.rn.f16x2 f2, f2, %6;\n\t"
+      "  mul.rn.f16x2 f3, f3, %6;\n\t"
+      "  cvt.rn.satfinite.e4m3x2.f16x2 %0, f0;\n\t"
+      "  cvt.rn.satfinite.e4m3x2.f16x2 %1, f1;\n\t"
+      "  cvt.rn.satfinite.e4m3x2.f16x2 %2, f2;\n\t"
+      "  cvt.rn.satfinite.e4m3x2.f16x2 %3, f3;\n\t"
       "}\n"
-      : "=r"(f01), "=r"(f23), "=r"(f45), "=r"(f67),
-        "=h"(p01), "=h"(p23), "=h"(p45), "=h"(p67)
+      : "=h"(p01), "=h"(p23), "=h"(p45), "=h"(p67)
       : "r"(w_packed), "r"(s0_dup), "r"(s1_dup));
   asm("mov.b32 %0, {%1, %2};\n" : "=r"(b0) : "h"(p01), "h"(p23));
   asm("mov.b32 %0, {%1, %2};\n" : "=r"(b1) : "h"(p45), "h"(p67));
@@ -446,31 +584,41 @@ __global__ __launch_bounds__(2 * BM, 2) void sm120_w4a8_1x128_gemm_v2_kernel(
       const uint16_t sfp1 = static_cast<uint16_t>((ik & 1u) ? (sf_w1_32 >> 16) : sf_w1_32);
 
       uint32_t b0, b1;
-      dequant_nvfp4x8_to_e4m3x8_prescaled(b0, b1, w0_lo, w0_hi, sfp0);
+      uint32_t sfb0 = 0x7fu;
+      if constexpr (USE_MXF8) {
+        dequant_nvfp4x8_to_e4m3x8_mxf8(b0, b1, sfb0, w0_lo, w0_hi, sfp0);
+      } else {
+        dequant_nvfp4x8_to_e4m3x8_prescaled(b0, b1, w0_lo, w0_hi, sfp0);
+      }
       #pragma unroll
       for (uint32_t wm = 0; wm < 4; ++wm) {
         if (ik == 0u) {
           mma_fp8_m16n8k32_zero<USE_MXF8>(
               tile_d[wm][0][0], tile_d[wm][0][1], tile_d[wm][0][2], tile_d[wm][0][3],
-              a0[wm], a1[wm], a2[wm], a3[wm], b0, b1);
+              a0[wm], a1[wm], a2[wm], a3[wm], b0, b1, sfb0);
         } else {
           mma_fp8_m16n8k32<USE_MXF8>(
               tile_d[wm][0][0], tile_d[wm][0][1], tile_d[wm][0][2], tile_d[wm][0][3],
-              a0[wm], a1[wm], a2[wm], a3[wm], b0, b1);
+              a0[wm], a1[wm], a2[wm], a3[wm], b0, b1, sfb0);
         }
       }
 
-      dequant_nvfp4x8_to_e4m3x8_prescaled(b0, b1, w1_lo, w1_hi, sfp1);
+      uint32_t sfb1 = 0x7fu;
+      if constexpr (USE_MXF8) {
+        dequant_nvfp4x8_to_e4m3x8_mxf8(b0, b1, sfb1, w1_lo, w1_hi, sfp1);
+      } else {
+        dequant_nvfp4x8_to_e4m3x8_prescaled(b0, b1, w1_lo, w1_hi, sfp1);
+      }
       #pragma unroll
       for (uint32_t wm = 0; wm < 4; ++wm) {
         if (ik == 0u) {
           mma_fp8_m16n8k32_zero<USE_MXF8>(
               tile_d[wm][1][0], tile_d[wm][1][1], tile_d[wm][1][2], tile_d[wm][1][3],
-              a0[wm], a1[wm], a2[wm], a3[wm], b0, b1);
+              a0[wm], a1[wm], a2[wm], a3[wm], b0, b1, sfb1);
         } else {
           mma_fp8_m16n8k32<USE_MXF8>(
               tile_d[wm][1][0], tile_d[wm][1][1], tile_d[wm][1][2], tile_d[wm][1][3],
-              a0[wm], a1[wm], a2[wm], a3[wm], b0, b1);
+              a0[wm], a1[wm], a2[wm], a3[wm], b0, b1, sfb1);
         }
       }
     }
@@ -494,7 +642,7 @@ __global__ __launch_bounds__(2 * BM, 2) void sm120_w4a8_1x128_gemm_v2_kernel(
   PDLTriggerSecondary<PDL>();
 
   if constexpr (SPLIT_K == 1) {
-    const float alpha = 8.0f * __ldg(w_global_scale);
+    const float alpha = (USE_MXF8 ? 1.0f : 8.0f) * __ldg(w_global_scale);
     bf16_t* out_bf16 = static_cast<bf16_t*>(out_ptr);
     #pragma unroll
     for (uint32_t wm = 0; wm < 4; ++wm) {
@@ -536,7 +684,7 @@ __global__ __launch_bounds__(2 * BM, 2) void sm120_w4a8_1x128_gemm_v2_kernel(
   }
 }
 
-template <uint32_t SPLIT_K, bool PDL>
+template <uint32_t SPLIT_K, bool PDL, bool USE_MXF8 = false>
 __global__ void sm120_w4a8_splitk_reduce_bf16_kernel(
     const float* __restrict__ partials,
     const float* __restrict__ w_global_scale,
@@ -545,6 +693,7 @@ __global__ void sm120_w4a8_splitk_reduce_bf16_kernel(
     uint32_t N) {
   const uint32_t total_vec4 = (M * N) >> 2;
   const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const float alpha = (USE_MXF8 ? 1.0f : 8.0f) * __ldg(w_global_scale);
   PDLWaitPrimary<PDL>();
   if (idx >= total_vec4) return;
   const float4* p4 = reinterpret_cast<const float4*>(partials);
@@ -557,7 +706,6 @@ __global__ void sm120_w4a8_splitk_reduce_bf16_kernel(
     sum.z += v.z;
     sum.w += v.w;
   }
-  const float alpha = 8.0f * __ldg(w_global_scale);
   __nv_bfloat162 o0 = __floats2bfloat162_rn(sum.x * alpha, sum.y * alpha);
   __nv_bfloat162 o1 = __floats2bfloat162_rn(sum.z * alpha, sum.w * alpha);
   PDLTriggerSecondary<PDL>();
@@ -672,7 +820,7 @@ inline cudaError_t launch_w4a8_gemm_1x128(
         const uint32_t total_vec4 = (M * N) >> 2;
         return launch_kernel_pdl(
             dim3((total_vec4 + 255u) / 256u), dim3(256), stream, true,
-            sm120_w4a8_splitk_reduce_bf16_kernel<SK, true>,
+            sm120_w4a8_splitk_reduce_bf16_kernel<SK, true, USE_MXF8>,
             static_cast<const float*>(partials), w_global_scale, out, M, N);
       }
     };
