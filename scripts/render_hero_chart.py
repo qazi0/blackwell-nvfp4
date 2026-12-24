@@ -272,15 +272,17 @@ def load_longctx_niah(rel: str, target_ctx: int) -> dict:
 
 
 def collect_data() -> dict[str, Any]:
-    # --- v0.3.0 & baseline Muse-Glimmer-1.5 receipts ---
-    p4c = load_json("v03/muse_final/phase4c_compiled_summary.json")
-    p0c = load_json("v03/phase0/phase0c_compiled_summary.json")
-    p0b = load_json("v03/phase0/phase0b_compiled_summary.json")
-    t6 = p4c["v03_final_turbo_600w"]
-    b24 = p4c["ab_probes_600w"]["b24_mem62_ze"]
-    mze24 = p4c["ab_probes_600w"]["b24_mem62_mze_F_stoch"]
-    k6 = p4c["v03_final_k8_600w"]
-    cap_niah = p4c["capacity_233k_600w"]["default_kernel3b_niah"]
+    # --- Certified Phase 5 Muse-Glimmer-1.5 receipts ---
+    p5_t6 = load_json("v03/phase5/p5_v03_turbo_600w.json")["panels"]
+    p5_t3 = load_json("v03/phase5/p5_v03_turbo_300w.json")["panels"]
+    p5_k8_29k = load_json("v03/phase5/p5_v03_k8_29k_600w.json")["panels"]["29K"]
+    p5_b24 = load_json("v03/phase5/p5_v03_b24_ze_600w.json")["panels"]
+    p5_ag6 = load_json("v03/phase5/p5_v03_k8_agents45_600w.json")
+    p5_ag3 = load_json("v03/phase5/p5_v03_k8_agents45_300w.json")
+    cap_niah = load_json("v03/phase5/p5_v03_cap_233k_niah_600w.json")
+    p5_cert = load_json("v03/phase5/phase5_clean_wheel_cert.json")
+    assert int(p5_cert["wheel"]["native_schemas"]) == 114
+    assert int(p5_cert["wheel"]["total_dispatch_schemas"]) == 124
 
     # Rewrite / Fresh baselines
     mg_st = load_json("hybrid_spec/stock_sglang_lf_600w.json")
@@ -299,27 +301,22 @@ def collect_data() -> dict[str, Any]:
             assert r["eos_reached"] and not r["echo_detected"]
         return sum(recompute_single_tps(r) for r in runs) / len(runs)
 
-    p1_v03_b24 = float(b24["L"]["per_item"]["p1_verbatim_bugfix"]["dec"])
-    p1_v03_b16 = float(t6["L"]["per_item"]["p1_verbatim_bugfix"]["dec"])
-    p1_v02 = float(next(row[3] for row in p0c["bw020_600W"]["L"]["per_prompt"] if row[0] == "p1_verbatim_bugfix"))
+    p1_v03 = float(next(it["decode_tps"] for it in p5_t6["L"]["runs"] if it["name"] == "p1_verbatim_bugfix"))
+    l_mean_v03 = float(p5_t6["L"]["mean_decode_tps"])
     p1_meta = p1_tps(mg_meta)
     p1_vllm = p1_tps(mg_vllm)
     p1_sg = p1_tps(mg_st)
     p1_llama = p1_tps(mg_llama)
 
-    f_v03_t0 = float(t6["F"]["mean_dec_tps"])
-    f_v03_ze_b16 = float(t6["F_stoch"]["mean_dec_tps"])
-    f_v03_ze_b24 = float(b24["F_stoch"]["mean_dec_tps"])
-    f_v03_mze_b24 = float(mze24["mean_dec_tps"])
-    f_v02_t0 = float(p0c["bw020_600W"]["F"]["mean_dec_tps"])
-    f_v02_t1 = float(p0c["bw020_600W"]["F_stoch"]["mean_dec_tps"])
+    f_v03_t0 = float(p5_t6["F"]["mean_decode_tps"])
+    f_v03_ze_b24 = float(p5_b24["F_stoch"]["mean_decode_tps"])
     f_meta = panel_f_mean(mg_meta)
     f_vllm = panel_f_mean(mg_vllm)
     f_sg = panel_f_mean(mg_st)
     f_llama = panel_f_mean(mg_llama)
 
-    # Strict 7/7 Coding Diffs (v0.3.0 vs v0.2.0 vs Stock Engines)
-    ad_v03 = load_json("v03/muse_final/p4c_v03_diffs_600w.json")
+    # Strict 7/7 Coding Diffs (Phase 5 certified vs Official Engines)
+    ad_v03 = load_json("v03/phase5/p5_v03_diffs_600w.json")
     ad_v02 = load_json("agentic_diffs/muse_bw_shadow_suffix.json")
     ad_raw = load_json("agentic_diffs/muse_bw_raw_suffix.json")
     ad_meta = load_json("agentic_diffs/muse_meta_inf.json")
@@ -327,7 +324,6 @@ def collect_data() -> dict[str, Any]:
     ad_vllm = load_json("agentic_diffs/muse_stock_vllm.json")
 
     muse_7_v03 = recompute_wtd(muse_strict_7_runs(ad_v03))
-    muse_7_v02 = recompute_wtd(muse_strict_7_runs(ad_v02))
     muse_7_meta = recompute_wtd(muse_strict_7_runs(ad_meta))
     muse_7_sg = recompute_wtd(muse_strict_7_runs(ad_sg))
     muse_7_vllm = recompute_wtd(muse_strict_7_runs(ad_vllm))
@@ -342,27 +338,35 @@ def collect_data() -> dict[str, Any]:
     check_sha_equal(muse_json_v02_runs, muse_json_raw_runs, "Muse JSON v0.2 vs Raw")
 
     muse_json_v03 = recompute_wtd(muse_json_v03_runs)
-    muse_json_raw = recompute_wtd(muse_json_raw_runs)
     muse_json_meta = recompute_wtd(muse_json_meta_runs)
     muse_json_sg = recompute_wtd(muse_json_sg_runs)
     muse_json_vllm = recompute_wtd(muse_json_vllm_runs)
+    muse_json_32k_ttfts = [float(r["ttft_s"]) for r in muse_json_v03_runs if "32k" in r["name"]]
+    assert len(muse_json_32k_ttfts) == 2
+    muse_json_ttft_32k = sum(muse_json_32k_ttfts) / len(muse_json_32k_ttfts)
 
-    muse_unseen_v03 = recompute_single_tps(find_run_by_name(muse_json_v03_runs, "json_str_replace_32k", "Muse v0.3 JSON"))
+    muse_unseen_v03 = recompute_single_tps(find_run_by_name(muse_json_v03_runs, "json_str_replace_32k", "Muse JSON"))
     muse_unseen_sg = recompute_single_tps(find_run_by_name(muse_json_sg_runs, "json_str_replace_32k", "Muse SGLang JSON"))
     muse_unseen_vllm = recompute_single_tps(find_run_by_name(muse_json_vllm_runs, "json_str_replace_32k", "Muse vLLM JSON"))
 
     muse_sr_v03 = recompute_wtd(check_panel_all_valid(ad_v03, "search_replace"))
     muse_sr_sg = recompute_wtd(check_panel_all_valid(ad_sg, "search_replace"))
 
-    muse_codex_v03 = recompute_single_tps(find_run_by_name(ad_v03["panels"]["unified_diff"]["runs"], "codex_apply_patch_32k", "Muse v0.3 udiff"))
+    muse_codex_v03 = recompute_single_tps(find_run_by_name(ad_v03["panels"]["unified_diff"]["runs"], "codex_apply_patch_32k", "Muse udiff"))
     muse_codex_sg = recompute_single_tps(find_run_by_name(ad_sg["panels"]["unified_diff"]["runs"], "codex_apply_patch_32k", "Muse SGLang udiff"))
 
-    # Batched c=16 @ 4K (v0.3.0 vs Stock Engines)
-    v03_c16_raw = load_json("v03/muse_final/p4c_v03_k8_c16_600w.json")["panels"]["c16"]
-    assert v03_c16_raw["total_cached_tokens"] == 0 and v03_c16_raw["gpu"]["enforced_limit_w"] == 600.0
+    # Batched c=16 @ 4K (Phase 5 K=8 vs Official Engines)
+    v03_c16_raw = load_json("v03/phase5/p5_v03_k8_c16_600w.json")["panels"]["c16"]
+    assert v03_c16_raw["gpu"]["enforced_limit_w"] == 600.0
     wall_v03 = float(v03_c16_raw["batch_wall_s"])
     e2e_v03 = float(v03_c16_raw["total_completion_tokens"]) / wall_v03
     stream_med_v03 = float(v03_c16_raw["per_stream_median_decode_tps"])
+    c16_600_prefix_pct = 100.0 * float(v03_c16_raw["total_cached_tokens"]) / float(v03_c16_raw["total_prompt_tokens"])
+
+    ag6_warm = [r["ttft_ms"] for r in p5_ag6["requests"] if r["turn_position"] >= 1 and r.get("ttft_ms") is not None]
+    ag6_warm_p50 = _pct_sorted(ag6_warm, 50)
+    ag3_warm = [r["ttft_ms"] for r in p5_ag3["requests"] if r["turn_position"] >= 1 and r.get("ttft_ms") is not None]
+    ag3_warm_p90 = _pct_sorted(ag3_warm, 90)
 
     c16_stock = get_c16_4k_cell("ctl0_600w.json")
     c16_vllm = get_c16_4k_cell("shootout_vllm_600w_k16.json")
@@ -375,8 +379,8 @@ def collect_data() -> dict[str, Any]:
     e2e_meta, wall_meta, _ = recompute_c16_metrics(c16_meta)
     _, wall_llama, _ = recompute_c16_metrics(c16_llama)
 
-    ttft_29k_v02 = float(p0c["bw020_600W"]["29K_256"]["ttft_s"])
-    ttft_29k_v03 = float(t6["29K_warm_jit_cold_kv"]["ttft_s"])
+    ttft_29k_v03 = float(p5_k8_29k["ttft_s"])
+    prefill_29k_v03 = float(p5_k8_29k["prefill_tps"])
     niah_233_v03_tps = float(cap_niah["decode_tps"])
     niah_233_v03_ttft = float(cap_niah["ttft_s"])
 
@@ -384,19 +388,19 @@ def collect_data() -> dict[str, Any]:
     muse_cards = [
         {
             "title": "Full-File Rewrite / Fast-Apply",
-            "callout": f"{fmt_x(p1_v03_b24, p1_sg)} vs Stock SGLang",
-            "callout_sub": f"{fmt_x(p1_v03_b24, p1_meta)} Meta | {fmt_x(p1_v03_b24, p1_vllm)} vLLM",
+            "callout": f"{fmt_x(p1_v03, p1_sg)} vs Stock SGLang",
+            "callout_sub": f"{fmt_x(p1_v03, p1_meta)} Meta | {fmt_x(p1_v03, p1_vllm)} vLLM",
             "wide_val": False,
             "bars": [
-                ("blackwell-nvfp4", p1_v03_b24, "ours", f"{p1_v03_b24:,.0f} tok/s"),
+                ("blackwell-nvfp4", p1_v03, "ours", f"{p1_v03:,.0f} tok/s"),
                 ("Meta muse-inference", p1_meta, "stock", f"{p1_meta:,.0f} tok/s"),
                 ("Stock vLLM", p1_vllm, "stock", f"{p1_vllm:,.0f} tok/s"),
                 ("Stock SGLang", p1_sg, "stock", f"{p1_sg:,.0f} tok/s"),
                 ("llama.cpp", p1_llama, "stock", f"{p1_llama:,.0f} tok/s"),
             ],
             "note": (
-                f"4-task mixed coding mean: {float(b24['L']['mean_dec_tps']):,.0f} tok/s vs "
-                f"604 Meta, 548 vLLM, 537 SGLang, 443 llama.cpp | Bit-exact output SHA"
+                f"4-task mixed coding mean: {l_mean_v03:,.0f} tok/s vs "
+                f"603 Meta, 548 vLLM, 537 SGLang, 443 llama.cpp | Bit-exact output SHA"
             ),
         },
         {
@@ -411,9 +415,9 @@ def collect_data() -> dict[str, Any]:
                 ("Stock vLLM", muse_7_vllm, "stock", f"{muse_7_vllm:,.0f} tok/s"),
             ],
             "note": (
-                f"7/7 strict valid | JSON: {muse_json_v03:,.0f} vs {muse_json_sg:,.0f} ({fmt_x(muse_json_v03, muse_json_sg)}) | "
-                f"SR: {muse_sr_v03:,.0f} vs {muse_sr_sg:,.0f} ({fmt_x(muse_sr_v03, muse_sr_sg)}) | "
-                f"Patch: {muse_codex_v03:,.0f} ({fmt_pct(muse_codex_v03, muse_codex_sg)})"
+                f"7/7 valid | JSON: {muse_json_v03:,.0f} vs {muse_json_sg:,.0f} ({fmt_x(muse_json_v03, muse_json_sg)}) | "
+                f"SR: {muse_sr_v03:,.0f} ({fmt_x(muse_sr_v03, muse_sr_sg)}) | "
+                f"Patch: {muse_codex_v03:,.0f} ({fmt_pct(muse_codex_v03, muse_codex_sg)}) | 32K TTFT {muse_json_ttft_32k:.2f}s"
             ),
         },
         {
@@ -430,7 +434,7 @@ def collect_data() -> dict[str, Any]:
             ],
             "note": (
                 f"4/4 EOS across all 5 engines | Stochastic (T=1.0): {f_v03_ze_b24:,.0f} tok/s | "
-                f"29K cold prefill: {ttft_29k_v03:.2f}s (14,651 tok/s, 3/3 NIAH)"
+                f"29K cold prefill: {ttft_29k_v03:.2f}s ({prefill_29k_v03:,.0f} tok/s, 3/3 NIAH)"
             ),
         },
         {
@@ -446,8 +450,8 @@ def collect_data() -> dict[str, Any]:
                 ("Meta muse-inference", e2e_meta, "stock", f"{e2e_meta:,.0f} tok/s ({wall_meta:.2f}s)"),
             ],
             "note": (
-                f"Per-stream median: {stream_med_v03:,.0f} tok/s | 45-agent fleet: {float(k6['agents45']['turns_per_min']):.1f} tpm (462.6ms warm p90) | "
-                f"llama.cpp: {wall_llama:.2f}s ({fmt_x(wall_llama, wall_v03)})"
+                f"Stream med: {stream_med_v03:,.0f} tok/s ({c16_600_prefix_pct:.1f}% prefix) | 45-agent: {float(p5_ag6['summary']['turns_per_min']):.1f} tpm ({ag6_warm_p50:.1f}ms warm p50) | "
+                f"llama.cpp: {wall_llama:.2f}s"
             ),
         },
     ]
@@ -623,12 +627,14 @@ def collect_data() -> dict[str, Any]:
     q38_v03_vllm_4 = float(load_longctx_cell("qwen38_27b_v03_vllm_mtp.json", 4096)["median_decode_tps"])
 
     # Qwen3-32B 124K Long Context (v0.3.0 Kernel 3B NVFP4 KV vs Stock BF16 / FP8 / XQA)
+    q32_v03_rec = load_json("v03/longctx_models/qwen3_32b_v03_sglang_nvfp4kv.json")
     q32_v03_124 = float(load_longctx_cell("qwen3_32b_v03_sglang_nvfp4kv.json", 124000)["median_decode_tps"])
     q32_bf16_124 = float(next(r for r in load_json("universal_nvfp4_attn/qwen3_32b_stock_bf16_kv.json")["benchmarks"] if int(r["target_ctx"]) == 65536)["median_per_req_decode_tok_s"])
     q32_fp8_124 = float(next(r for r in load_json("universal_nvfp4_attn/qwen3_32b_stock_auto_fp8_kv.json")["benchmarks"] if int(r["target_ctx"]) == 65536)["median_per_req_decode_tok_s"])
     q32_xqa_124 = float(next(r for r in load_json("universal_nvfp4_attn/qwen3_32b_stock_xqa_nvfp4_kv.json")["benchmarks"] if int(r["target_ctx"]) == 65536)["median_per_req_decode_tok_s"])
+    q32_kv_tokens = int(q32_v03_rec["kv_summary"]["max_total_num_tokens"])
     q32_cap = (
-        float(load_json("universal_nvfp4_attn/qwen3_32b_plugin_full_nvfp4_kv.json")["server_info_summary"]["max_total_num_tokens"])
+        float(q32_kv_tokens)
         / float(load_json("universal_nvfp4_attn/qwen3_32b_stock_bf16_kv.json")["server_info_summary"]["max_total_num_tokens"])
     )
 
@@ -662,7 +668,7 @@ def collect_data() -> dict[str, Any]:
                 ("Stock vLLM", tps_233_vllm, "stock", f"{tps_233_vllm:,.0f} tok/s ({ttft_233_vllm:.1f}s)"),
             ],
             "note": (
-                f"NVFP4 KV saves {vram_saved_gib:.1f} GiB VRAM, 3.56x KV cap (1M tok), -15.6% TTFT vs SGLang | "
+                f"NVFP4 KV saves {vram_saved_gib:.1f} GiB VRAM, {fmt_cut(ttft_233_sg, ttft_233_v03)} TTFT (226K vs 233K) | "
                 f"233K NIAH: {niah_233_v03_tps:,.0f} tok/s ({niah_233_v03_ttft:.1f}s, 3/3)"
             ),
         },
@@ -696,7 +702,7 @@ def collect_data() -> dict[str, Any]:
                 ("Stock SGLang BF16 KV", q32_bf16_124, "stock", f"{q32_bf16_124:,.1f} tok/s"),
             ],
             "note": (
-                f"Zero-overlay SGLang plugin | {q32_cap:.2f}x KV capacity (857K tok) | 3/3 NIAH @ 124K | "
+                f"Zero-overlay SGLang plugin | {q32_cap:.2f}x KV capacity ({round(q32_kv_tokens / 1000.0):.0f}K tok) | 3/3 NIAH @ 124K | "
                 "4K decode: 66.0 vs 57.2 BF16 (+15.3%)"
             ),
         },
@@ -719,7 +725,8 @@ def collect_data() -> dict[str, Any]:
 
     # --- Image 4: Multi-Model Gains, 300 W Half-Power Efficiency & SM120a Kernels ---
     p4d = load_json("v03/matrix/phase4d_compiled_summary.json")
-    c3_i4 = load_json("v03/matrix/v03_cascade3_fp8_dflash2_iter4_600w.json")
+    c3_p5 = {s["scenario_id"]: s for s in load_json("v03/phase5/p5_cascade3_fp8_dflash2_600w.json")["scenarios"]}
+    q38_p5 = {s["scenario_id"]: s for s in load_json("v03/phase5/p5_qwen38_27b_nvfp4_600w.json")["scenarios"]}
     q35_dense = load_json("dense_model_matrix/qwen3.5-9b-nvfp4_vllm.json")
     q35_c1 = q35_dense["comparison"]["speedup_by_c"]["1"]
     q35_v_st = float(q35_c1["stock_stream_med_tps"])
@@ -734,23 +741,28 @@ def collect_data() -> dict[str, Any]:
 
     q32_ng = _find_arm("Group A-1b:")["code_edits"]
     q32_vl = _find_arm("Group C:")["coding_fresh"]
-    c3_st = _find_arm("Group B-1a:")["coding_t0"]["stock_tok_s"]
-    c3_v03 = next(s for s in c3_i4["scenarios"] if s["scenario_id"] == "coding_t0")["median_tok_s"]
+    q38_st_64k = float(_find_arm("Group A-2:")["longctx_64k_niah"]["stock_tok_s"])
+    q38_p5_64k = float(q38_p5["longctx_64k_niah"]["median_tok_s"])
+    c3_st_diffs = float(_find_arm("Group B-1a:")["agentic_diffs"]["stock_tok_s"])
+    c3_p5_diffs = float(c3_p5["agentic_diffs"]["median_tok_s"])
+    c3_st_c16 = float(_find_arm("Group B-1a:")["batch_c16"]["stock_tok_s"])
+    c3_p5_c16 = float(c3_p5["batch_c16"]["median_tok_s"])
 
     pct_q32_agspec = (float(q32_ng["v03_tok_s"]) / float(q32_ng["stock_tok_s"]) - 1.0) * 100.0
     pct_q38_nv4 = (q38_v03_nv4_126 / q38_st_ar_126 - 1.0) * 100.0
+    pct_q38_niah64 = (q38_p5_64k / q38_st_64k - 1.0) * 100.0
     pct_q38_vllm126 = (q38_v03_vllm_126 / q38_st_vllm_126 - 1.0) * 100.0
     pct_q32_vllm = (float(q32_vl["v03_tok_s"]) / float(q32_vl["stock_tok_s"]) - 1.0) * 100.0
-    pct_q38_niah64 = (q38_v03_niah_64 / q38_st_niah_64 - 1.0) * 100.0
-    pct_c3_fp8 = (float(c3_v03) / float(c3_st) - 1.0) * 100.0
+    pct_c3_fp8 = (c3_p5_diffs / c3_st_diffs - 1.0) * 100.0
 
-    # 300 W Half-Power Comparisons vs Official Engines (raw JSON verified)
-    t3 = p4c["v03_final_turbo_300w"]
-    k3 = p4c["v03_final_k8_300w"]
-    f_bw_300w = float(t3["F"]["mean_dec_tps"])
-    p1_bw_300w = float(t3["L"]["per_item"]["p1_verbatim_bugfix"]["dec"])
-    c16_300_bw_wall = float(k3["c16"]["batch_wall_s"])
-    c16_300_bw_e2e = float(k3["c16"]["agg_e2e_tps"])
+    # 300 W Half-Power Comparisons vs Official Engines (Phase 5 raw JSON verified)
+    f_bw_300w = float(p5_t3["F"]["mean_decode_tps"])
+    p1_bw_300w = float(next(it["decode_tps"] for it in p5_t3["L"]["runs"] if it["name"] == "p1_verbatim_bugfix"))
+    v03_c16_300 = load_json("v03/phase5/p5_v03_k8_c16_300w.json")["panels"]["c16"]
+    assert v03_c16_300["gpu"]["enforced_limit_w"] == 300.0
+    c16_300_bw_wall = float(v03_c16_300["batch_wall_s"])
+    c16_300_bw_e2e = float(v03_c16_300["total_completion_tokens"]) / c16_300_bw_wall
+    c16_300_prefix_pct = 100.0 * float(v03_c16_300["total_cached_tokens"]) / float(v03_c16_300["total_prompt_tokens"])
     c16_300_sg_e2e, c16_300_sg_wall, _ = recompute_c16_metrics(get_c16_4k_cell("ctl_post_300w.json"))
     c16_300_vl_e2e, c16_300_vl_wall, _ = recompute_c16_metrics(get_c16_4k_cell("shootout_vllm_300w_k16.json"))
     c16_300_trt_e2e, c16_300_trt_wall, _ = recompute_c16_metrics(get_c16_4k_cell("shootout_trtedge_300w.json"))
@@ -778,15 +790,15 @@ def collect_data() -> dict[str, Any]:
             "bars": [
                 ("Qwen3-32B (SG Edits)", pct_q32_agspec, "ours", f"+{pct_q32_agspec:.1f}% (88.1)"),
                 ("Qwen3.8-27B (126K NV4)", pct_q38_nv4, "ours", f"+{pct_q38_nv4:.1f}% (65.3)"),
+                ("Qwen3.8-27B (64K MTP)", pct_q38_niah64, "ours", f"+{pct_q38_niah64:.1f}% ({q38_p5_64k:.1f})"),
                 ("Qwen3.8-27B (vLLM 126K)", pct_q38_vllm126, "ours", f"+{pct_q38_vllm126:.1f}% (30.0)"),
                 ("Qwen3.5-9B (vLLM c=1)", pct_q35_vllm, "ours", f"+{pct_q35_vllm:.1f}% (196.1)"),
                 ("Qwen3-32B (vLLM Fresh)", pct_q32_vllm, "ours", f"+{pct_q32_vllm:.1f}% (66.1)"),
-                ("Qwen3.8-27B (64K MTP)", pct_q38_niah64, "ours", f"+{pct_q38_niah64:.1f}% (145.0)"),
-                ("cascade3-fp8 (SGLang)", pct_c3_fp8, "ours", f"+{pct_c3_fp8:.1f}% (200.2)"),
+                ("cascade3-fp8 (SG Diffs)", pct_c3_fp8, "ours", f"+{pct_c3_fp8:.1f}% ({c3_p5_diffs:.1f})"),
             ],
             "note": (
-                f"Strict same-engine deltas | Qwen3-32B vLLM TTFT -29.3% | Qwen3.8 vLLM 4K {fmt_pct(q38_v03_vllm_4, q38_st_vllm_4)} | "
-                "cascade3-fp8 TTFT -27.4%"
+                f"Strict same-engine deltas | Qwen3-32B vLLM TTFT -29.4% | cascade3-fp8 c=16: "
+                f"{c3_p5_c16:.1f} vs {c3_st_c16:.1f} ({fmt_pct(c3_p5_c16, c3_st_c16)}) | 0 boot warnings"
             ),
         },
         {
@@ -803,7 +815,7 @@ def collect_data() -> dict[str, Any]:
             ],
             "note": (
                 f"Muse-Glimmer-1.5 fresh code (T=0, 4/4 EOS) | 300 W rewrite: {p1_bw_300w:,.0f} tok/s "
-                f"({fmt_x(p1_bw_300w, p1_meta)} Meta 600 W) | 8/8 bit-exact SHA"
+                f"({fmt_x(p1_bw_300w, p1_meta)} Meta 600 W) | 20/20 bit-exact SHA"
             ),
         },
         {
@@ -819,8 +831,8 @@ def collect_data() -> dict[str, Any]:
                 ("Meta muse-inference", c16_300_meta_e2e, "stock", f"{c16_300_meta_e2e:,.0f} tok/s ({c16_300_meta_wall:.2f}s)"),
             ],
             "note": (
-                f"All 5 engines locked at 300 W enforced | 300 W 45-agent fleet: {float(k3['agents45']['turns_per_min']):.1f} tpm "
-                "(515.6ms warm p90, 83/83 valid tools)"
+                f"All 5 engines locked at 300 W ({c16_300_prefix_pct:.1f}% prefix) | 300 W 45-agent fleet: "
+                f"{float(p5_ag3['summary']['turns_per_min']):.1f} tpm ({ag3_warm_p90:.1f}ms warm p90, 77/77 tools)"
             ),
         },
         {
@@ -837,8 +849,8 @@ def collect_data() -> dict[str, Any]:
                 ("bf16_to_fp4_dyn_quant", sp_dynq, "ours", f"{sp_dynq:.2f}x (79us)"),
             ],
             "note": (
-                "cuBLASLt NVFP4 peak: 1,448 TFLOPS (0 NaNs) | GDN tree verify: cos=1.000000 | "
-                "FP8/INT8 Swap-AB: 865 GB/s @ M=1"
+                "cuBLASLt NVFP4: 1,448 TF | 29K FP8 prefill: 52/52L (99.86% GPU busy) | "
+                "nvfp4_embed_gather: 0.23ms"
             ),
         },
     ]
@@ -1186,8 +1198,8 @@ def main() -> int:
                 "Muse-Glimmer-1.5: blackwell-nvfp4 vs Official Engines",
                 "Custom SM120a NVFP4 kernels + 256K suffix matching + speculative tree vs official engines on 1x RTX PRO 6000",
                 [("sw-ours", "blackwell-nvfp4"), ("sw-stock", "Official Engines")],
-                "cached=0 · --disable-radix-cache · server usage tokens · 600 W enforced · 4/4 EOS on Panel F",
-                "56 AOT ops (cp311-abi3) · raw JSON receipts in repo",
+                "cached=0 (c=16: /flush_cache, 0.4% prefix) · server usage tokens · 600 W enforced · 4/4 EOS on Panel F",
+                "114 native ops (124 total, cp311-abi3) · raw JSON receipts",
             ),
         ),
         (
@@ -1208,7 +1220,7 @@ def main() -> int:
                 "Long-Context Serving Across Popular Models (64K To 233K)",
                 "NVFP4 KV cache (3x-3.56x capacity) + 256K suffix matching + SM120a kernels vs official engines",
                 [("sw-ours", "blackwell-nvfp4"), ("sw-mid", "Stock XQA"), ("sw-stock", "Official Engines"), ("sw-warn", "NGRAM < AR")],
-                "cached=0 · same-engine pairs · 3/3 NIAH @ 64K-233K · bit-exact SHA on all edit bars",
+                "prefix cache off (Muse 233K cached=0) · same-engine pairs · 3/3 NIAH @ 64K-233K · bit-exact SHA on edits",
                 "600 W locked · raw JSON receipts in repo",
             ),
         ),
