@@ -1,0 +1,20 @@
+{
+  "wheel_sha256": "6ba8e03aa2b791b04c08d260e0601fe5ba5777ff91b193fba69e1e259305c189",
+  "wheel_bytes": 6059917,
+  "py312": {
+    "rc": 1,
+    "meta": "PY312_META: 2.15.0+cu134 56 True",
+    "summary_line": "1 failed, 388 passed, 94 skipped",
+    "passed": 388,
+    "skipped": 94,
+    "failed": 1
+  },
+  "py314": {
+    "rc": 0,
+    "meta": "PY314_META: 2.14.0+cu130 56 True",
+    "summary_line": "35 passed, 7 skipped, 1 warning in 3.33s",
+    "passed": 35,
+    "skipped": 7,
+    "failed": 0
+  }
+}

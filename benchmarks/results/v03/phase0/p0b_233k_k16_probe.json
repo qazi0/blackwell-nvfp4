@@ -1,0 +1,23 @@
+{
+  "prefix": "p0b_233k_k16",
+  "mode": "c1_233k",
+  "temperature": 0.0,
+  "wall_s": 41.197,
+  "prof": {
+    "start": "200: Start profiling."
+  },
+  "runs": [
+    {
+      "prompt_tokens": 233111,
+      "cached_tokens": 0,
+      "completion_tokens": 512,
+      "ttft_s": 37.0445,
+      "decode_s": 4.1494,
+      "decode_tps": 123.15,
+      "finish_reason": "length",
+      "content_chars": 1371,
+      "reasoning_chars": 709,
+      "preview": "The repeated blocks are all identical, non-thread-safe copies of:\n\n```python\nclass TelemetryAggregator:\n    def __init__(self, site_id: str, window_s: int = 300):\n        self.site_id = site_id\n      "
+    }
+  ]
+}

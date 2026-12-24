@@ -1,0 +1,23 @@
+{
+  "prefix": "p0b_k16_t1",
+  "mode": "c1_3800",
+  "temperature": 1.0,
+  "wall_s": 5.378,
+  "prof": {
+    "start": "200: Start profiling."
+  },
+  "runs": [
+    {
+      "prompt_tokens": 3842,
+      "cached_tokens": 0,
+      "completion_tokens": 512,
+      "ttft_s": 0.3329,
+      "decode_s": 5.045,
+      "decode_tps": 101.29,
+      "finish_reason": "length",
+      "content_chars": 1663,
+      "reasoning_chars": 539,
+      "preview": "## Review\n\nThe supplied module is repeated $19\\times$ verbatim and contains only:\n\n```python\nclass TelemetryAggregator:\n    def __init__(self, site_id, window_s=300):\n        self.buckets = {}\n    def"
+    }
+  ]
+}

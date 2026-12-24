@@ -1,0 +1,667 @@
+{
+  "prefill_29k_memsets": {
+    "trace": "p4a_v03_29k_prefill-1798081067.0358934-TP-0.trace.json.gz",
+    "total_memset_count": 1988,
+    "total_memset_ms": 106.06,
+    "top_callers": [
+      {
+        "bytes": 654311424,
+        "count": 156,
+        "total_ms": 63.27,
+        "avg_us": 405.6,
+        "prev_kernel": [
+          [
+            "void blackwell_nvfp4::w4a4::sm120_bf16_to_fp4_quant_kernel<true, true>",
+            156
+          ]
+        ],
+        "next_kernel": "cutlass3x_sm120_bstensorop_s16864gemm_block_scaled_ue4m3xe2m1_ue4m3xe2",
+        "cpu_stack_top": [
+          [
+            "blackwell_nvfp4::cublaslt_nvfp4_gemm -> <built-in method cublaslt_nvfp4_gemm of pybind11_builtins.pybind11_detail_function_record_v1_system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1 object at 0x7fa7ed53d990> -> torch/_ops.py(1338): __call__ -> blackwell_nvfp4/ops/cublaslt_nvfp4.py(135): cublaslt_nvfp4_gemm",
+            156
+          ]
+        ]
+      },
+      {
+        "bytes": 337379328,
+        "count": 52,
+        "total_ms": 11.04,
+        "avg_us": 212.2,
+        "prev_kernel": [
+          [
+            "void blackwell_nvfp4::w4a4::sm120_bf16_to_fp4_quant_kernel<true, true>",
+            52
+          ]
+        ],
+        "next_kernel": "cutlass3x_sm120_bstensorop_s16864gemm_block_scaled_ue4m3xe2m1_ue4m3xe2",
+        "cpu_stack_top": [
+          [
+            "blackwell_nvfp4::cublaslt_nvfp4_gemm -> <built-in method cublaslt_nvfp4_gemm of pybind11_builtins.pybind11_detail_function_record_v1_system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1 object at 0x7fa7ed53d990> -> torch/_ops.py(1338): __call__ -> blackwell_nvfp4/ops/cublaslt_nvfp4.py(135): cublaslt_nvfp4_gemm",
+            52
+          ]
+        ]
+      },
+      {
+        "bytes": 142606336,
+        "count": 156,
+        "total_ms": 10.2,
+        "avg_us": 65.4,
+        "prev_kernel": [
+          [
+            "void blackwell_nvfp4::w4a4::sm120_bf16_to_fp4_quant_kernel<true, true>",
+            156
+          ]
+        ],
+        "next_kernel": "cutlass3x_sm120_bstensorop_s16864gemm_block_scaled_ue4m3xe2m1_ue4m3xe2",
+        "cpu_stack_top": [
+          [
+            "blackwell_nvfp4::cublaslt_nvfp4_gemm -> <built-in method cublaslt_nvfp4_gemm of pybind11_builtins.pybind11_detail_function_record_v1_system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1 object at 0x7fa7ed53d990> -> torch/_ops.py(1338): __call__ -> blackwell_nvfp4/ops/cublaslt_nvfp4.py(135): cublaslt_nvfp4_gemm",
+            156
+          ]
+        ]
+      },
+      {
+        "bytes": 109051904,
+        "count": 156,
+        "total_ms": 7.79,
+        "avg_us": 49.9,
+        "prev_kernel": [
+          [
+            "void blackwell_nvfp4::w4a4::sm120_bf16_to_fp4_quant_kernel<true, true>",
+            156
+          ]
+        ],
+        "next_kernel": "cutlass3x_sm120_bstensorop_s16864gemm_block_scaled_ue4m3xe2m1_ue4m3xe2",
+        "cpu_stack_top": [
+          [
+            "blackwell_nvfp4::cublaslt_nvfp4_gemm -> <built-in method cublaslt_nvfp4_gemm of pybind11_builtins.pybind11_detail_function_record_v1_system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1 object at 0x7fa7ed53d990> -> torch/_ops.py(1338): __call__ -> blackwell_nvfp4/ops/cublaslt_nvfp4.py(135): cublaslt_nvfp4_gemm",
+            156
+          ]
+        ]
+      },
+      {
+        "bytes": 109051904,
+        "count": 156,
+        "total_ms": 5.15,
+        "avg_us": 33.0,
+        "prev_kernel": [
+          [
+            "void blackwell_nvfp4::",
+            156
+          ]
+        ],
+        "next_kernel": "nvjet_sm120_ootst_mma_256x128x128_3_64x64x128_tmaAB_alignCD4_bx_vec16_",
+        "cpu_stack_top": [
+          [
+            "blackwell_nvfp4::cublaslt_nvfp4_gemm -> <built-in method cublaslt_nvfp4_gemm of pybind11_builtins.pybind11_detail_function_record_v1_system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1 object at 0x7fa7ed53d990> -> torch/_ops.py(1338): __call__ -> blackwell_nvfp4/ops/cublaslt_nvfp4.py(135): cublaslt_nvfp4_gemm",
+            156
+          ]
+        ]
+      },
+      {
+        "bytes": 67108864,
+        "count": 156,
+        "total_ms": 4.23,
+        "avg_us": 27.1,
+        "prev_kernel": [
+          [
+            "void flashinfer::BatchPrefillWithRaggedKVCacheKernel<flashinfer::Kerne",
+            156
+          ]
+        ],
+        "next_kernel": "void flashinfer::BatchPrefillWithPagedKVCacheKernel<true, flashinfer::",
+        "cpu_stack_top": [
+          [
+            "aten::zero_ -> aten::zeros -> <built-in method zeros of type object at 0x7fab4eb1f2e0> -> flashinfer/prefill.py(6710): run",
+            156
+          ]
+        ]
+      },
+      {
+        "bytes": 73531392,
+        "count": 52,
+        "total_ms": 1.44,
+        "avg_us": 27.7,
+        "prev_kernel": [
+          [
+            "void blackwell_nvfp4::w4a4::sm120_bf16_to_fp4_quant_kernel<true, true>",
+            52
+          ]
+        ],
+        "next_kernel": "cutlass3x_sm120_bstensorop_s16864gemm_block_scaled_ue4m3xe2m1_ue4m3xe2",
+        "cpu_stack_top": [
+          [
+            "blackwell_nvfp4::cublaslt_nvfp4_gemm -> <built-in method cublaslt_nvfp4_gemm of pybind11_builtins.pybind11_detail_function_record_v1_system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1 object at 0x7fa7ed53d990> -> torch/_ops.py(1338): __call__ -> blackwell_nvfp4/ops/cublaslt_nvfp4.py(135): cublaslt_nvfp4_gemm",
+            52
+          ]
+        ]
+      },
+      {
+        "bytes": 56229888,
+        "count": 52,
+        "total_ms": 0.86,
+        "avg_us": 16.6,
+        "prev_kernel": [
+          [
+            "void blackwell_nvfp4::w4a4::sm120_bf16_to_fp4_quant_kernel<true, true>",
+            52
+          ]
+        ],
+        "next_kernel": "cutlass3x_sm120_bstensorop_s16864gemm_block_scaled_ue4m3xe2m1_ue4m3xe2",
+        "cpu_stack_top": [
+          [
+            "blackwell_nvfp4::cublaslt_nvfp4_gemm -> <built-in method cublaslt_nvfp4_gemm of pybind11_builtins.pybind11_detail_function_record_v1_system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1 object at 0x7fa7ed53d990> -> torch/_ops.py(1338): __call__ -> blackwell_nvfp4/ops/cublaslt_nvfp4.py(135): cublaslt_nvfp4_gemm",
+            52
+          ]
+        ]
+      },
+      {
+        "bytes": 56229888,
+        "count": 52,
+        "total_ms": 0.75,
+        "avg_us": 14.4,
+        "prev_kernel": [
+          [
+            "void blackwell_nvfp4::",
+            52
+          ]
+        ],
+        "next_kernel": "Memset ",
+        "cpu_stack_top": [
+          [
+            "blackwell_nvfp4::cublaslt_nvfp4_gemm -> <built-in method cublaslt_nvfp4_gemm of pybind11_builtins.pybind11_detail_function_record_v1_system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1 object at 0x7fa7ed53d990> -> torch/_ops.py(1338): __call__ -> blackwell_nvfp4/ops/cublaslt_nvfp4.py(135): cublaslt_nvfp4_gemm",
+            52
+          ]
+        ]
+      },
+      {
+        "bytes": 34603008,
+        "count": 52,
+        "total_ms": 0.51,
+        "avg_us": 9.9,
+        "prev_kernel": [
+          [
+            "void flashinfer::BatchPrefillWithRaggedKVCacheKernel<flashinfer::Kerne",
+            52
+          ]
+        ],
+        "next_kernel": "void flashinfer::BatchPrefillWithPagedKVCacheKernel<true, flashinfer::",
+        "cpu_stack_top": [
+          [
+            "aten::zero_ -> aten::zeros -> <built-in method zeros of type object at 0x7fab4eb1f2e0> -> flashinfer/prefill.py(6710): run",
+            52
+          ]
+        ]
+      },
+      {
+        "bytes": 4,
+        "count": 420,
+        "total_ms": 0.29,
+        "avg_us": 0.7,
+        "prev_kernel": [
+          [
+            "void at::native::vectorized_elementwise_kernel<4, at::native::AbsFunct",
+            420
+          ]
+        ],
+        "next_kernel": "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<c10::BFloa",
+        "cpu_stack_top": [
+          [
+            "aten::amax -> <built-in method amax of Tensor object at 0x7fa7a8798460> -> blackwell_nvfp4/integrations/sglang/linear_hooks.py(101): compute_dynamic_nvfp4_scales -> blackwell_nvfp4/integrations/sglang/linear_hooks.py(218): run_a16_dynamic_cublaslt_nvfp4",
+            420
+          ]
+        ]
+      },
+      {
+        "bytes": -1,
+        "count": 208,
+        "total_ms": 0.2,
+        "avg_us": 1.0,
+        "prev_kernel": [
+          [
+            "_fused_sigmoid_mul_kernel",
+            208
+          ]
+        ],
+        "next_kernel": "void blackwell_nvfp4::w4a16::sm120_w4a16_swapab_bk128_kernel<2u, 4u, t",
+        "cpu_stack_top": [
+          [
+            "<built-in method replay of pybind11_builtins.pybind11_detail_function_record_v1_system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1 object at 0x7fabacdbf790> -> torch/cuda/graphs.py(705): replay -> python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py(288): replay",
+            208
+          ]
+        ]
+      }
+    ]
+  },
+  "v64_t0_syncs": {
+    "trace": "p4a_v03_v64_t0-1798081031.3022275-TP-0.trace.json.gz",
+    "total_sync_calls": 45,
+    "by_caller": [
+      {
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "count": 30,
+        "total_ms": 0.94,
+        "avg_ms": 0.031,
+        "prev_rt": [
+          [
+            "cudaMemcpyAsync,cudaLaunchKernel",
+            16
+          ],
+          [
+            "cudaMemcpyAsync,cudaEventQuery",
+            14
+          ]
+        ],
+        "next_rt": [
+          [
+            "cudaLaunchKernel,cudaLaunchKernel",
+            15
+          ],
+          [
+            "cudaLaunchKernel,cudaMemcpyAsync",
+            15
+          ]
+        ]
+      },
+      {
+        "cpu_op_stack": "<built-in method synchronize of Stream object at 0x7fa7a8fb1080> | torch/cuda/streams.py(102): synchronize",
+        "count": 15,
+        "total_ms": 150.26,
+        "avg_ms": 10.017,
+        "prev_rt": [
+          [
+            "cudaMemcpyAsync,cudaStreamIsCapturing",
+            15
+          ]
+        ],
+        "next_rt": [
+          [
+            "cudaStreamIsCapturing,cudaEventRecordWithFlags",
+            15
+          ]
+        ]
+      }
+    ],
+    "steady_round_sequence_sample": [
+      {
+        "rel_ms": 0.0,
+        "dur_ms": 0.004,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaLaunchKernel"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaMemcpyAsync"
+        ]
+      },
+      {
+        "rel_ms": 6.17,
+        "dur_ms": 11.049,
+        "cpu_op_stack": "<built-in method synchronize of Stream object at 0x7fa7a8fb1080> | torch/cuda/streams.py(102): synchronize",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaStreamIsCapturing"
+        ],
+        "next_rt": [
+          "cudaStreamIsCapturing",
+          "cudaEventRecordWithFlags"
+        ]
+      },
+      {
+        "rel_ms": 21.49,
+        "dur_ms": 0.055,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaEventQuery"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaLaunchKernel"
+        ]
+      },
+      {
+        "rel_ms": 21.61,
+        "dur_ms": 0.005,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaLaunchKernel"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaMemcpyAsync"
+        ]
+      },
+      {
+        "rel_ms": 27.72,
+        "dur_ms": 11.09,
+        "cpu_op_stack": "<built-in method synchronize of Stream object at 0x7fa7a8fb1080> | torch/cuda/streams.py(102): synchronize",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaStreamIsCapturing"
+        ],
+        "next_rt": [
+          "cudaStreamIsCapturing",
+          "cudaEventRecordWithFlags"
+        ]
+      },
+      {
+        "rel_ms": 43.28,
+        "dur_ms": 0.045,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaEventQuery"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaLaunchKernel"
+        ]
+      },
+      {
+        "rel_ms": 43.38,
+        "dur_ms": 0.005,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaLaunchKernel"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaMemcpyAsync"
+        ]
+      },
+      {
+        "rel_ms": 49.64,
+        "dur_ms": 11.059,
+        "cpu_op_stack": "<built-in method synchronize of Stream object at 0x7fa7a8fb1080> | torch/cuda/streams.py(102): synchronize",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaStreamIsCapturing"
+        ],
+        "next_rt": [
+          "cudaStreamIsCapturing",
+          "cudaEventRecordWithFlags"
+        ]
+      },
+      {
+        "rel_ms": 65.02,
+        "dur_ms": 0.03,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaEventQuery"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaLaunchKernel"
+        ]
+      },
+      {
+        "rel_ms": 65.1,
+        "dur_ms": 0.005,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaLaunchKernel"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaMemcpyAsync"
+        ]
+      },
+      {
+        "rel_ms": 71.9,
+        "dur_ms": 10.47,
+        "cpu_op_stack": "<built-in method synchronize of Stream object at 0x7fa7a8fb1080> | torch/cuda/streams.py(102): synchronize",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaStreamIsCapturing"
+        ],
+        "next_rt": [
+          "cudaStreamIsCapturing",
+          "cudaEventRecordWithFlags"
+        ]
+      },
+      {
+        "rel_ms": 86.65,
+        "dur_ms": 0.028,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaEventQuery"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaLaunchKernel"
+        ]
+      }
+    ]
+  },
+  "v64_t1_syncs": {
+    "trace": "p4a_v03_v64_t1-1798081040.9359732-TP-0.trace.json.gz",
+    "total_sync_calls": 75,
+    "by_caller": [
+      {
+        "cpu_op_stack": "aten::nonzero | aten::index",
+        "count": 30,
+        "total_ms": 206.21,
+        "avg_ms": 6.874,
+        "prev_rt": [
+          [
+            "cudaMemcpyAsync,cudaPeekAtLastError",
+            30
+          ]
+        ],
+        "next_rt": [
+          [
+            "cudaLaunchKernel,cudaPeekAtLastError",
+            30
+          ]
+        ]
+      },
+      {
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "count": 30,
+        "total_ms": 0.17,
+        "avg_ms": 0.006,
+        "prev_rt": [
+          [
+            "cudaMemcpyAsync,cudaLaunchKernel",
+            30
+          ]
+        ],
+        "next_rt": [
+          [
+            "cudaLaunchKernel,cudaLaunchKernel",
+            15
+          ],
+          [
+            "cudaLaunchKernel,cudaMemcpyAsync",
+            15
+          ]
+        ]
+      },
+      {
+        "cpu_op_stack": "<built-in method synchronize of Stream object at 0x7fa7a8fb1080> | torch/cuda/streams.py(102): synchronize",
+        "count": 15,
+        "total_ms": 0.06,
+        "avg_ms": 0.004,
+        "prev_rt": [
+          [
+            "cudaMemcpyAsync,cudaStreamIsCapturing",
+            15
+          ]
+        ],
+        "next_rt": [
+          [
+            "cudaStreamIsCapturing,cudaEventRecordWithFlags",
+            15
+          ]
+        ]
+      }
+    ],
+    "steady_round_sequence_sample": [
+      {
+        "rel_ms": 0.0,
+        "dur_ms": 0.006,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaLaunchKernel"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaMemcpyAsync"
+        ]
+      },
+      {
+        "rel_ms": 3.48,
+        "dur_ms": 13.787,
+        "cpu_op_stack": "aten::nonzero | aten::index",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaPeekAtLastError"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaPeekAtLastError"
+        ]
+      },
+      {
+        "rel_ms": 17.38,
+        "dur_ms": 0.004,
+        "cpu_op_stack": "aten::nonzero | aten::index",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaPeekAtLastError"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaPeekAtLastError"
+        ]
+      },
+      {
+        "rel_ms": 20.3,
+        "dur_ms": 0.004,
+        "cpu_op_stack": "<built-in method synchronize of Stream object at 0x7fa7a8fb1080> | torch/cuda/streams.py(102): synchronize",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaStreamIsCapturing"
+        ],
+        "next_rt": [
+          "cudaStreamIsCapturing",
+          "cudaEventRecordWithFlags"
+        ]
+      },
+      {
+        "rel_ms": 24.61,
+        "dur_ms": 0.005,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaLaunchKernel"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaLaunchKernel"
+        ]
+      },
+      {
+        "rel_ms": 24.67,
+        "dur_ms": 0.004,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaLaunchKernel"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaMemcpyAsync"
+        ]
+      },
+      {
+        "rel_ms": 28.1,
+        "dur_ms": 13.796,
+        "cpu_op_stack": "aten::nonzero | aten::index",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaPeekAtLastError"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaPeekAtLastError"
+        ]
+      },
+      {
+        "rel_ms": 42.01,
+        "dur_ms": 0.006,
+        "cpu_op_stack": "aten::nonzero | aten::index",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaPeekAtLastError"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaPeekAtLastError"
+        ]
+      },
+      {
+        "rel_ms": 44.96,
+        "dur_ms": 0.004,
+        "cpu_op_stack": "<built-in method synchronize of Stream object at 0x7fa7a8fb1080> | torch/cuda/streams.py(102): synchronize",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaStreamIsCapturing"
+        ],
+        "next_rt": [
+          "cudaStreamIsCapturing",
+          "cudaEventRecordWithFlags"
+        ]
+      },
+      {
+        "rel_ms": 49.24,
+        "dur_ms": 0.007,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaLaunchKernel"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaLaunchKernel"
+        ]
+      },
+      {
+        "rel_ms": 49.31,
+        "dur_ms": 0.005,
+        "cpu_op_stack": "aten::_local_scalar_dense | aten::item",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaLaunchKernel"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaMemcpyAsync"
+        ]
+      },
+      {
+        "rel_ms": 52.76,
+        "dur_ms": 13.8,
+        "cpu_op_stack": "aten::nonzero | aten::index",
+        "prev_rt": [
+          "cudaMemcpyAsync",
+          "cudaPeekAtLastError"
+        ],
+        "next_rt": [
+          "cudaLaunchKernel",
+          "cudaPeekAtLastError"
+        ]
+      }
+    ]
+  }
+}

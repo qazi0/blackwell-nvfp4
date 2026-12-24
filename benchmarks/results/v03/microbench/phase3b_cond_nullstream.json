@@ -1,0 +1,11 @@
+{
+  "null_stream_single_body_pass": true,
+  "null_stream_switch_4branch_pass": true,
+  "pass": true,
+  "switch_hits": [
+    1,
+    1,
+    1,
+    1
+  ]
+}

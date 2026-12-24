@@ -591,12 +591,12 @@ def test_input_validation_and_empty_batch():
     bt1 = torch.arange(4, dtype=torch.int32, device=dev).unsqueeze(0)
     sl1 = torch.tensor([128], dtype=torch.int32, device=dev)
     short_mask = torch.ones((1, 32, 1), dtype=torch.uint16, device=dev)
-    with pytest.raises(RuntimeError, match="custom_mask words_per_row"):
+    with pytest.raises((RuntimeError, ValueError), match="custom_mask words_per_row"):
         nvfp4_nope_attn(
             q32, kv, bt1, sl1, kv_cache_sf=sf, q_len_per_req=32,
             kv_layout=kv_layout, bmm1_scale=sm_scale, custom_mask=short_mask,
         )
-    with pytest.raises(RuntimeError, match="custom_mask words_per_row"):
+    with pytest.raises((RuntimeError, ValueError), match="custom_mask words_per_row"):
         bf16_swa_attn(
             q32, (k_bf16, v_bf16), bt1, sl1, q_len_per_req=32,
             window_left=2047, kv_layout="HND", bmm1_scale=sm_scale, custom_mask=short_mask,

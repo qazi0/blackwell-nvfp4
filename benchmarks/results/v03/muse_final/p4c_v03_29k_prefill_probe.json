@@ -1,0 +1,17 @@
+{
+  "prefix": "p4c_v03_29k_prefill",
+  "start_status": "200: Start profiling.",
+  "wall_s": 30.4783,
+  "run": {
+    "prompt_tokens": 28928,
+    "cached_tokens": 0,
+    "completion_tokens": 98,
+    "ttft_s": 2.5688,
+    "decode_s": 27.909,
+    "decode_tps": 3.48,
+    "finish_reason": "stop",
+    "content_chars": 83,
+    "reasoning_chars": 145,
+    "preview": "VAULT_CODE_1 = KESTREL-9041, VAULT_CODE_2 = COBALT-3827, VAULT_CODE_3 = HELIOS-6154"
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "wheel_file": "/opt/sglang/lib/python3.12/site-packages/blackwell_nvfp4/__init__.py",
+  "tests": {
+    "prewarm_shapes": {
+      "first_ret": 5,
+      "second_ret": 5,
+      "elapsed_ms": 682.09,
+      "pass": true
+    },
+    "cublaslt_nan_clean_and_perf": {
+      "128x128x128": {
+        "nan_count": 0,
+        "inf_count": 0,
+        "median_us": 8.19,
+        "tflops": 0.5,
+        "pass": true
+      },
+      "64x202048x6656": {
+        "nan_count": 0,
+        "inf_count": 0,
+        "median_us": 598.02,
+        "tflops": 287.8,
+        "pass": true
+      },
+      "8192x39936x6656": {
+        "nan_count": 0,
+        "inf_count": 0,
+        "median_us": 3060.74,
+        "tflops": 1422.9,
+        "pass": true
+      }
+    },
+    "bf16_to_fp4_dynamic_quant": {
+      "M=4096_K=6656": {
+        "cos_gemm_vs_ref": 0.9999999,
+        "alpha_rel_err": 0.0,
+        "dyn_quant_us": 78.82,
+        "ref_amax_plus_quant_us": 126.91,
+        "speedup": 1.61,
+        "pass": true
+      },
+      "M=8192_K=6656": {
+        "cos_gemm_vs_ref": 0.9998788,
+        "alpha_rel_err": 0.0,
+        "dyn_quant_us": 202.75,
+        "ref_amax_plus_quant_us": 312.32,
+        "speedup": 1.54,
+        "pass": true
+      },
+      "nan_propagation_ok": true
+    },
+    "fused_add_rmsnorm_fp4_quant_M8192": {
+      "cos_residual": 1.0,
+      "cos_gemm_vs_ref": 0.9993266,
+      "fused_us": 260.1,
+      "unfused_us": 1968.13,
+      "speedup": 7.57,
+      "pass": true
+    }
+  }
+}

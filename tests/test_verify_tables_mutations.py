@@ -19,6 +19,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 ORIG_RES_DIR = REPO_ROOT / "benchmarks" / "results"
 ORIG_README = REPO_ROOT / "README.md"
 VERIFIER_PATH = REPO_ROOT / "scripts" / "verify_tables.py"
+if not (VERIFIER_PATH.is_file() and ORIG_README.is_file() and ORIG_RES_DIR.is_dir()):
+    pytest.skip(
+        "repo scripts/README/results unavailable in clean-wheel test",
+        allow_module_level=True,
+    )
 
 
 def _load_verifier():

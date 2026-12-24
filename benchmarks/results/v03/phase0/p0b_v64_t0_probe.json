@@ -1,0 +1,23 @@
+{
+  "prefix": "p0b_v64_t0",
+  "mode": "c1_3800",
+  "temperature": 0.0,
+  "wall_s": 4.916,
+  "prof": {
+    "start": "200: Start profiling."
+  },
+  "runs": [
+    {
+      "prompt_tokens": 3842,
+      "cached_tokens": 0,
+      "completion_tokens": 512,
+      "ttft_s": 0.3221,
+      "decode_s": 4.5941,
+      "decode_tps": 111.23,
+      "finish_reason": "length",
+      "content_chars": 1664,
+      "reasoning_chars": 773,
+      "preview": "```python\n\"\"\"\nThread-safe bounded ring buffer with flush-on-timeout.\n\nPreserves the existing TelemetryAggregator behaviour, made thread-safe,\nand adds BoundedRingBuffer.\n\nSemantics\n---------\n* Fixed c"
+    }
+  ]
+}

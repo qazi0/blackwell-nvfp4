@@ -1,0 +1,236 @@
+{
+  "schema_version": "v0.3-longctx-models-1",
+  "timestamp_utc": "2026-12-24T10:10:58Z",
+  "model": "qwen3-32b-nvfp4",
+  "arm": "qwen3_32b_v03_sglang_nvfp4kv_agspec",
+  "engine": "sglang",
+  "disable_thinking": true,
+  "gpu_before": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "power_draw_w": 117.65,
+    "power_limit_w": 600.0,
+    "enforced_power_limit_w": 600.0,
+    "pl_ok": true,
+    "mem_used_mib": 81824.0,
+    "mem_total_mib": 97887.0,
+    "sm_clock_mhz": 2310.0,
+    "temp_c": 44.82
+  },
+  "kv_summary": {
+    "kv_cache_dtype": "nvfp4",
+    "max_total_num_tokens": 717888,
+    "context_length": 131072,
+    "speculative_algorithm": "NGRAM",
+    "attention_backend": "flashinfer",
+    "decode_attention_backend": "trtllm_mha"
+  },
+  "toks_per_block": 202.0,
+  "toks_per_line": 33.0,
+  "decode_cells": [
+    {
+      "target_ctx": 4096,
+      "repeats": 2,
+      "median_prompt_tokens": 3922,
+      "median_ttft_s": 0.3144,
+      "median_prefill_tps": 12477.0,
+      "median_decode_tps": 320.4,
+      "weighted_decode_tps": 300.83,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "prompt_tokens": 3922,
+          "cached_tokens": null,
+          "cached_tokens_reported": false,
+          "completion_tokens": 256,
+          "chunks": 63,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 0.3117,
+          "decode_s": 1.0572,
+          "wall_s": 1.3689,
+          "prefill_tps": 12582.3,
+          "decode_tps": 241.2,
+          "e2e_tps": 187.01,
+          "content_sha256": "4355453da2a01342f8276e09d3fcaf9f56f183dddfb8961574f81386ba2ba205",
+          "full_sha256": "4355453da2a01342f8276e09d3fcaf9f56f183dddfb8961574f81386ba2ba205",
+          "content_preview": "# Thread-Safe Bounded Ring Buffer with Flush-on-Timeout Implementation\n\n). \n\nBelow is a complete Python module implementing! This implementation includes:\n\n1. A thread-safe `TelemetryAggregator , with 2000) for storing telemetry data.\n2\n\n).**Bounded).*********************************************************************",
+          "repeat": 0,
+          "flush": {
+            "ok": true,
+            "endpoint": "/flush_cache",
+            "status": 200,
+            "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+          }
+        },
+        {
+          "prompt_tokens": 3923,
+          "cached_tokens": null,
+          "cached_tokens_reported": false,
+          "completion_tokens": 256,
+          "chunks": 38,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 0.3171,
+          "decode_s": 0.6381,
+          "wall_s": 0.9552,
+          "prefill_tps": 12371.7,
+          "decode_tps": 399.61,
+          "e2e_tps": 268.0,
+          "content_sha256": "efbe0099afec58755ef4f39f1d87e055a57c0b09aff51d19f2a24808edf5103e",
+          "full_sha256": "efbe0099afec58755ef4f39f1d87e055a57c0b09aff51d19f2a24808edf5103e",
+          "content_preview": "# Lock-Free Sliding-Window Percentile Estimator with Snapshot Isolation\n\n). \n\nTo implement a lock-free sliding\nTo).**1. Design Overview*****************************************************************************************************************************************************************************************",
+          "repeat": 1,
+          "flush": {
+            "ok": true,
+            "endpoint": "/flush_cache",
+            "status": 200,
+            "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+          }
+        }
+      ]
+    },
+    {
+      "target_ctx": 124000,
+      "repeats": 2,
+      "median_prompt_tokens": 123713,
+      "median_ttft_s": 59.246,
+      "median_prefill_tps": 2088.9,
+      "median_decode_tps": 14.37,
+      "weighted_decode_tps": 14.35,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "prompt_tokens": 123712,
+          "cached_tokens": null,
+          "cached_tokens_reported": false,
+          "completion_tokens": 256,
+          "chunks": 244,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 58.056,
+          "decode_s": 17.1213,
+          "wall_s": 75.1773,
+          "prefill_tps": 2130.9,
+          "decode_tps": 14.89,
+          "e2e_tps": 3.41,
+          "content_sha256": "f5c747386b49aacc1ee957cc44f3abf7ec3eb0675efb24a6896c56ed4f419437",
+          "full_sha256": "f5c747386b49aacc1ee957cc44f3abf7ec3eb0675efb24a6896c56ed4f419437",
+          "content_preview": "# Thread-Safe Telemetry Aggregator with Bounded Ring Buffer\n\n  # LONGCTXy\n\ny\n\nimport threading\nimport is a critical component for ensuring thread safety in the Te\n\n time series data aggregation. The implementation will use threading  *threading.Lock* for go guard access to shared resources and implement ayy\n do not use",
+          "repeat": 0,
+          "flush": {
+            "ok": true,
+            "endpoint": "/flush_cache",
+            "status": 200,
+            "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+          }
+        },
+        {
+          "prompt_tokens": 123714,
+          "cached_tokens": null,
+          "cached_tokens_reported": false,
+          "completion_tokens": 256,
+          "chunks": 240,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 60.436,
+          "decode_s": 18.4082,
+          "wall_s": 78.8441,
+          "prefill_tps": 2047.0,
+          "decode_tps": 13.85,
+          "e2e_tps": 3.25,
+          "content_sha256": "db515df1c9b1fb3a95e5ff4d483383cd8246069a4e9d9e28c2ca5afffefc3c8c",
+          "full_sha256": "db515df1c9b1fb3a95e5ff4d483383cd8246069a4e9d9e28c2ca5afffefc3c8c",
+          "content_preview": "# Understanding the Codebase\n\n is a Python class that implements a do not see any issues with the 599 ACROSS  do style, but the  left to implement a is a Python \ufffd\n\n * * * * AC kind of * * then the left  (device_id then left is is do is a left   do 30 not is *  do not  is not    p9  AC 99)\u4f01\u4e1a\n\n    * * * is    do  { *y,  ",
+          "repeat": 1,
+          "flush": {
+            "ok": true,
+            "endpoint": "/flush_cache",
+            "status": 200,
+            "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+          }
+        }
+      ]
+    }
+  ],
+  "niah_cells": [
+    {
+      "prompt_tokens": 123683,
+      "cached_tokens": null,
+      "cached_tokens_reported": false,
+      "completion_tokens": 256,
+      "chunks": 200,
+      "finish_reason": "length",
+      "eos_reached": false,
+      "ttft_s": 61.1019,
+      "decode_s": 16.6168,
+      "wall_s": 77.7187,
+      "prefill_tps": 2024.2,
+      "decode_tps": 15.35,
+      "e2e_tps": 3.29,
+      "content_sha256": "1dab1b4e92ac620aaf1739b4972cf852a6e1632721cf7014292563933ebd2f73",
+      "full_sha256": "1dab1b4e92ac620aaf1739b4972cf852a6e1632721cf7014292563933ebd2f73",
+      "content_preview": "**Extracted Values:**\n\n- **VAULT_CODEi\n\ns:d\n\nd: KESTRELsn-t:d, 1B5ot\n-dddsd,max:t: COBdddddotsds\nisd:d: otling\n\ndpi\n\ntddddpie\n\nddsototpitdsnotdot\nidddddotlling\n\ndddddnd:dn:n: HELIOS-tsdddnnd,d:-ds:llddsnnnnddsdsdtd:dd: inddsdsdsdsdddddsnnnnddsndn:nn: HELsnnnndns:nd:ndddnnlltdnddnpidddsnntsnddsdsnnnnnotsnns:inddddddddss",
+      "target_ctx": 124000,
+      "flush": {
+        "ok": true,
+        "endpoint": "/flush_cache",
+        "status": 200,
+        "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+      },
+      "needles_expected": [
+        "KESTREL-1B5C",
+        "COBALT-82DD",
+        "HELIOS-0AA7"
+      ],
+      "needles_found": {
+        "KESTREL-1B5C": false,
+        "COBALT-82DD": false,
+        "HELIOS-0AA7": false
+      },
+      "needles_score": "0/3",
+      "niah_passed": false
+    }
+  ],
+  "edit_cells": [
+    {
+      "prompt_tokens": 121391,
+      "cached_tokens": null,
+      "cached_tokens_reported": false,
+      "completion_tokens": 1024,
+      "chunks": 614,
+      "finish_reason": "length",
+      "eos_reached": false,
+      "ttft_s": 58.8622,
+      "decode_s": 80.5862,
+      "wall_s": 139.4483,
+      "prefill_tps": 2062.3,
+      "decode_tps": 12.69,
+      "e2e_tps": 7.34,
+      "content_sha256": "265c78095601485ea577a312794dc1c8707b0bc5ffacffafa00cc496fda27f16",
+      "full_sha256": "265c78095601485ea577a312794dc1c8707b0bc5ffacffafa00cc496fda27f16",
+      "content_preview": "```python\nclass Te\ufffd\n\n times the number of duplicates. The `Telemetryi\n\ny\n\ufffd\n\n\ufffd\n\nclass\ufffd\ufffd\n\nn\n\nclass\ufffd\ufffd\ufffd\n\nn\n\nn\n\ns\n\n# TARGET FILEsn\ufffd\ufffd o\n\ufffd\u5927\u81e3\n\u5927\u81e3\n\nnnn\ufffd\ufffd\ufffd \\ni timesn\ufffd\ufffd \\nnn\ufffd\ufffd\ufffd\ufffdn\n\nclassi time to fix the\ufffdi times\ufffd\ufffd\ufffd\n\ns\ufffdin\ufffdn\n\n\ufffd \\y\ufffdy\n\niy\ufffd\n\nyn\ufffdin\ufffdni\n\ny o\ufffd\ufffd \\\ufffd\n\nnin\n\n#nni\n\nyn\n\ni\n\nclassyn\ufffd\ufffdn\ufffd\n\nnn\ufffd\n\n\ufffd\n\n\ufffd\ufffd\n\nclassot to\ufffd\ufffd\ufffd\n\nyns\ufffd\ufffd\ufffd\ufffd\ufffdeor\n\ny\ufffd\ny",
+      "target_ctx": 122000,
+      "flush": {
+        "ok": true,
+        "endpoint": "/flush_cache",
+        "status": 200,
+        "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+      },
+      "fix1_ok": false,
+      "fix2_ok": false,
+      "edit_passed": false
+    }
+  ],
+  "gpu_after": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "power_draw_w": 505.96,
+    "power_limit_w": 600.0,
+    "enforced_power_limit_w": 600.0,
+    "pl_ok": true,
+    "mem_used_mib": 84634.0,
+    "mem_total_mib": 97887.0,
+    "sm_clock_mhz": 2422.0,
+    "temp_c": 81.54
+  },
+  "pl_ok": true
+}

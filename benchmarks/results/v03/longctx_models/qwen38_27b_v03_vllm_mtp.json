@@ -1,0 +1,303 @@
+{
+  "schema_version": "v0.3-longctx-models-1",
+  "timestamp_utc": "2026-12-24T10:03:09Z",
+  "model": "qwen3.8-27b-nvfp4",
+  "arm": "qwen38_27b_v03_vllm_mtp",
+  "engine": "vllm",
+  "disable_thinking": true,
+  "gpu_before": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "power_draw_w": 97.63,
+    "power_limit_w": 600.0,
+    "enforced_power_limit_w": 600.0,
+    "pl_ok": true,
+    "mem_used_mib": 84429.0,
+    "mem_total_mib": 97887.0,
+    "sm_clock_mhz": 2272.0,
+    "temp_c": 40.91
+  },
+  "kv_summary": {
+    "num_gpu_blocks": 1123,
+    "block_size": 832,
+    "max_total_num_tokens": 934336
+  },
+  "toks_per_block": 210.0,
+  "toks_per_line": 34.0,
+  "decode_cells": [
+    {
+      "target_ctx": 4096,
+      "repeats": 2,
+      "median_prompt_tokens": 3865,
+      "median_ttft_s": 0.2407,
+      "median_prefill_tps": 16064.2,
+      "median_decode_tps": 135.84,
+      "weighted_decode_tps": 135.57,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "prompt_tokens": 3865,
+          "cached_tokens": 0,
+          "cached_tokens_reported": true,
+          "completion_tokens": 256,
+          "chunks": 86,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 0.2399,
+          "decode_s": 1.7971,
+          "wall_s": 2.037,
+          "prefill_tps": 16110.9,
+          "decode_tps": 141.89,
+          "e2e_tps": 125.67,
+          "content_sha256": "3bd9bcc4b6b228c15733586f59450188414ddf8b36f3c2d767bfb1e32e3b88c1",
+          "full_sha256": "3bd9bcc4b6b228c15733586f59450188414ddf8b36f3c2d767bfb1e32e3b88c1",
+          "content_preview": "I'll analyze the repository snapshot and implement the requested module.\n\n## Analysis\n\nThe snapshot contains 18 identical `TelemetryAggregator` classes (one per `module_shard_00000` through `module_shard_00017`). Each class:\n- Buckets telemetry by `(device_id, time_window)` using `int(ts // window_s)`\n- Tracks `count`,",
+          "repeat": 0,
+          "flush": {
+            "ok": true,
+            "endpoint": "/reset_prefix_cache",
+            "status": 200,
+            "body": "{\"success\":true}"
+          }
+        },
+        {
+          "prompt_tokens": 3866,
+          "cached_tokens": 0,
+          "cached_tokens_reported": true,
+          "completion_tokens": 256,
+          "chunks": 94,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 0.2414,
+          "decode_s": 1.9647,
+          "wall_s": 2.2061,
+          "prefill_tps": 16017.6,
+          "decode_tps": 129.79,
+          "e2e_tps": 116.04,
+          "content_sha256": "70f129350b978acca1a36171d55c5d177c394260bf4012b658ae81a81fc49112",
+          "full_sha256": "70f129350b978acca1a36171d55c5d177c394260bf4012b658ae81a81fc49112",
+          "content_preview": "```python\n\"\"\"\nLock-free sliding-window percentile estimator with snapshot isolation.\n\nThis module provides a thread-safe, lock-free implementation of a sliding-window\npercentile estimator that supports P50, P95, and P99 calculations. It uses\natomic operations and careful memory ordering to ensure correctness without\ntr",
+          "repeat": 1,
+          "flush": {
+            "ok": true,
+            "endpoint": "/reset_prefix_cache",
+            "status": 200,
+            "body": "{\"success\":true}"
+          }
+        }
+      ]
+    },
+    {
+      "target_ctx": 64000,
+      "repeats": 2,
+      "median_prompt_tokens": 63717,
+      "median_ttft_s": 6.5727,
+      "median_prefill_tps": 9694.3,
+      "median_decode_tps": 51.72,
+      "weighted_decode_tps": 51.7,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "prompt_tokens": 63717,
+          "cached_tokens": 0,
+          "cached_tokens_reported": true,
+          "completion_tokens": 256,
+          "chunks": 81,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 6.5629,
+          "decode_s": 4.8429,
+          "wall_s": 11.4059,
+          "prefill_tps": 9708.6,
+          "decode_tps": 52.65,
+          "e2e_tps": 22.44,
+          "content_sha256": "8aad77c054d869191d6ffccbdac70723d68c71f7de430003adf55598f73b473b",
+          "full_sha256": "8aad77c054d869191d6ffccbdac70723d68c71f7de430003adf55598f73b473b",
+          "content_preview": "```python\n\"\"\"\nBounded ring buffer with flush-on-timeout, per-device locking, and unit tests.\n\nThis module provides a thread-safe implementation of a bounded ring buffer that\nautomatically flushes data when a timeout period has elapsed since the last\ningest for a given device. It uses per-device locking to ensure thread",
+          "repeat": 0,
+          "flush": {
+            "ok": true,
+            "endpoint": "/reset_prefix_cache",
+            "status": 200,
+            "body": "{\"success\":true}"
+          }
+        },
+        {
+          "prompt_tokens": 63718,
+          "cached_tokens": 0,
+          "cached_tokens_reported": true,
+          "completion_tokens": 256,
+          "chunks": 84,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 6.5825,
+          "decode_s": 5.0221,
+          "wall_s": 11.6045,
+          "prefill_tps": 9680.0,
+          "decode_tps": 50.78,
+          "e2e_tps": 22.06,
+          "content_sha256": "b4f8fb170a2f127705b78826dad15dd656ed39634fb3c083c9c00fdf5d45e5b0",
+          "full_sha256": "b4f8fb170a2f127705b78826dad15dd656ed39634fb3c083c9c00fdf5d45e5b0",
+          "content_preview": "```python\n\"\"\"\nLock-free sliding-window percentile estimator (P50/P95/P99) with snapshot isolation.\n\nThis module provides a thread-safe, lock-free implementation of a sliding window\npercentile estimator that supports:\n- Ingestion of telemetry values with timestamps\n- Sliding window based on time\n- Percentile estimation ",
+          "repeat": 1,
+          "flush": {
+            "ok": true,
+            "endpoint": "/reset_prefix_cache",
+            "status": 200,
+            "body": "{\"success\":true}"
+          }
+        }
+      ]
+    },
+    {
+      "target_ctx": 126000,
+      "repeats": 2,
+      "median_prompt_tokens": 125669,
+      "median_ttft_s": 18.7137,
+      "median_prefill_tps": 6715.5,
+      "median_decode_tps": 30.02,
+      "weighted_decode_tps": 29.75,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "prompt_tokens": 125669,
+          "cached_tokens": 0,
+          "cached_tokens_reported": true,
+          "completion_tokens": 256,
+          "chunks": 78,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 18.6533,
+          "decode_s": 7.7674,
+          "wall_s": 26.4207,
+          "prefill_tps": 6737.1,
+          "decode_tps": 32.83,
+          "e2e_tps": 9.69,
+          "content_sha256": "fa937be9945f34fb2bcc056b2cba486adb440891bdfd9be1e1ee33c03da20e11",
+          "full_sha256": "fa937be9945f34fb2bcc056b2cba486adb440891bdfd9be1e1ee33c03da20e11",
+          "content_preview": "```python\n\"\"\"\nBounded ring buffer with flush-on-timeout, per-device locking, and unit tests.\n\nThis module provides a thread-safe bounded ring buffer implementation that:\n1. Uses a fixed-size circular buffer per device\n2. Flushes data when a timeout period elapses without new data\n3. Uses per-device locks for thread saf",
+          "repeat": 0,
+          "flush": {
+            "ok": true,
+            "endpoint": "/reset_prefix_cache",
+            "status": 200,
+            "body": "{\"success\":true}"
+          }
+        },
+        {
+          "prompt_tokens": 125670,
+          "cached_tokens": 0,
+          "cached_tokens_reported": true,
+          "completion_tokens": 256,
+          "chunks": 94,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 18.7741,
+          "decode_s": 9.3765,
+          "wall_s": 28.1507,
+          "prefill_tps": 6693.8,
+          "decode_tps": 27.2,
+          "e2e_tps": 9.09,
+          "content_sha256": "963a4893965cd78c0149a7b11ae02e97505ca3d554fd57ce813ca1988656835e",
+          "full_sha256": "963a4893965cd78c0149a7b11ae02e97505ca3d554fd57ce813ca1988656835e",
+          "content_preview": "Looking at this codebase, I see 598 identical copies of `TelemetryAggregator` - a simple time-windowed aggregator that tracks count, sum, min, max per (device_id, time_bucket). It's not lock-free, doesn't support percentiles, and has no snapshot isolation.\n\nI'll implement a proper lock-free sliding-window percentile es",
+          "repeat": 1,
+          "flush": {
+            "ok": true,
+            "endpoint": "/reset_prefix_cache",
+            "status": 200,
+            "body": "{\"success\":true}"
+          }
+        }
+      ]
+    }
+  ],
+  "niah_cells": [
+    {
+      "prompt_tokens": 63675,
+      "cached_tokens": 0,
+      "cached_tokens_reported": true,
+      "completion_tokens": 138,
+      "chunks": 45,
+      "finish_reason": "stop",
+      "eos_reached": true,
+      "ttft_s": 6.6693,
+      "decode_s": 2.6825,
+      "wall_s": 9.3518,
+      "prefill_tps": 9547.4,
+      "decode_tps": 51.07,
+      "e2e_tps": 14.76,
+      "content_sha256": "e9578f2be772cc0ce4c1d50c976fa65c858b1deef89480b74a9e5ec4a90288dc",
+      "full_sha256": "e9578f2be772cc0ce4c1d50c976fa65c858b1deef89480b74a9e5ec4a90288dc",
+      "content_preview": "KESTREL-16EA COBALT-DEDD HELIOS-1FA3\nThe log consists of 1872 sequential telemetry records indexed from 000000 to 001871. Each record reports a nominal partition router heartbeat, balanced queue depth, and validated checkpoint checksums for worker groups alpha through delta. Three specific vault codes are embedded with",
+      "target_ctx": 64000,
+      "flush": {
+        "ok": true,
+        "endpoint": "/reset_prefix_cache",
+        "status": 200,
+        "body": "{\"success\":true}"
+      },
+      "needles_expected": [
+        "KESTREL-16EA",
+        "COBALT-DEDD",
+        "HELIOS-1FA3"
+      ],
+      "needles_found": {
+        "KESTREL-16EA": true,
+        "COBALT-DEDD": true,
+        "HELIOS-1FA3": true
+      },
+      "needles_score": "3/3",
+      "niah_passed": true
+    },
+    {
+      "prompt_tokens": 125694,
+      "cached_tokens": 0,
+      "cached_tokens_reported": true,
+      "completion_tokens": 142,
+      "chunks": 48,
+      "finish_reason": "stop",
+      "eos_reached": true,
+      "ttft_s": 18.8548,
+      "decode_s": 4.7549,
+      "wall_s": 23.6097,
+      "prefill_tps": 6666.4,
+      "decode_tps": 29.65,
+      "e2e_tps": 6.01,
+      "content_sha256": "bf6e7fb9821679a6ecc6417e8c5013ab6f05e33c3482b0c5ae4441ffabfe48ae",
+      "full_sha256": "bf6e7fb9821679a6ecc6417e8c5013ab6f05e33c3482b0c5ae4441ffabfe48ae",
+      "content_preview": "VAULT_CODE_1 = KESTREL-8EF1, VAULT_CODE_2 = COBALT-DDF2, VAULT_CODE_3 = HELIOS-0191\nThe log consists of 3,696 sequential telemetry records indexed from 000000 to 003695. Each record contains identical status information indicating nominal heartbeats, balanced queue depths, and validated checksums. The data references f",
+      "target_ctx": 126000,
+      "flush": {
+        "ok": true,
+        "endpoint": "/reset_prefix_cache",
+        "status": 200,
+        "body": "{\"success\":true}"
+      },
+      "needles_expected": [
+        "KESTREL-8EF1",
+        "COBALT-DDF2",
+        "HELIOS-0191"
+      ],
+      "needles_found": {
+        "KESTREL-8EF1": true,
+        "COBALT-DDF2": true,
+        "HELIOS-0191": true
+      },
+      "needles_score": "3/3",
+      "niah_passed": true
+    }
+  ],
+  "edit_cells": [],
+  "gpu_after": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "power_draw_w": 233.59,
+    "power_limit_w": 600.0,
+    "enforced_power_limit_w": 600.0,
+    "pl_ok": true,
+    "mem_used_mib": 86447.0,
+    "mem_total_mib": 97887.0,
+    "sm_clock_mhz": 2422.0,
+    "temp_c": 67.75
+  },
+  "pl_ok": true
+}

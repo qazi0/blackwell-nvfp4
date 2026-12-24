@@ -38,8 +38,28 @@ def _load_module(name: str, path: Path):
     return mod
 
 
+_OVERLAY_SUFFIX_PATH = OVERLAY_DIR / "muse_suffix_lookup.py"
+_HAS_ENV_SUFFIX_LIB = bool(
+    os.environ.get("BLACKWELL_NVFP4_SUFFIX_LIB")
+    and Path(os.environ["BLACKWELL_NVFP4_SUFFIX_LIB"]).is_file()
+)
+if not _OVERLAY_SUFFIX_PATH.is_file() or (not CPP_SRC.is_file() and not _HAS_ENV_SUFFIX_LIB):
+    try:
+        import pytest as _pytest
+
+        _pytest.skip(
+            "sglang_overlays/python/muse_suffix_lookup.py or csrc/cpu/suffix_matcher.cpp "
+            "unavailable in clean-wheel test",
+            allow_module_level=True,
+        )
+    except ImportError:
+        raise unittest.SkipTest(
+            "sglang_overlays/python/muse_suffix_lookup.py or csrc/cpu/suffix_matcher.cpp unavailable"
+        )
+
+
 muse_suffix_lookup = _load_module(
-    "muse_suffix_lookup", OVERLAY_DIR / "muse_suffix_lookup.py"
+    "muse_suffix_lookup", _OVERLAY_SUFFIX_PATH
 )
 MuseSuffixLookup = muse_suffix_lookup.MuseSuffixLookup
 MODE_NONE = muse_suffix_lookup.MODE_NONE

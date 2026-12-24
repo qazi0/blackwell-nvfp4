@@ -1,0 +1,24 @@
+{
+  "prompt_tokens": 230412,
+  "cached_tokens": 0,
+  "completion_tokens": 127,
+  "ttft_s": 31.8533,
+  "decode_s": 0.3313,
+  "wall_s": 32.1846,
+  "prefill_tps": 7233.5,
+  "decode_tps": 380.34,
+  "finish_reason": "stop",
+  "content": "VAULT_CODE_1 = KESTREL-9041, VAULT_CODE_2 = COBALT-3827, VAULT_CODE_3 = HELIOS-6154",
+  "reasoning": "Need find non-REDACTED codes. Scanning memory: VAULT_CODE_1 = KESTREL-9041 seen. VAULT_CODE_2 = COBALT-3827 seen in segment 4 end. VAULT_CODE_3 = HELIOS-6154 seen segment 8.\n\nProbably those are real ones, others redacted decoys.\n\nOutput one line verbatim list.\n\n",
+  "needles_expected": [
+    "KESTREL-9041",
+    "COBALT-3827",
+    "HELIOS-6154"
+  ],
+  "needles_found": [
+    "KESTREL-9041",
+    "COBALT-3827",
+    "HELIOS-6154"
+  ],
+  "needles_score": "3/3"
+}

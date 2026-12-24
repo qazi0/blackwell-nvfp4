@@ -1,0 +1,134 @@
+{
+  "label": "v03f_mze_b16_600w",
+  "model_id": "muse-glimmer-1.5",
+  "port": 8000,
+  "gpu": 0,
+  "timestamp": "2026-12-24T04:21:41Z",
+  "panels": {
+    "F_stoch": {
+      "mean_decode_tps": 586.99,
+      "median_decode_tps": 603.37,
+      "weighted_decode_tps": 579.91,
+      "median_ttft_s": 0.0686,
+      "max_cached_tokens": 0,
+      "eos_count": 4,
+      "ast_count": 0,
+      "gpu": {
+        "n_samples": 49,
+        "power_mean_w": 392.53,
+        "power_max_w": 426.05,
+        "enforced_limit_w": 600.0,
+        "mem_max_mib": 93220.0,
+        "util_mean_pct": 85.8,
+        "sm_clock_median_mhz": 2377.0,
+        "temp_max_c": 50.5
+      },
+      "runs": [
+        {
+          "prompt_tokens": 273,
+          "cached_tokens": 0,
+          "completion_tokens": 1825,
+          "ttft_s": 0.1506,
+          "decode_s": 3.619,
+          "wall_s": 3.7696,
+          "decode_tps": 504.0,
+          "e2e_tps": 484.13,
+          "prefill_tps": 1812.6,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ast_ok": null,
+          "echo_detected": false,
+          "content_sha256": "07fb1cf5a0dcfcdb3688f5688a677ab5ed3bedf9815c27fb442f58859adc4e96",
+          "full_sha256": "c995f3594afd46397be0695a45842eab6795e337d97dbdf2a27d62631f0a8538",
+          "content_chars": 6212,
+          "reasoning_chars": 764,
+          "preview": "```python\n\"\"\"Self-contained ring buffer and work-stealing deque module.\"\"\"\n\nfrom __future__ import annotations\n\nfrom collections import deque\nfrom threading import Lock\nfrom typing import Any, Iterable, List, Optional, TypeVar\n\nT = TypeVar(",
+          "name": "f1_spsc_deque",
+          "flush": {
+            "ok": true,
+            "status": 200,
+            "endpoint": "/flush_cache"
+          }
+        },
+        {
+          "prompt_tokens": 270,
+          "cached_tokens": 0,
+          "completion_tokens": 1532,
+          "ttft_s": 0.0662,
+          "decode_s": 2.445,
+          "wall_s": 2.5112,
+          "decode_tps": 626.18,
+          "e2e_tps": 610.06,
+          "prefill_tps": 4077.2,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ast_ok": null,
+          "echo_detected": false,
+          "content_sha256": "4a96d07fdfadef8ff579a4fed2eea75712385dad0cf494c589f686b43097ff99",
+          "full_sha256": "d3e9ee5e95d3f1a10469bbe2a2b7eb926e98c3e5eeff0c06111ac1891a129460",
+          "content_chars": 6294,
+          "reasoning_chars": 213,
+          "preview": "```python\n\"\"\"Thread-safe token-bucket rate limiter with per-tenant isolation.\"\"\"\n\nimport threading\nimport time\nfrom typing import Callable, Dict, Optional\n\n\nclass TokenBucket:\n    \"\"\"Token bucket with configurable capacity and refill rate.\n",
+          "name": "f2_token_bucket_limiter",
+          "flush": {
+            "ok": true,
+            "status": 200,
+            "endpoint": "/flush_cache"
+          }
+        },
+        {
+          "prompt_tokens": 304,
+          "cached_tokens": 0,
+          "completion_tokens": 1258,
+          "ttft_s": 0.071,
+          "decode_s": 2.1652,
+          "wall_s": 2.2361,
+          "decode_tps": 580.56,
+          "e2e_tps": 562.58,
+          "prefill_tps": 4282.9,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ast_ok": null,
+          "echo_detected": false,
+          "content_sha256": "2c91513ff32e36c008cdfb1cbdde7849d5c59bf3a1b863389b75cb776a140cbc",
+          "full_sha256": "47f48b317d23c7197aff59c32f0ec4483eb4734ecfefd3345a6fc3bc341318fb",
+          "content_chars": 4877,
+          "reasoning_chars": 342,
+          "preview": "```python\nfrom __future__ import annotations\n\nimport struct\nimport zlib\nfrom dataclasses import dataclass, field\n\nMAGIC = b\"BV\"\nVERSION = 1\nHEADER_SIZE = 8  # magic(2) + version(1) + type(1) + length(4)\nCRC_SIZE = 4\nMAX_PAYLOAD = 16 * 1024 ",
+          "name": "f3_binary_frame_codec",
+          "flush": {
+            "ok": true,
+            "status": 200,
+            "endpoint": "/flush_cache"
+          }
+        },
+        {
+          "prompt_tokens": 289,
+          "cached_tokens": 0,
+          "completion_tokens": 1783,
+          "ttft_s": 0.0561,
+          "decode_s": 2.7966,
+          "wall_s": 2.8527,
+          "decode_tps": 637.2,
+          "e2e_tps": 625.02,
+          "prefill_tps": 5152.4,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ast_ok": null,
+          "echo_detected": false,
+          "content_sha256": "4432e0121a5a2bb1d6a231c3f91a61a1a8dd93389a90a1bcc57cb07a75e85e64",
+          "full_sha256": "9f824bdb29c598e77e4b28ec179c6136987563c426427c68311f40927c1bbfcd",
+          "content_chars": 6483,
+          "reasoning_chars": 175,
+          "preview": "```python\n\"\"\"LRU cache with per-key TTL, O(1) doubly-linked list, injectable clock.\"\"\"\n\nfrom __future__ import annotations\n\nimport time\nfrom typing import Any, Callable, Dict, Optional\n\n\nclass _Node:\n    __slots__ = (\"key\", \"value\", \"expire",
+          "name": "f4_lru_ttl_cache",
+          "flush": {
+            "ok": true,
+            "status": 200,
+            "endpoint": "/flush_cache"
+          }
+        }
+      ]
+    }
+  }
+}

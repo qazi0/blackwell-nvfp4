@@ -1,0 +1,23 @@
+{
+  "prefix": "p0b_v64_t1",
+  "mode": "c1_3800",
+  "temperature": 1.0,
+  "wall_s": 5.554,
+  "prof": {
+    "start": "200: Start profiling."
+  },
+  "runs": [
+    {
+      "prompt_tokens": 3842,
+      "cached_tokens": 0,
+      "completion_tokens": 512,
+      "ttft_s": 0.3402,
+      "decode_s": 5.2138,
+      "decode_tps": 98.01,
+      "finish_reason": "length",
+      "content_chars": 1184,
+      "reasoning_chars": 1237,
+      "preview": "## Review\n\nThe supplied `TelemetryAggregator` is correct for single-threaded use, but:\n\n* `buckets` is mutated without synchronization \u2014 concurrent `ingest()` calls can corrupt counts/sums.\n* There is"
+    }
+  ]
+}

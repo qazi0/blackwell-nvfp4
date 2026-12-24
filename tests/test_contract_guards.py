@@ -36,6 +36,17 @@ PYTHON_SRC = REPO_ROOT / "python"
 OVERLAY_DIR = REPO_ROOT / "sglang_overlays" / "python"
 
 
+def _require_repo_file(path: Path) -> Path:
+    """Skip repo-source-only static checks cleanly when running against an installed wheel."""
+    if not path.is_file():
+        pytest.skip(f"repo source file unavailable in clean-wheel test: {path.name}")
+    return path
+
+
+def _read_repo_text(path: Path) -> str:
+    return _require_repo_file(path).read_text(encoding="utf-8")
+
+
 # ---------------------------------------------------------------------------
 # Lightweight torch stub fallback (used only when real torch is not installed)
 # ---------------------------------------------------------------------------
@@ -222,6 +233,7 @@ def _patched_torch_and_sglang(use_stub_torch: bool = False):
 
 
 def _load_module_from_path(name: str, path: Path) -> types.ModuleType:
+    _require_repo_file(path)
     spec = importlib.util.spec_from_file_location(name, str(path))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -394,7 +406,7 @@ def test_p0_t4a_ffn_and_mlp_reject_undersized_w_sf():
 
 def test_p0_cuda_header_enforces_padded_w_sf_on_all_gemm_entrypoints():
     """All 4 JIT GEMM wrappers in csrc/sm120_nvfp4_swapab.cuh must validate 128-row w_sf capacity."""
-    header_text = (REPO_ROOT / "csrc" / "sm120_nvfp4_swapab.cuh").read_text(encoding="utf-8")
+    header_text = _read_repo_text(REPO_ROOT / "csrc" / "sm120_nvfp4_swapab.cuh")
 
     # Expect padded 128-row w_sf check in:
     #   1. fused_gate_up_swiglu_fp4 (2u * N_OUT)
@@ -476,8 +488,8 @@ def test_p1_safe_load_page_id_edge_cases():
 
 def test_p1_attention_binding_and_kernel_bounds_contract():
     """Verify zero host syncs (.item()) and complete device-side bounds guards across all 6 kernels."""
-    ops_cu = (REPO_ROOT / "csrc" / "bindings" / "nvfp4_attn_ops.cu").read_text(encoding="utf-8")
-    kern_cuh = (REPO_ROOT / "csrc" / "kernels" / "sm120_nvfp4_nope_attn.cuh").read_text(encoding="utf-8")
+    ops_cu = _read_repo_text(REPO_ROOT / "csrc" / "bindings" / "nvfp4_attn_ops.cu")
+    kern_cuh = _read_repo_text(REPO_ROOT / "csrc" / "kernels" / "sm120_nvfp4_nope_attn.cuh")
 
     # Zero host syncs in CUDA binding (CUDA-graph capture safe).
     assert ".item<" not in ops_cu and ".item()" not in ops_cu
@@ -667,7 +679,7 @@ def test_p1_overlay_t4a_scratch_stream_isolation():
 
 
 def test_p1_serve_sh_m128_defaults_and_wheel_handling():
-    serve_sh = REPO_ROOT / "scripts" / "serve.sh"
+    serve_sh = _require_repo_file(REPO_ROOT / "scripts" / "serve.sh")
     text = serve_sh.read_text(encoding="utf-8")
 
     # Valid bash syntax.
@@ -704,7 +716,7 @@ def test_p1_serve_sh_m128_defaults_and_wheel_handling():
 
 
 def test_p1_dockerfile_m128_defaults_and_package_install():
-    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    dockerfile = _read_repo_text(REPO_ROOT / "Dockerfile")
     assert "COPY pyproject.toml CMakeLists.txt LICENSE README.md /opt/blackwell-nvfp4/" in dockerfile
     assert "COPY cmake/ /opt/blackwell-nvfp4/cmake/" in dockerfile
     assert "COPY python/ /opt/blackwell-nvfp4/python/" in dockerfile
@@ -720,7 +732,7 @@ def test_p1_dockerfile_m128_defaults_and_package_install():
 
 
 def _parse_dockerfile_env() -> Dict[str, str]:
-    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    dockerfile = _read_repo_text(REPO_ROOT / "Dockerfile")
     env: Dict[str, str] = {}
     in_env = False
     for raw_line in dockerfile.splitlines():
@@ -742,7 +754,7 @@ def _parse_dockerfile_env() -> Dict[str, str]:
 
 
 def _parse_serve_sh_default_env() -> Dict[str, str]:
-    text = (REPO_ROOT / "scripts" / "serve.sh").read_text(encoding="utf-8")
+    text = _read_repo_text(REPO_ROOT / "scripts" / "serve.sh")
     env: Dict[str, str] = {}
     for m in re.finditer(r'-e\s+"?([A-Z0-9_]+)=(?:\$\{[A-Z0-9_]+:-([^}]+)\}|([^\s"]+))"?', text):
         key = m.group(1)
@@ -975,56 +987,69 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
       - P1 #5: spec_info.py and muse_hybrid_spec.py share the same 512 default max verify width.
       - P2 #7: serve.sh muse-capacity uses GPU-specific 32 GB vs 96 GB defaults.
     """
+    # Fail/skip cleanly before mutating sys.modules when repo sources are unmounted.
+    nvfp4_attn_path = _require_repo_file(PYTHON_SRC / "blackwell_nvfp4" / "ops" / "nvfp4_attn.py")
+    attn_hooks_path = _require_repo_file(
+        PYTHON_SRC / "blackwell_nvfp4" / "integrations" / "sglang" / "attn_hooks.py"
+    )
+    trtllm_path = _require_repo_file(OVERLAY_DIR / "trtllm_mha_backend.py")
+    spec_path = _require_repo_file(OVERLAY_DIR / "spec_info.py")
+    hybrid_path = _require_repo_file(OVERLAY_DIR / "muse_hybrid_spec.py")
+    ops_cu_path = _require_repo_file(REPO_ROOT / "csrc" / "bindings" / "nvfp4_attn_ops.cu")
+    serve_sh_path = _require_repo_file(REPO_ROOT / "scripts" / "serve.sh")
+
     with _patched_torch_and_sglang(use_stub_torch=True) as stub_torch:
         saved_nvfp4_mod = sys.modules.get("blackwell_nvfp4.ops.nvfp4_attn")
-        nvfp4_attn_mod = _load_module_from_path(
-            "blackwell_nvfp4.ops.nvfp4_attn",
-            PYTHON_SRC / "blackwell_nvfp4" / "ops" / "nvfp4_attn.py",
-        )
-        registered: Dict[str, Any] = {}
-
-        class _HookType:
-            AFTER = "AFTER"
-            AROUND = "AROUND"
-
-        class _HookRegistry:
-            @staticmethod
-            def register(target, fn, hook_type):
-                registered[target] = fn
-
-        class _AttentionType:
-            DECODER = "DECODER"
-
-        extra_mods: Dict[str, Any] = {
-            "blackwell_nvfp4": types.ModuleType("blackwell_nvfp4"),
-            "blackwell_nvfp4.ops": types.ModuleType("blackwell_nvfp4.ops"),
-            "blackwell_nvfp4.ops.nvfp4_attn": nvfp4_attn_mod,
-            "blackwell_nvfp4.workspace": types.ModuleType("blackwell_nvfp4.workspace"),
-            "blackwell_nvfp4.integrations": types.ModuleType("blackwell_nvfp4.integrations"),
-            "blackwell_nvfp4.integrations.sglang": types.ModuleType("blackwell_nvfp4.integrations.sglang"),
-            "sglang.srt": types.ModuleType("sglang.srt"),
-            "sglang.srt.plugins": types.ModuleType("sglang.srt.plugins"),
-            "sglang.srt.plugins.hook_registry": types.ModuleType("sglang.srt.plugins.hook_registry"),
-            "sglang.srt.layers": types.ModuleType("sglang.srt.layers"),
-            "sglang.srt.layers.radix_attention": types.ModuleType("sglang.srt.layers.radix_attention"),
-            "sglang.srt.layers.attention": types.ModuleType("sglang.srt.layers.attention"),
-            "sglang.srt.layers.attention.trtllm_mha_backend": types.ModuleType(
-                "sglang.srt.layers.attention.trtllm_mha_backend"
-            ),
-        }
-        extra_mods["blackwell_nvfp4.workspace"].is_sm120_device = lambda *a, **k: True
-        extra_mods["sglang.srt.plugins.hook_registry"].HookRegistry = _HookRegistry
-        extra_mods["sglang.srt.plugins.hook_registry"].HookType = _HookType
-        extra_mods["sglang.srt.layers.radix_attention"].AttentionType = _AttentionType
-        extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].KVWriteLoc = types.SimpleNamespace(
-            for_batch=lambda *a, **k: None
-        )
-        extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].is_cp_active = lambda *a, **k: False
-        extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].window_write_locs = lambda *a, **k: None
-
-        saved_extra = {k: sys.modules[k] for k in extra_mods if k in sys.modules}
-        sys.modules.update(extra_mods)
+        saved_extra: Dict[str, Any] = {}
+        extra_mods: Dict[str, Any] = {}
         try:
+            nvfp4_attn_mod = _load_module_from_path(
+                "blackwell_nvfp4.ops.nvfp4_attn",
+                nvfp4_attn_path,
+            )
+            registered: Dict[str, Any] = {}
+
+            class _HookType:
+                AFTER = "AFTER"
+                AROUND = "AROUND"
+
+            class _HookRegistry:
+                @staticmethod
+                def register(target, fn, hook_type):
+                    registered[target] = fn
+
+            class _AttentionType:
+                DECODER = "DECODER"
+
+            extra_mods = {
+                "blackwell_nvfp4": types.ModuleType("blackwell_nvfp4"),
+                "blackwell_nvfp4.ops": types.ModuleType("blackwell_nvfp4.ops"),
+                "blackwell_nvfp4.ops.nvfp4_attn": nvfp4_attn_mod,
+                "blackwell_nvfp4.workspace": types.ModuleType("blackwell_nvfp4.workspace"),
+                "blackwell_nvfp4.integrations": types.ModuleType("blackwell_nvfp4.integrations"),
+                "blackwell_nvfp4.integrations.sglang": types.ModuleType("blackwell_nvfp4.integrations.sglang"),
+                "sglang.srt": types.ModuleType("sglang.srt"),
+                "sglang.srt.plugins": types.ModuleType("sglang.srt.plugins"),
+                "sglang.srt.plugins.hook_registry": types.ModuleType("sglang.srt.plugins.hook_registry"),
+                "sglang.srt.layers": types.ModuleType("sglang.srt.layers"),
+                "sglang.srt.layers.radix_attention": types.ModuleType("sglang.srt.layers.radix_attention"),
+                "sglang.srt.layers.attention": types.ModuleType("sglang.srt.layers.attention"),
+                "sglang.srt.layers.attention.trtllm_mha_backend": types.ModuleType(
+                    "sglang.srt.layers.attention.trtllm_mha_backend"
+                ),
+            }
+            extra_mods["blackwell_nvfp4.workspace"].is_sm120_device = lambda *a, **k: True
+            extra_mods["sglang.srt.plugins.hook_registry"].HookRegistry = _HookRegistry
+            extra_mods["sglang.srt.plugins.hook_registry"].HookType = _HookType
+            extra_mods["sglang.srt.layers.radix_attention"].AttentionType = _AttentionType
+            extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].KVWriteLoc = types.SimpleNamespace(
+                for_batch=lambda *a, **k: None
+            )
+            extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].is_cp_active = lambda *a, **k: False
+            extra_mods["sglang.srt.layers.attention.trtllm_mha_backend"].window_write_locs = lambda *a, **k: None
+
+            saved_extra = {k: sys.modules[k] for k in extra_mods if k in sys.modules}
+            sys.modules.update(extra_mods)
             # Verify typing.get_type_hints works on resolve_spec_custom_mask (Any imported).
             import typing as _typing
 
@@ -1054,7 +1079,7 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
 
             ah = _load_module_from_path(
                 "blackwell_nvfp4.integrations.sglang.attn_hooks",
-                PYTHON_SRC / "blackwell_nvfp4" / "integrations" / "sglang" / "attn_hooks.py",
+                attn_hooks_path,
             )
             ah.register_attn_hooks()
             around_fixed = registered[
@@ -1348,11 +1373,11 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
 
     # 5) Static & structural contract checks on trtllm_mha_backend.py, spec_info.py, muse_hybrid_spec.py,
     #    nvfp4_attn_ops.cu, and scripts/serve.sh for Astra P0/P1/P2 invariants.
-    trtllm_src = (OVERLAY_DIR / "trtllm_mha_backend.py").read_text(encoding="utf-8")
-    spec_src = (OVERLAY_DIR / "spec_info.py").read_text(encoding="utf-8")
-    hybrid_src = (OVERLAY_DIR / "muse_hybrid_spec.py").read_text(encoding="utf-8")
-    ops_cu = (REPO_ROOT / "csrc" / "bindings" / "nvfp4_attn_ops.cu").read_text(encoding="utf-8")
-    serve_sh = (REPO_ROOT / "scripts" / "serve.sh").read_text(encoding="utf-8")
+    trtllm_src = trtllm_path.read_text(encoding="utf-8")
+    spec_src = spec_path.read_text(encoding="utf-8")
+    hybrid_src = hybrid_path.read_text(encoding="utf-8")
+    ops_cu = ops_cu_path.read_text(encoding="utf-8")
+    serve_sh = serve_sh_path.read_text(encoding="utf-8")
 
     # P0 #1 & Split-batch: trtllm_mha_backend.py validates spec_info.custom_mask BEFORE KV store,
     # disables split-batch for non-default masks, and hybrid disables stage1/Eagle Tier-A in decode mode.
@@ -1576,5 +1601,5 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
     ],
 )
 def test_p2_zero_em_dashes(rel_path: str):
-    content = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+    content = _read_repo_text(REPO_ROOT / rel_path)
     assert "\u2014" not in content, f"Found U+2014 em dash in {rel_path}"

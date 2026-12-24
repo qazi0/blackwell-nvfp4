@@ -1,0 +1,135 @@
+{
+  "timestamp_utc": "2026-12-24T02:02:48Z",
+  "env": {
+    "torch_version": "2.15.0+cu134",
+    "cuda_version": "13.4",
+    "device_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "capability": [
+      12,
+      0
+    ],
+    "blackwell_nvfp4_file": "/opt/sglang/lib/python3.12/site-packages/blackwell_nvfp4/__init__.py",
+    "blackwell_nvfp4_version": "0.3.0",
+    "csrc_dir_present": false,
+    "nvidia_smi_gpu0": "NVIDIA RTX PRO 6000 Blackwell Server Edition, 600.00 W, 600.00 W, 30.61, 957 MiB, 97887 MiB"
+  },
+  "sections": {
+    "nvfp4_attn_prefill_hadamard": {
+      "kernel3_gqa8_qwen3_16k_q16": {
+        "pass": true,
+        "parity": {
+          "cosine": 0.9999972,
+          "max_abs_err": 4.4e-05,
+          "mean_abs_err": 6e-06,
+          "rel_l2_err": 0.00236,
+          "nan_count": 0,
+          "inf_count": 0
+        },
+        "median_us": 53.28,
+        "bw_gb_s": 354.2
+      },
+      "kernel3b_nvfp4_qk_233k_V64": {
+        "pass": true,
+        "parity_vs_fp8tc": {
+          "cosine": 0.9968048,
+          "max_abs_err": 0.001415,
+          "mean_abs_err": 0.000219,
+          "rel_l2_err": 0.080041,
+          "nan_count": 0,
+          "inf_count": 0
+        },
+        "fp8tc_us": 590.816,
+        "nvfp4_qk_us": 511.04,
+        "speedup_3b_vs_fp8tc": 1.156,
+        "bw_gb_s": 526.3
+      },
+      "quest_sparse_233k_V64": {
+        "pass": true,
+        "needle_page_1000_selected": true,
+        "eff_seq_len": 8192,
+        "fallback_flag": 0,
+        "stage1_us": 2927.936,
+        "total_sparse_us": 2974.688,
+        "speedup_vs_dense_3b": 0.17
+      },
+      "cascade_shared_prefix_B45_8k": {
+        "pass": true,
+        "parity_vs_single_level": {
+          "cosine": 0.9994377,
+          "max_abs_err": 0.000671,
+          "mean_abs_err": 0.000119,
+          "rel_l2_err": 0.033528,
+          "nan_count": 0,
+          "inf_count": 0
+        },
+        "neg_inf_nan_safe": true,
+        "cascade_us": 79.488,
+        "single_level_us": 206.848,
+        "speedup_vs_single": 2.6
+      },
+      "fp8_and_xattn_prefill_8k": {
+        "pass": true,
+        "fp8_ragged_parity": {
+          "cosine": 0.9993059,
+          "max_abs_err": 0.070312,
+          "mean_abs_err": 0.000262,
+          "rel_l2_err": 0.037301,
+          "nan_count": 0,
+          "inf_count": 0
+        },
+        "fp8_paged_parity": {
+          "cosine": 0.9993059,
+          "max_abs_err": 0.070312,
+          "mean_abs_err": 0.000262,
+          "rel_l2_err": 0.037299,
+          "nan_count": 0,
+          "inf_count": 0
+        },
+        "xattn_ragged_parity": {
+          "cosine": 0.9993059,
+          "max_abs_err": 0.070312,
+          "mean_abs_err": 0.000262,
+          "rel_l2_err": 0.037301,
+          "nan_count": 0,
+          "inf_count": 0
+        },
+        "xattn_paged_parity": {
+          "cosine": 0.9993059,
+          "max_abs_err": 0.070312,
+          "mean_abs_err": 0.000262,
+          "rel_l2_err": 0.037299,
+          "nan_count": 0,
+          "inf_count": 0
+        },
+        "fp8_ragged_us": 5317.632,
+        "fp8_paged_us": 5120.0,
+        "xattn_ragged_us": 6001.664,
+        "torch_bf16_sdpa_us": 2046.176,
+        "fp8_ragged_tflops": 103.4,
+        "speedup_vs_bf16_sdpa": 0.38
+      },
+      "hadamard_kv2v_16k": {
+        "pass": true,
+        "parity_vs_ref": {
+          "cosine": 1.0000001,
+          "max_abs_err": 1.5e-05,
+          "mean_abs_err": 0.0,
+          "rel_l2_err": 8.2e-05,
+          "nan_count": 0,
+          "inf_count": 0
+        },
+        "median_us": 760.832,
+        "bw_gb_s": 18.3
+      },
+      "pass": true,
+      "elapsed_s": 1.18,
+      "status": "PASS"
+    }
+  },
+  "summary": {
+    "passed": 1,
+    "failed": 0,
+    "total": 1,
+    "all_passed": true
+  }
+}

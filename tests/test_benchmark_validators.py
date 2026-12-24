@@ -31,6 +31,11 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = REPO_ROOT / "benchmarks"
+if not BENCH_DIR.is_dir():
+    pytest.skip(
+        "benchmarks directory unavailable in clean-wheel test",
+        allow_module_level=True,
+    )
 if str(BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(BENCH_DIR))
 

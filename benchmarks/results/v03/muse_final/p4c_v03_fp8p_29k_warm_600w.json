@@ -1,0 +1,16 @@
+{
+  "panels": {
+    "29K": {
+      "prompt_tokens": 28921,
+      "cached_tokens": 0,
+      "completion_tokens": 98,
+      "ttft_s": 1.8995,
+      "prefill_tps": 15225.6,
+      "decode_tps": 541.31,
+      "wall_s": 2.0801,
+      "needles_found": 0,
+      "needles_total": 3,
+      "content_preview": ""
+    }
+  }
+}

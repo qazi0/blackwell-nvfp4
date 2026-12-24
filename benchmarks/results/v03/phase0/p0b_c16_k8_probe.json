@@ -1,0 +1,203 @@
+{
+  "prefix": "p0b_c16_k8",
+  "mode": "c16_3800",
+  "temperature": 0.0,
+  "wall_s": 9.531,
+  "prof": {
+    "start": "200: Start profiling."
+  },
+  "runs": [
+    {
+      "prompt_tokens": 3842,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.8034,
+      "decode_s": 4.6152,
+      "decode_tps": 55.25,
+      "finish_reason": "length",
+      "content_chars": 679,
+      "reasoning_chars": 507,
+      "preview": "# Review\n\nThe supplied `TelemetryAggregator` (repeated identically in all blocks) is:\n\n* **Not thread-safe:** `buckets.setdefault` + in-place mutation of `[count,sum,min,max]` races under concurrent `"
+    },
+    {
+      "prompt_tokens": 3847,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7982,
+      "decode_s": 4.6178,
+      "decode_tps": 55.22,
+      "finish_reason": "length",
+      "content_chars": 294,
+      "reasoning_chars": 857,
+      "preview": "# Analysis: `TelemetryAggregator`\n\nAll 19 blocks are identical. The module:\n\n```python\nclass TelemetryAggregator:\n    def __init__(self, site_id: str, window_s: int = 300):\n        self.site_id = site"
+    },
+    {
+      "prompt_tokens": 3841,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.8027,
+      "decode_s": 4.6865,
+      "decode_tps": 54.41,
+      "finish_reason": "length",
+      "content_chars": 576,
+      "reasoning_chars": 557,
+      "preview": "```python\n\"\"\"\nRefactored telemetry: structured OpenTelemetry JSON metrics\nwith bounded-queue backpressure dropping and a retry queue.\n\nPreserves the original aggregation semantics:\n  * keyed by (devic"
+    },
+    {
+      "prompt_tokens": 3847,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7987,
+      "decode_s": 4.6542,
+      "decode_tps": 54.79,
+      "finish_reason": "length",
+      "content_chars": 272,
+      "reasoning_chars": 813,
+      "preview": "# FIXED_BENCH_S3_T3_P3800_p0b_c16_k8\n\nAll 19 blocks are identical copies of the same unsafe class. Analysis is for that class.\n\n## Bugs in Original\n\n```python\nclass TelemetryAggregator:\n    def __init"
+    },
+    {
+      "prompt_tokens": 3845,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7991,
+      "decode_s": 4.2581,
+      "decode_tps": 59.89,
+      "finish_reason": "length",
+      "content_chars": 0,
+      "reasoning_chars": 1136,
+      "preview": ""
+    },
+    {
+      "prompt_tokens": 3845,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7961,
+      "decode_s": 4.0455,
+      "decode_tps": 63.03,
+      "finish_reason": "length",
+      "content_chars": 755,
+      "reasoning_chars": 479,
+      "preview": "```python\n#!/usr/bin/env python3\n\"\"\"\nFIXED_BENCH_S5_T5_P3800_p0b_c16_k8\nDeterministic discrete-event simulator replaying 100k telemetry\nevents through TelemetryAggregator and validating invariants.\n\nA"
+    },
+    {
+      "prompt_tokens": 3842,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7964,
+      "decode_s": 4.6362,
+      "decode_tps": 55.0,
+      "finish_reason": "length",
+      "content_chars": 142,
+      "reasoning_chars": 1107,
+      "preview": "## Review\n\nThe supplied `TelemetryAggregator` (repeated identically in all blocks) is:\n\n* **Not thread-safe:** `buckets.setdefault` + in-place"
+    },
+    {
+      "prompt_tokens": 3847,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7989,
+      "decode_s": 4.7237,
+      "decode_tps": 53.98,
+      "finish_reason": "length",
+      "content_chars": 208,
+      "reasoning_chars": 916,
+      "preview": "# Analysis\n\nThe repeated `TelemetryAggregator` (19 identical copies) is:\n\n```python\nkey = (device_id, int(ts // window_s))  # fixed, epoch-aligned bucket\nbuckets[key] = [count, sum, min, max]   # muta"
+    },
+    {
+      "prompt_tokens": 3841,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7952,
+      "decode_s": 4.3894,
+      "decode_tps": 58.09,
+      "finish_reason": "length",
+      "content_chars": 680,
+      "reasoning_chars": 502,
+      "preview": "Refactored from 19 identical `TelemetryAggregator` blocks into a single\nbounded, non-blocking aggregator:\n\n* Preserves original windowing / `count, mean, min, max` semantics\n* Emits structured OpenTel"
+    },
+    {
+      "prompt_tokens": 3847,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7967,
+      "decode_s": 4.4377,
+      "decode_tps": 57.46,
+      "finish_reason": "length",
+      "content_chars": 218,
+      "reasoning_chars": 909,
+      "preview": "## Bugs in Original\n\nAll 19 blocks are identical:\n\n```python\nclass TelemetryAggregator:\n    def __init__(self, site_id: str, window_s: int = 300):\n        self.site_id = site_id\n        self.window_s "
+    },
+    {
+      "prompt_tokens": 3845,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7949,
+      "decode_s": 4.4888,
+      "decode_tps": 56.81,
+      "finish_reason": "length",
+      "content_chars": 0,
+      "reasoning_chars": 1156,
+      "preview": ""
+    },
+    {
+      "prompt_tokens": 3845,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7956,
+      "decode_s": 3.9113,
+      "decode_tps": 65.2,
+      "finish_reason": "length",
+      "content_chars": 857,
+      "reasoning_chars": 380,
+      "preview": "```python\n#!/usr/bin/env python3\n\"\"\"\nFIXED_BENCH_S11_T11_P3800_p0b_c16_k8\n\nDeterministic discrete-event simulator replaying 100k telemetry events\nthrough TelemetryAggregator and validating invariants."
+    },
+    {
+      "prompt_tokens": 3842,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7928,
+      "decode_s": 4.0168,
+      "decode_tps": 63.48,
+      "finish_reason": "length",
+      "content_chars": 448,
+      "reasoning_chars": 623,
+      "preview": "The 19 repeated blocks are identical. The only distinct code is:\n\n```python\nclass TelemetryAggregator:\n    def __init__(self, site_id: str, window_s: int = 300):\n        self.site_id = site_id\n       "
+    },
+    {
+      "prompt_tokens": 3847,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7949,
+      "decode_s": 4.5942,
+      "decode_tps": 55.51,
+      "finish_reason": "length",
+      "content_chars": 227,
+      "reasoning_chars": 911,
+      "preview": "# Analysis: `TelemetryAggregator`\n\nAll 19 blocks are identical. The module:\n\n```python\nclass TelemetryAggregator:\n    def __init__(self, site_id: str, window_s: int = 300):\n        self.site_id = site"
+    },
+    {
+      "prompt_tokens": 3841,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7952,
+      "decode_s": 4.5093,
+      "decode_tps": 56.55,
+      "finish_reason": "length",
+      "content_chars": 146,
+      "reasoning_chars": 970,
+      "preview": "```python\n# FIXED_BENCH_S14_T14_P3800_p0b_c16_k8\n# Refactored: deduplicated 19 identical TelemetryAggregator blocks.\n# Preserves original ingest()"
+    },
+    {
+      "prompt_tokens": 3847,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "ttft_s": 4.7932,
+      "decode_s": 4.2848,
+      "decode_tps": 59.51,
+      "finish_reason": "length",
+      "content_chars": 535,
+      "reasoning_chars": 495,
+      "preview": "# FIXED_BENCH_S15_T15_P3800_p0b_c16_k8\n\nAll 19 blocks are identical copies of the same unsafe class. Analysis is for that class.\n\n## Bugs in Original\n\n### 1. Memory Leak / Unbounded Growth\n```python\ns"
+    }
+  ]
+}

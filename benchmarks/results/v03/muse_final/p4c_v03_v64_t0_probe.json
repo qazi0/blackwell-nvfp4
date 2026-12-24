@@ -1,0 +1,23 @@
+{
+  "prefix": "p4c_v03_v64_t0",
+  "mode": "c1_3800",
+  "temperature": 0.0,
+  "wall_s": 4.812,
+  "prof": {
+    "start": "200: Start profiling."
+  },
+  "runs": [
+    {
+      "prompt_tokens": 3844,
+      "cached_tokens": 0,
+      "completion_tokens": 512,
+      "ttft_s": 0.3475,
+      "decode_s": 4.4645,
+      "decode_tps": 114.46,
+      "finish_reason": "length",
+      "content_chars": 1715,
+      "reasoning_chars": 555,
+      "preview": "## Review\n\nThe supplied `TelemetryAggregator` (repeated identically 19\u00d7) is:\n\n* **Not thread-safe:** `dict.setdefault` + in-place list mutation races under concurrent `ingest()`.\n* **Unbounded:** `sel"
+    }
+  ]
+}

@@ -1,0 +1,278 @@
+{
+  "trace_path": "/home/nvidia/v03-phase0-receipts/torch_prof/p0b_k16_t1-1798074481.2327557-TP-0.trace.json.gz",
+  "anchor_kernel": "softcap_inplace_logits_kernel",
+  "num_steady_rounds": 12,
+  "median_wall_round_ms": 21.762,
+  "median_gpu_busy_ms": 15.2446,
+  "median_intra_graph_gap_ms": 0.3416,
+  "median_host_and_inter_graph_gap_ms": 6.1889,
+  "gpu_busy_pct": 70.05,
+  "intra_graph_gap_pct": 1.57,
+  "host_gap_pct": 28.44,
+  "median_kernels_per_round": 1129.0,
+  "median_graphs_per_round": 99.0,
+  "sample_top_graph_sizes": [
+    893,
+    130,
+    10,
+    1,
+    1
+  ],
+  "buckets_ms": {
+    "target_ffn_t4a": {
+      "median_ms": 8.5795,
+      "mean_ms": 8.5772,
+      "pct_of_round": 39.42
+    },
+    "target_qkvg_oproj": {
+      "median_ms": 2.9503,
+      "mean_ms": 2.9457,
+      "pct_of_round": 13.56
+    },
+    "dflash2_draft": {
+      "median_ms": 1.9751,
+      "mean_ms": 1.9735,
+      "pct_of_round": 9.08
+    },
+    "target_attn_swa_global": {
+      "median_ms": 1.4381,
+      "mean_ms": 1.4286,
+      "pct_of_round": 6.61
+    },
+    "target_other_elem": {
+      "median_ms": 0.2774,
+      "mean_ms": 0.2765,
+      "pct_of_round": 1.27
+    },
+    "target_other_misc": {
+      "median_ms": 0.1316,
+      "mean_ms": 0.1306,
+      "pct_of_round": 0.6
+    },
+    "target_lm_head_sample": {
+      "median_ms": 0.0075,
+      "mean_ms": 0.0074,
+      "pct_of_round": 0.03
+    }
+  },
+  "dflash2_draft_subbuckets_ms": {
+    "draft_5L_core": 1.8981,
+    "draft_selector": 0.0458,
+    "draft_conv": 0.0282,
+    "draft_kv_update": 0.0022
+  },
+  "top_30_kernels": [
+    {
+      "bucket": "target_ffn_t4a",
+      "name": "void blackwell_nvfp4::w4a4::sm120_fused_gate_up_swiglu_fp4_v3_kernel<2u, 512u, true>(unsigned char const*, unsigned char const*, unsigned ch",
+      "median_ms": 5.6262
+    },
+    {
+      "bucket": "target_ffn_t4a",
+      "name": "void blackwell_nvfp4::w4a4::sm120_swapab_splitk_gemm_v3_kernel<2u, 512u, 3u, true>(unsigned char const*, unsigned char const*, unsigned char",
+      "median_ms": 2.6366
+    },
+    {
+      "bucket": "target_qkvg_oproj",
+      "name": "void blackwell_nvfp4::w4a16::sm120_w4a16_v3_bn128_kernel<2u, 5u, true>(__nv_bfloat16 const*, unsigned char const*, unsigned char const*, flo",
+      "median_ms": 1.2996
+    },
+    {
+      "bucket": "target_qkvg_oproj",
+      "name": "void blackwell_nvfp4::w4a16::sm120_w4a16_swapab_bk128_kernel<2u, 4u, true>(__nv_bfloat16 const*, unsigned char const*, unsigned char const*,",
+      "median_ms": 0.6587
+    },
+    {
+      "bucket": "target_attn_swa_global",
+      "name": "void flashinfer::BatchPrefillWithPagedKVCacheKernel<true, flashinfer::KernelTraits<(flashinfer::MaskMode)1, 128u, 2u, 2u, 8u, 8u, 4u, 1u, (f",
+      "median_ms": 0.6184
+    },
+    {
+      "bucket": "target_qkvg_oproj",
+      "name": "void sglang::device::marlin::Marlin<__nv_bfloat16, 562949953487106l, 2814749767172868l, 256, 1, 8, 8, false, 4, 1, false>(int4 const*, int4 ",
+      "median_ms": 0.5712
+    },
+    {
+      "bucket": "dflash2_draft",
+      "name": "void muse_sm120_w4a16::sm120_w4a16_v3_gate_up_swiglu_kernel<2u, true>(__nv_bfloat16 const*, unsigned char const*, unsigned char const*, floa",
+      "median_ms": 0.568
+    },
+    {
+      "bucket": "dflash2_draft",
+      "name": "void sglang::device::marlin::Marlin<__nv_bfloat16, 562949953487106l, 2814749767172868l, 256, 1, 8, 8, false, 4, 1, false>(int4 const*, int4 ",
+      "median_ms": 0.5325
+    },
+    {
+      "bucket": "dflash2_draft",
+      "name": "void blackwell_nvfp4::w4a16::sm120_w4a16_v3_bn128_kernel<2u, 7u, true>(__nv_bfloat16 const*, unsigned char const*, unsigned char const*, flo",
+      "median_ms": 0.3619
+    },
+    {
+      "bucket": "target_qkvg_oproj",
+      "name": "void blackwell_nvfp4::w4a16::sm120_w4a16_splitk_reduce_postnorm_res_kernel<6656u, 4u, true, true>(float const*, float const*, __nv_bfloat16 ",
+      "median_ms": 0.2254
+    },
+    {
+      "bucket": "target_attn_swa_global",
+      "name": "void flashinfer::BatchPrefillWithPagedKVCacheKernel<true, flashinfer::KernelTraits<(flashinfer::MaskMode)1, 128u, 2u, 2u, 8u, 8u, 4u, 1u, (f",
+      "median_ms": 0.2098
+    },
+    {
+      "bucket": "target_ffn_t4a",
+      "name": "void blackwell_nvfp4::w4a4::sm120_splitk_reduce_postnorm_res_kernel<3u, true>(float const*, float const*, __nv_bfloat16 const*, __nv_bfloat1",
+      "median_ms": 0.1935
+    },
+    {
+      "bucket": "target_attn_swa_global",
+      "name": "void flashinfer::PersistentVariableLengthMergeStatesKernel<8u, 16u, 8u, 4u, __nv_bfloat16, __nv_bfloat16, int>(__nv_bfloat16*, float*, int*,",
+      "median_ms": 0.1879
+    },
+    {
+      "bucket": "dflash2_draft",
+      "name": "nvjet_sm120_tst_mma_128x16x128_2_32x16x128_tmaAB_alignCD4_splitK_TNNN",
+      "median_ms": 0.1728
+    },
+    {
+      "bucket": "target_attn_swa_global",
+      "name": "kernel_cutlass_kernel_flashinfernormkernelsrmsnormRMSNormKernel_object_at__tensorptrbf16gmemalign128oi64665666561_tensorptrbf16gmemalign16o6",
+      "median_ms": 0.1546
+    },
+    {
+      "bucket": "target_ffn_t4a",
+      "name": "void blackwell_nvfp4::w4a4::sm120_fused_rmsnorm_fp4_quant_kernel<true>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, float, floa",
+      "median_ms": 0.1226
+    },
+    {
+      "bucket": "target_qkvg_oproj",
+      "name": "void blackwell_nvfp4::w4a16::sm120_w4a16_v3_bn128_kernel<2u, 7u, true>(__nv_bfloat16 const*, unsigned char const*, unsigned char const*, flo",
+      "median_ms": 0.1097
+    },
+    {
+      "bucket": "target_other_elem",
+      "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&):",
+      "median_ms": 0.1032
+    },
+    {
+      "bucket": "target_qkvg_oproj",
+      "name": "void blackwell_nvfp4::w4a16::sm120_w4a16_splitk_reduce_bf16_kernel<5u, true>(float const*, float const*, __nv_bfloat16*, unsigned int, unsig",
+      "median_ms": 0.0823
+    },
+    {
+      "bucket": "target_attn_swa_global",
+      "name": "void sglang::fused_qknorm_half_warp<true, __nv_bfloat16>(sglang::QKNormParams)",
+      "median_ms": 0.0766
+    },
+    {
+      "bucket": "dflash2_draft",
+      "name": "void flashinfer::BatchPrefillWithPagedKVCacheKernel<true, flashinfer::KernelTraits<(flashinfer::MaskMode)0, 64u, 1u, 4u, 8u, 8u, 4u, 1u, (fl",
+      "median_ms": 0.0687
+    },
+    {
+      "bucket": "dflash2_draft",
+      "name": "void blackwell_nvfp4::w4a16::sm120_w4a16_swapab_bk128_kernel<2u, 4u, true>(__nv_bfloat16 const*, unsigned char const*, unsigned char const*,",
+      "median_ms": 0.0651
+    },
+    {
+      "bucket": "target_attn_swa_global",
+      "name": "void sglang::fused_rope_kernel<true, 128l, true, __nv_bfloat16, __nv_bfloat16, long, 16u>(sglang::FusedRopeParams)",
+      "median_ms": 0.0639
+    },
+    {
+      "bucket": "target_other_misc",
+      "name": "void sglang::store_kvcache_kernel<512l, 512l, 32u, true, long>(sglang::StoreKVCacheParams)",
+      "median_ms": 0.0621
+    },
+    {
+      "bucket": "target_attn_swa_global",
+      "name": "_fused_sigmoid_mul_kernel",
+      "median_ms": 0.0612
+    },
+    {
+      "bucket": "target_other_misc",
+      "name": "memset32",
+      "median_ms": 0.0502
+    },
+    {
+      "bucket": "dflash2_draft",
+      "name": "_dflash_grouped_conv_kernel",
+      "median_ms": 0.0282
+    },
+    {
+      "bucket": "dflash2_draft",
+      "name": "kernel_cutlass_kernel_flashinfernormkernelsfused_add_rmsnormFusedAddRMSNormKernel_object_at__tensorptrbf16gmemalign128oi64665666561_tensorpt",
+      "median_ms": 0.0268
+    },
+    {
+      "bucket": "target_attn_swa_global",
+      "name": "void flashinfer::sampling::RadixTopKKernel_Unified<1024u, 4u, false, true, (flashinfer::sampling::RadixTopKMode)0, float, int, flashinfer::s",
+      "median_ms": 0.0245
+    },
+    {
+      "bucket": "dflash2_draft",
+      "name": "void flashinfer::sampling::RadixTopKKernel_Unified<1024u, 8u, false, true, (flashinfer::sampling::RadixTopKMode)0, __nv_bfloat16, int, flash",
+      "median_ms": 0.024
+    }
+  ],
+  "top_15_cuda_runtime_apis": {
+    "cudaStreamSynchronize": {
+      "median_ms": 10.5579,
+      "median_calls": 15.0
+    },
+    "cudaGraphLaunch": {
+      "median_ms": 1.4694,
+      "median_calls": 3.0
+    },
+    "cudaLaunchKernel": {
+      "median_ms": 0.3489,
+      "median_calls": 82.0
+    },
+    "cudaMemcpyAsync": {
+      "median_ms": 0.3323,
+      "median_calls": 44.0
+    },
+    "cudaMemsetAsync": {
+      "median_ms": 0.0402,
+      "median_calls": 7.0
+    },
+    "cudaEventQuery": {
+      "median_ms": 0.0293,
+      "median_calls": 15.0
+    },
+    "cudaLaunchKernelExC": {
+      "median_ms": 0.0173,
+      "median_calls": 2.0
+    },
+    "cudaEventRecordWithFlags": {
+      "median_ms": 0.014,
+      "median_calls": 11.0
+    },
+    "cudaStreamIsCapturing": {
+      "median_ms": 0.0127,
+      "median_calls": 33.0
+    },
+    "cudaDeviceGetAttribute": {
+      "median_ms": 0.0081,
+      "median_calls": 17.0
+    },
+    "cudaEventSynchronize": {
+      "median_ms": 0.0079,
+      "median_calls": 2.0
+    },
+    "cudaStreamWaitEvent": {
+      "median_ms": 0.0059,
+      "median_calls": 5.0
+    },
+    "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": {
+      "median_ms": 0.0044,
+      "median_calls": 4.0
+    },
+    "cudaFuncSetAttribute": {
+      "median_ms": 0.0042,
+      "median_calls": 2.0
+    },
+    "cudaFuncGetAttributes": {
+      "median_ms": 0.0038,
+      "median_calls": 1.0
+    }
+  }
+}

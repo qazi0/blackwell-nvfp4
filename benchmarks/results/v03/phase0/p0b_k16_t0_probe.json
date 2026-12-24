@@ -1,0 +1,23 @@
+{
+  "prefix": "p0b_k16_t0",
+  "mode": "c1_3800",
+  "temperature": 0.0,
+  "wall_s": 5.1,
+  "prof": {
+    "start": "200: Start profiling."
+  },
+  "runs": [
+    {
+      "prompt_tokens": 3842,
+      "cached_tokens": 0,
+      "completion_tokens": 512,
+      "ttft_s": 0.3212,
+      "decode_s": 4.7783,
+      "decode_tps": 106.94,
+      "finish_reason": "length",
+      "content_chars": 1683,
+      "reasoning_chars": 708,
+      "preview": "## Review\n\nThe supplied `TelemetryAggregator` (repeated 19\u00d7, identical) is:\n\n* **Not thread-safe:** `buckets.setdefault` + in-place mutation of `[count,sum,min,max]` races under concurrent `ingest()`."
+    }
+  ]
+}

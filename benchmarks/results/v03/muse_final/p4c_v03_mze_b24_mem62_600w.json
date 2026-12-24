@@ -1,0 +1,134 @@
+{
+  "label": "v03f_mze_b24_mem62_600w",
+  "model_id": "muse-glimmer-1.5",
+  "port": 8000,
+  "gpu": 0,
+  "timestamp": "2026-12-24T04:38:33Z",
+  "panels": {
+    "F_stoch": {
+      "mean_decode_tps": 607.74,
+      "median_decode_tps": 621.33,
+      "weighted_decode_tps": 597.93,
+      "median_ttft_s": 0.0631,
+      "max_cached_tokens": 0,
+      "eos_count": 4,
+      "ast_count": 0,
+      "gpu": {
+        "n_samples": 48,
+        "power_mean_w": 396.67,
+        "power_max_w": 434.89,
+        "enforced_limit_w": 600.0,
+        "mem_max_mib": 86714.0,
+        "util_mean_pct": 86.3,
+        "sm_clock_median_mhz": 2373.5,
+        "temp_max_c": 51.8
+      },
+      "runs": [
+        {
+          "prompt_tokens": 273,
+          "cached_tokens": 0,
+          "completion_tokens": 1860,
+          "ttft_s": 0.1449,
+          "decode_s": 3.5701,
+          "wall_s": 3.7151,
+          "decode_tps": 520.71,
+          "e2e_tps": 500.66,
+          "prefill_tps": 1883.5,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ast_ok": null,
+          "echo_detected": false,
+          "content_sha256": "bf75c6a04b8e4d1e5558cb1f31429794cf5869eda27910372fcdbc6ce2d84cbf",
+          "full_sha256": "99f7b5ce04be21b5f0ef779f67004503b635064d2b0cb412ff15c7ba65bdceab",
+          "content_chars": 6673,
+          "reasoning_chars": 542,
+          "preview": "```python\n\"\"\"SPSC ring buffer and work-stealing deque.\n\nSelf-contained, standard-library only.\n\"\"\"\n\nfrom __future__ import annotations\n\nimport threading\nfrom collections import deque\nfrom typing import Generic, Iterable, List, Optional, Typ",
+          "name": "f1_spsc_deque",
+          "flush": {
+            "ok": true,
+            "status": 200,
+            "endpoint": "/flush_cache"
+          }
+        },
+        {
+          "prompt_tokens": 270,
+          "cached_tokens": 0,
+          "completion_tokens": 1559,
+          "ttft_s": 0.0646,
+          "decode_s": 2.3338,
+          "wall_s": 2.3984,
+          "decode_tps": 667.59,
+          "e2e_tps": 650.02,
+          "prefill_tps": 4179.1,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ast_ok": null,
+          "echo_detected": false,
+          "content_sha256": "3217a74b94ddd3142ce86b43ab770ada3713a4eb00b546860c71f2d5a01862a7",
+          "full_sha256": "62004a39a350edaf5bf9263cf5c03224aa3b65662a9a5c5f7be159fc07c579d3",
+          "content_chars": 6385,
+          "reasoning_chars": 252,
+          "preview": "```python\nimport threading\nimport time\nfrom typing import Callable, Dict, Optional, Tuple\n\n\nclass TokenBucket:\n    \"\"\"Thread-safe token bucket with configurable capacity and refill rate.\n\n    Args:\n        capacity: Maximum number of tokens",
+          "name": "f2_token_bucket_limiter",
+          "flush": {
+            "ok": true,
+            "status": 200,
+            "endpoint": "/flush_cache"
+          }
+        },
+        {
+          "prompt_tokens": 304,
+          "cached_tokens": 0,
+          "completion_tokens": 1470,
+          "ttft_s": 0.0576,
+          "decode_s": 2.3735,
+          "wall_s": 2.431,
+          "decode_tps": 618.93,
+          "e2e_tps": 604.68,
+          "prefill_tps": 5281.9,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ast_ok": null,
+          "echo_detected": false,
+          "content_sha256": "305986706f32577a287f8323e688987fae321c8286d85293e4490e69eea68f42",
+          "full_sha256": "6334a3818fbd521ad6b07551b95209b8abd3990765d0199f0c8ba77e07120306",
+          "content_chars": 5596,
+          "reasoning_chars": 325,
+          "preview": "```python\n\"\"\"Binary frame protocol: magic, version, type, length, payload, CRC32.\"\"\"\n\nfrom __future__ import annotations\n\nimport struct\nimport zlib\nfrom dataclasses import dataclass\n\nMAGIC = b\"BV\"\nVERSION = 1\nMAX_PAYLOAD = 16 * 1024 * 1024\n",
+          "name": "f3_binary_frame_codec",
+          "flush": {
+            "ok": true,
+            "status": 200,
+            "endpoint": "/flush_cache"
+          }
+        },
+        {
+          "prompt_tokens": 289,
+          "cached_tokens": 0,
+          "completion_tokens": 1532,
+          "ttft_s": 0.0617,
+          "decode_s": 2.4546,
+          "wall_s": 2.5164,
+          "decode_tps": 623.72,
+          "e2e_tps": 608.82,
+          "prefill_tps": 4682.3,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ast_ok": null,
+          "echo_detected": false,
+          "content_sha256": "0058c240cf9e08fb34c388277ec4fb6ed9cbde58e9d09d509f63c90cdd1cb0e3",
+          "full_sha256": "3d450dd36ff4f722544e9a1b61565baee41cbd72889d88438ac3aa1d9130dda8",
+          "content_chars": 5206,
+          "reasoning_chars": 704,
+          "preview": "```python\nimport time\nfrom collections import OrderedDict\n\n\nclass _Node:\n    __slots__ = (\"key\", \"value\", \"expires_at\", \"prev\", \"next\")\n\n    def __init__(self, key=None, value=None, expires_at=None):\n        self.key = key\n        self.valu",
+          "name": "f4_lru_ttl_cache",
+          "flush": {
+            "ok": true,
+            "status": 200,
+            "endpoint": "/flush_cache"
+          }
+        }
+      ]
+    }
+  }
+}

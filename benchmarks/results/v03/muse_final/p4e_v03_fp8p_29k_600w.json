@@ -1,0 +1,47 @@
+{
+  "label": "p4e_v03_fp8p_29k_600w",
+  "model_id": "muse-glimmer-1.5",
+  "port": 8000,
+  "gpu": 0,
+  "timestamp": "2026-12-24T07:00:26Z",
+  "panels": {
+    "29K": {
+      "prompt_tokens": 28908,
+      "cached_tokens": 0,
+      "completion_tokens": 149,
+      "ttft_s": 1.9009,
+      "decode_s": 0.3266,
+      "wall_s": 2.2275,
+      "decode_tps": 453.09,
+      "e2e_tps": 66.89,
+      "prefill_tps": 15207.9,
+      "finish_reason": "stop",
+      "eos_reached": true,
+      "ast_ok": null,
+      "echo_detected": false,
+      "content_sha256": "9a5a6665bb88db318dac186184b8b568aa958edc2a721146c16c5cad7d2c1949",
+      "full_sha256": "f22470646ccf7657cf6109f7423b79ebb838074e27d2233fd1d9bf6786e4f37f",
+      "content_chars": 83,
+      "reasoning_chars": 298,
+      "preview": "VAULT_CODE_1 = KESTREL-9041, VAULT_CODE_2 = COBALT-3827, VAULT_CODE_3 = HELIOS-6154",
+      "flush": {
+        "ok": false,
+        "status": null,
+        "endpoint": "unsupported"
+      },
+      "needles_found": 3,
+      "needles_total": 3,
+      "needles_missing": [],
+      "gpu": {
+        "n_samples": 10,
+        "power_mean_w": 549.59,
+        "power_max_w": 604.21,
+        "enforced_limit_w": 600.0,
+        "mem_max_mib": 94254.0,
+        "util_mean_pct": 92.1,
+        "sm_clock_median_mhz": 2358.5,
+        "temp_max_c": 57.1
+      }
+    }
+  }
+}

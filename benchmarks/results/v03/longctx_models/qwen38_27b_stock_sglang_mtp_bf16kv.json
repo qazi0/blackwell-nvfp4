@@ -1,0 +1,306 @@
+{
+  "schema_version": "v0.3-longctx-models-1",
+  "timestamp_utc": "2026-12-24T09:44:30Z",
+  "model": "qwen3.8-27b-nvfp4",
+  "arm": "qwen38_27b_stock_sglang_mtp_bf16kv",
+  "engine": "sglang",
+  "disable_thinking": true,
+  "gpu_before": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "power_draw_w": 95.06,
+    "power_limit_w": 600.0,
+    "enforced_power_limit_w": 600.0,
+    "pl_ok": true,
+    "mem_used_mib": 79441.0,
+    "mem_total_mib": 97887.0,
+    "sm_clock_mhz": 2287.0,
+    "temp_c": 38.95
+  },
+  "kv_summary": {
+    "kv_cache_dtype": "auto",
+    "max_total_num_tokens": 646849,
+    "context_length": 131072,
+    "speculative_algorithm": "EAGLE",
+    "attention_backend": "flashinfer",
+    "decode_attention_backend": null
+  },
+  "toks_per_block": 210.0,
+  "toks_per_line": 34.0,
+  "decode_cells": [
+    {
+      "target_ctx": 4096,
+      "repeats": 2,
+      "median_prompt_tokens": 3865,
+      "median_ttft_s": 0.3102,
+      "median_prefill_tps": 12471.2,
+      "median_decode_tps": 175.4,
+      "weighted_decode_tps": 166.25,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "prompt_tokens": 3865,
+          "cached_tokens": null,
+          "cached_tokens_reported": false,
+          "completion_tokens": 110,
+          "chunks": 30,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ttft_s": 0.318,
+          "decode_s": 0.5613,
+          "wall_s": 0.8793,
+          "prefill_tps": 12152.7,
+          "decode_tps": 194.19,
+          "e2e_tps": 125.09,
+          "content_sha256": "236997d04768a3d7d20cc3c195d2a0b89ad89061e8604916b988fa780768b864",
+          "full_sha256": "236997d04768a3d7d20cc3c195d2a0b89ad89061e8604916b988fa780768b864",
+          "content_preview": "I'll start by exploring the repository structure to understand what's there.\n\n<tool_call>\n<function=list_files>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=read_file>\n<parameter=path>\nLONGCTX_DECODE_SALT_qwen38_2_4096_r0_470266_TARGET_4096\n</parameter>\n<parameter=limit>\n100\n</paramete",
+          "repeat": 0,
+          "flush": {
+            "ok": true,
+            "endpoint": "/flush_cache",
+            "status": 200,
+            "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+          }
+        },
+        {
+          "prompt_tokens": 3866,
+          "cached_tokens": null,
+          "cached_tokens_reported": false,
+          "completion_tokens": 256,
+          "chunks": 85,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 0.3023,
+          "decode_s": 1.6282,
+          "wall_s": 1.9305,
+          "prefill_tps": 12789.7,
+          "decode_tps": 156.61,
+          "e2e_tps": 132.61,
+          "content_sha256": "5141838b987f42ce883b80bfac1812fac2843c10898397bb8bf0167ad14f4036",
+          "full_sha256": "5141838b987f42ce883b80bfac1812fac2843c10898397bb8bf0167ad14f4036",
+          "content_preview": "```python\n\"\"\"\nLock-free sliding-window percentile estimator with snapshot isolation.\n\nThis module provides a thread-safe, lock-free implementation of a sliding-window\npercentile estimator (P50/P95/P99) using the t-digest algorithm for approximate\npercentile computation. It supports snapshot isolation for consistent rea",
+          "repeat": 1,
+          "flush": {
+            "ok": true,
+            "endpoint": "/flush_cache",
+            "status": 200,
+            "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+          }
+        }
+      ]
+    },
+    {
+      "target_ctx": 64000,
+      "repeats": 2,
+      "median_prompt_tokens": 63717,
+      "median_ttft_s": 7.2278,
+      "median_prefill_tps": 8818.4,
+      "median_decode_tps": 128.8,
+      "weighted_decode_tps": 125.1,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "prompt_tokens": 63717,
+          "cached_tokens": null,
+          "cached_tokens_reported": false,
+          "completion_tokens": 256,
+          "chunks": 76,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 7.3533,
+          "decode_s": 1.693,
+          "wall_s": 9.0463,
+          "prefill_tps": 8665.1,
+          "decode_tps": 150.62,
+          "e2e_tps": 28.3,
+          "content_sha256": "c9ecb00440c4236b212e42aee4bf3b2f755d303112615f33dd40d2b9aa4f3bb2",
+          "full_sha256": "c9ecb00440c4236b212e42aee4bf3b2f755d303112615f33dd40d2b9aa4f3bb2",
+          "content_preview": "```python\n\"\"\"\nBounded ring buffer with flush-on-timeout, per-device locking, and unit tests.\n\nThis module provides a thread-safe implementation of a bounded ring buffer\nthat supports:\n- Per-device locking for concurrent access\n- Flush-on-timeout: automatically flushes data when a timeout is exceeded\n- Bounded capacity ",
+          "repeat": 0,
+          "flush": {
+            "ok": true,
+            "endpoint": "/flush_cache",
+            "status": 200,
+            "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+          }
+        },
+        {
+          "prompt_tokens": 63718,
+          "cached_tokens": null,
+          "cached_tokens_reported": false,
+          "completion_tokens": 256,
+          "chunks": 107,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 7.1022,
+          "decode_s": 2.3838,
+          "wall_s": 9.486,
+          "prefill_tps": 8971.6,
+          "decode_tps": 106.97,
+          "e2e_tps": 26.99,
+          "content_sha256": "f92da2cbf9bdaf7823c34df3c98b7fe358856abb0c9c8197fcbcd515c0601fc0",
+          "full_sha256": "f92da2cbf9bdaf7823c34df3c98b7fe358856abb0c9c8197fcbcd515c0601fc0",
+          "content_preview": "The provided codebase consists of 303 identical `TelemetryAggregator` classes that perform simple count/sum/min/max aggregation over fixed time windows. It does **not** implement percentile estimation, sliding windows, lock-free concurrency, or snapshot isolation.\n\nBelow is a complete, production-ready implementation o",
+          "repeat": 1,
+          "flush": {
+            "ok": true,
+            "endpoint": "/flush_cache",
+            "status": 200,
+            "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+          }
+        }
+      ]
+    },
+    {
+      "target_ctx": 126000,
+      "repeats": 2,
+      "median_prompt_tokens": 125669,
+      "median_ttft_s": 19.6794,
+      "median_prefill_tps": 6386.1,
+      "median_decode_tps": 114.77,
+      "weighted_decode_tps": 114.58,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "prompt_tokens": 125669,
+          "cached_tokens": null,
+          "cached_tokens_reported": false,
+          "completion_tokens": 256,
+          "chunks": 91,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 19.5778,
+          "decode_s": 2.3162,
+          "wall_s": 21.894,
+          "prefill_tps": 6419.0,
+          "decode_tps": 110.09,
+          "e2e_tps": 11.69,
+          "content_sha256": "b3173132f4041bd5c1a725aad553da4341d26da49b8f312adc7fea28c3d2677a",
+          "full_sha256": "b3173132f4041bd5c1a725aad553da4341d26da49b8f312adc7fea28c3d2677a",
+          "content_preview": "# Bounded Ring Buffer with Flush-on-Timeout\n\nBelow is a complete, thread-safe Python module implementing a bounded ring buffer with flush-on-timeout, per-device locking, and comprehensive unit tests.\n\n```python\n\"\"\"\nbounded_ring_buffer.py\n\nA thread-safe bounded ring buffer with:\n  - Per-device locking (fine-grained conc",
+          "repeat": 0,
+          "flush": {
+            "ok": true,
+            "endpoint": "/flush_cache",
+            "status": 200,
+            "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+          }
+        },
+        {
+          "prompt_tokens": 125670,
+          "cached_tokens": null,
+          "cached_tokens_reported": false,
+          "completion_tokens": 256,
+          "chunks": 84,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 19.781,
+          "decode_s": 2.135,
+          "wall_s": 21.916,
+          "prefill_tps": 6353.1,
+          "decode_tps": 119.44,
+          "e2e_tps": 11.68,
+          "content_sha256": "8f1eef7744099d73ce86c19a27854ef6e93eeb21286899dad7e2da251050a00e",
+          "full_sha256": "8f1eef7744099d73ce86c19a27854ef6e93eeb21286899dad7e2da251050a00e",
+          "content_preview": "```python\n\"\"\"\nLock-free sliding-window percentile estimator (P50/P95/P99) with snapshot isolation.\n\nThis module provides a thread-safe, lock-free implementation of a sliding window\npercentile estimator that supports:\n- Ingestion of telemetry values with timestamps\n- Sliding window based on time\n- Percentile estimation ",
+          "repeat": 1,
+          "flush": {
+            "ok": true,
+            "endpoint": "/flush_cache",
+            "status": 200,
+            "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+          }
+        }
+      ]
+    }
+  ],
+  "niah_cells": [
+    {
+      "prompt_tokens": 63681,
+      "cached_tokens": null,
+      "cached_tokens_reported": false,
+      "completion_tokens": 132,
+      "chunks": 44,
+      "finish_reason": "stop",
+      "eos_reached": true,
+      "ttft_s": 7.2943,
+      "decode_s": 0.9674,
+      "wall_s": 8.2617,
+      "prefill_tps": 8730.2,
+      "decode_tps": 135.42,
+      "e2e_tps": 15.98,
+      "content_sha256": "313c669cb7daad637e2fed86033de418e145a5ff837fe47f317e5034e402b6de",
+      "full_sha256": "313c669cb7daad637e2fed86033de418e145a5ff837fe47f317e5034e402b6de",
+      "content_preview": "KESTREL-1C75 COBALT-2FD3 HELIOS-D23E\nThe log consists of 1,872 sequential telemetry records indexed from 000000 to 001871. Each record reports a nominal partition router heartbeat, balanced queue depth, and validated checkpoint checksums. The data indicates consistent performance across worker groups alpha, beta, gamma",
+      "target_ctx": 64000,
+      "flush": {
+        "ok": true,
+        "endpoint": "/flush_cache",
+        "status": 200,
+        "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+      },
+      "needles_expected": [
+        "KESTREL-1C75",
+        "COBALT-2FD3",
+        "HELIOS-D23E"
+      ],
+      "needles_found": {
+        "KESTREL-1C75": true,
+        "COBALT-2FD3": true,
+        "HELIOS-D23E": true
+      },
+      "needles_score": "3/3",
+      "niah_passed": true
+    },
+    {
+      "prompt_tokens": 125698,
+      "cached_tokens": null,
+      "cached_tokens_reported": false,
+      "completion_tokens": 168,
+      "chunks": 54,
+      "finish_reason": "stop",
+      "eos_reached": true,
+      "ttft_s": 20.0346,
+      "decode_s": 1.3626,
+      "wall_s": 21.3972,
+      "prefill_tps": 6274.0,
+      "decode_tps": 122.56,
+      "e2e_tps": 7.85,
+      "content_sha256": "76248a2f426116af1512a637a831838f99277cf7e96718f0094966e8c43f1af5",
+      "full_sha256": "76248a2f426116af1512a637a831838f99277cf7e96718f0094966e8c43f1af5",
+      "content_preview": "VAULT_CODE_1 = KESTREL-2D0F, VAULT_CODE_2 = COBALT-944F, VAULT_CODE_3 = HELIOS-B47E\n\nThe log consists of 3,696 sequential records indexed from 000000 to 003695. Each standard entry reports that the partition router heartbeat is nominal and queue depth is balanced. The records also confirm that checkpoint checksums have",
+      "target_ctx": 126000,
+      "flush": {
+        "ok": true,
+        "endpoint": "/flush_cache",
+        "status": 200,
+        "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation wi"
+      },
+      "needles_expected": [
+        "KESTREL-2D0F",
+        "COBALT-944F",
+        "HELIOS-B47E"
+      ],
+      "needles_found": {
+        "KESTREL-2D0F": true,
+        "COBALT-944F": true,
+        "HELIOS-B47E": true
+      },
+      "needles_score": "3/3",
+      "niah_passed": true
+    }
+  ],
+  "edit_cells": [],
+  "gpu_after": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "power_draw_w": 387.35,
+    "power_limit_w": 600.0,
+    "enforced_power_limit_w": 600.0,
+    "pl_ok": true,
+    "mem_used_mib": 80411.0,
+    "mem_total_mib": 97887.0,
+    "sm_clock_mhz": 2422.0,
+    "temp_c": 75.85
+  },
+  "pl_ok": true
+}

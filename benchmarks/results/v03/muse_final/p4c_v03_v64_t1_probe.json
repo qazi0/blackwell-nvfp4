@@ -1,0 +1,23 @@
+{
+  "prefix": "p4c_v03_v64_t1",
+  "mode": "c1_3800",
+  "temperature": 1.0,
+  "wall_s": 13.716,
+  "prof": {
+    "start": "200: Start profiling."
+  },
+  "runs": [
+    {
+      "prompt_tokens": 3844,
+      "cached_tokens": 0,
+      "completion_tokens": 512,
+      "ttft_s": 0.2487,
+      "decode_s": 13.4673,
+      "decode_tps": 37.94,
+      "finish_reason": "length",
+      "content_chars": 1738,
+      "reasoning_chars": 577,
+      "preview": "The repeated `TelemetryAggregator` is:\n\n* not thread-safe \u2014 `setdefault` + in-place mutation of the\n  `[count,sum,min,max]` list races under concurrent `ingest()`;\n* unbounded \u2014 `buckets` grows foreve"
+    }
+  ]
+}

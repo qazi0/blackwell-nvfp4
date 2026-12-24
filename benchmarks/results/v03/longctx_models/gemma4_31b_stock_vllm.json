@@ -1,0 +1,204 @@
+{
+  "schema_version": "v0.3-longctx-models-1",
+  "timestamp_utc": "2026-12-24T10:08:12Z",
+  "model": "gemma-4-31b-nvfp4",
+  "arm": "gemma4_31b_stock_vllm",
+  "engine": "vllm",
+  "disable_thinking": false,
+  "gpu_before": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "power_draw_w": 90.94,
+    "power_limit_w": 600.0,
+    "enforced_power_limit_w": 600.0,
+    "pl_ok": true,
+    "mem_used_mib": 84259.0,
+    "mem_total_mib": 97887.0,
+    "sm_clock_mhz": 2272.0,
+    "temp_c": 43.06
+  },
+  "kv_summary": {
+    "num_gpu_blocks": 10424,
+    "block_size": 64,
+    "max_total_num_tokens": 667136
+  },
+  "toks_per_block": 226.0,
+  "toks_per_line": 34.0,
+  "decode_cells": [
+    {
+      "target_ctx": 4096,
+      "repeats": 2,
+      "median_prompt_tokens": 3708,
+      "median_ttft_s": 0.3706,
+      "median_prefill_tps": 10004.5,
+      "median_decode_tps": 41.19,
+      "weighted_decode_tps": 41.19,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "prompt_tokens": 3708,
+          "cached_tokens": 0,
+          "cached_tokens_reported": true,
+          "completion_tokens": 256,
+          "chunks": 256,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 0.3715,
+          "decode_s": 6.1943,
+          "wall_s": 6.5658,
+          "prefill_tps": 9980.0,
+          "decode_tps": 41.17,
+          "e2e_tps": 38.99,
+          "content_sha256": "62a45d3f90d3146c387a3db1c0966431aa9bd21ee01da890d4e4c9f0fa568b7d",
+          "full_sha256": "62a45d3f90d3146c387a3db1c0966431aa9bd21ee01da890d4e4c9f0fa568b7d",
+          "content_preview": "Based on the provided repository snapshot, the existing `TelemetryAggregator` is a basic, non-thread-safe implementation that aggregates telemetry data into time-based buckets. To evolve this into a production-ready system, we need to implement a bounded ring buffer to prevent memory exhaustion, a mechanism to flush da",
+          "repeat": 0,
+          "flush": {
+            "ok": true,
+            "endpoint": "/reset_prefix_cache",
+            "status": 200,
+            "body": "{\"success\":true}"
+          }
+        },
+        {
+          "prompt_tokens": 3708,
+          "cached_tokens": 0,
+          "cached_tokens_reported": true,
+          "completion_tokens": 256,
+          "chunks": 256,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 0.3697,
+          "decode_s": 6.1875,
+          "wall_s": 6.5572,
+          "prefill_tps": 10028.9,
+          "decode_tps": 41.21,
+          "e2e_tps": 39.04,
+          "content_sha256": "f858c58f5af2ea0621ee16e6ef06b18bec55e8d2a9d9a852b10de5a4dd5ac24e",
+          "full_sha256": "f858c58f5af2ea0621ee16e6ef06b18bec55e8d2a9d9a852b10de5a4dd5ac24e",
+          "content_preview": "The provided codebase consists of multiple identical shards of a basic `TelemetryAggregator` that calculates running counts, means, mins, and maxes. To implement a **lock-free sliding-window percentile estimator** (P50, P95, P99) with **snapshot isolation**, we need to move beyond simple sums and use a data structure c",
+          "repeat": 1,
+          "flush": {
+            "ok": true,
+            "endpoint": "/reset_prefix_cache",
+            "status": 200,
+            "body": "{\"success\":true}"
+          }
+        }
+      ]
+    },
+    {
+      "target_ctx": 64000,
+      "repeats": 2,
+      "median_prompt_tokens": 63826,
+      "median_ttft_s": 10.8977,
+      "median_prefill_tps": 5856.9,
+      "median_decode_tps": 38.61,
+      "weighted_decode_tps": 38.61,
+      "max_cached_tokens": 0,
+      "runs": [
+        {
+          "prompt_tokens": 63826,
+          "cached_tokens": 0,
+          "cached_tokens_reported": true,
+          "completion_tokens": 256,
+          "chunks": 256,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 10.8624,
+          "decode_s": 6.6053,
+          "wall_s": 17.4677,
+          "prefill_tps": 5875.9,
+          "decode_tps": 38.61,
+          "e2e_tps": 14.66,
+          "content_sha256": "3ba43cabb4bbf0bfb19a89a9e7ed00747ededa5368acf0d751df11befe4e7653",
+          "full_sha256": "3ba43cabb4bbf0bfb19a89a9e7ed00747ededa5368acf0d751df11befe4e7653",
+          "content_preview": "Based on the provided repository snapshot, the existing `TelemetryAggregator` is a basic, non-thread-safe implementation that aggregates telemetry data into time-based buckets. To evolve this into a production-ready system, we need to implement a bounded ring buffer that handles data flushing based on both size and tim",
+          "repeat": 0,
+          "flush": {
+            "ok": true,
+            "endpoint": "/reset_prefix_cache",
+            "status": 200,
+            "body": "{\"success\":true}"
+          }
+        },
+        {
+          "prompt_tokens": 63826,
+          "cached_tokens": 0,
+          "cached_tokens_reported": true,
+          "completion_tokens": 256,
+          "chunks": 256,
+          "finish_reason": "length",
+          "eos_reached": false,
+          "ttft_s": 10.933,
+          "decode_s": 6.6028,
+          "wall_s": 17.5358,
+          "prefill_tps": 5837.9,
+          "decode_tps": 38.62,
+          "e2e_tps": 14.6,
+          "content_sha256": "25d2c8b36d67b2e7f58cd68987bfe38ec6b170e0768469aea577330e72345d44",
+          "full_sha256": "25d2c8b36d67b2e7f58cd68987bfe38ec6b170e0768469aea577330e72345d44",
+          "content_preview": "The provided codebase consists of a repeated `TelemetryAggregator` class that performs basic aggregation (count, mean, min, max) using a fixed-window approach (buckets based on floor division of timestamps). To evolve this into a **lock-free sliding-window percentile estimator**, we need to move from simple counters to",
+          "repeat": 1,
+          "flush": {
+            "ok": true,
+            "endpoint": "/reset_prefix_cache",
+            "status": 200,
+            "body": "{\"success\":true}"
+          }
+        }
+      ]
+    }
+  ],
+  "niah_cells": [
+    {
+      "prompt_tokens": 63685,
+      "cached_tokens": 0,
+      "cached_tokens_reported": true,
+      "completion_tokens": 124,
+      "chunks": 123,
+      "finish_reason": "stop",
+      "eos_reached": true,
+      "ttft_s": 10.977,
+      "decode_s": 3.184,
+      "wall_s": 14.161,
+      "prefill_tps": 5801.7,
+      "decode_tps": 38.63,
+      "e2e_tps": 8.76,
+      "content_sha256": "b291cd440f7c52722d35ae64c69cfe2616bb6e683b3dc6b4fbac18b96ad80761",
+      "full_sha256": "b291cd440f7c52722d35ae64c69cfe2616bb6e683b3dc6b4fbac18b96ad80761",
+      "content_preview": "VAULT_CODE_1 = KESTREL-700E, VAULT_CODE_2 = COBALT-6AAF, VAULT_CODE_3 = HELIOS-23FC\n\nThe log consists of a sequential series of telemetry records indexed by a four-digit timestamp. Each standard entry reports nominal heartbeat, balanced queue depth, and validated checksums for a specific worker group. These repetitive ",
+      "target_ctx": 64000,
+      "flush": {
+        "ok": true,
+        "endpoint": "/reset_prefix_cache",
+        "status": 200,
+        "body": "{\"success\":true}"
+      },
+      "needles_expected": [
+        "KESTREL-700E",
+        "COBALT-6AAF",
+        "HELIOS-23FC"
+      ],
+      "needles_found": {
+        "KESTREL-700E": true,
+        "COBALT-6AAF": true,
+        "HELIOS-23FC": true
+      },
+      "needles_score": "3/3",
+      "niah_passed": true
+    }
+  ],
+  "edit_cells": [],
+  "gpu_after": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "power_draw_w": 394.29,
+    "power_limit_w": 600.0,
+    "enforced_power_limit_w": 600.0,
+    "pl_ok": true,
+    "mem_used_mib": 86961.0,
+    "mem_total_mib": 97887.0,
+    "sm_clock_mhz": 2415.0,
+    "temp_c": 67.63
+  },
+  "pl_ok": true
+}

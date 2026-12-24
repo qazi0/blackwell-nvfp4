@@ -1,0 +1,240 @@
+{
+  "timestamp_utc": "2026-12-24T02:00:25Z",
+  "env": {
+    "torch_version": "2.15.0+cu134",
+    "cuda_version": "13.4",
+    "device_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "capability": [
+      12,
+      0
+    ],
+    "blackwell_nvfp4_file": "/opt/sglang/lib/python3.12/site-packages/blackwell_nvfp4/__init__.py",
+    "blackwell_nvfp4_version": "0.3.0",
+    "csrc_dir_present": false,
+    "nvidia_smi_gpu0": "NVIDIA RTX PRO 6000 Blackwell Server Edition, 600.00 W, 600.00 W, 29.69, 957 MiB, 97887 MiB"
+  },
+  "sections": {
+    "fp8_int8_swapab": {
+      "fp8": {
+        "mode0_per_ch_M=1": {
+          "pass": true,
+          "parity": {
+            "cosine": 0.9999986,
+            "max_abs_err": 0.031153,
+            "mean_abs_err": 0.004588,
+            "rel_l2_err": 0.001667,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 51.2,
+          "bw_gb_s": 865.3,
+          "tflops": 1.7
+        },
+        "mode0_per_ch_M=16": {
+          "pass": true,
+          "parity": {
+            "cosine": 0.9999986,
+            "max_abs_err": 0.042561,
+            "mean_abs_err": 0.004593,
+            "rel_l2_err": 0.001669,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 51.84,
+          "bw_gb_s": 854.6,
+          "tflops": 27.3
+        },
+        "mode0_per_ch_M=32": {
+          "pass": true,
+          "parity": {
+            "cosine": 0.9999985,
+            "max_abs_err": 0.061779,
+            "mean_abs_err": 0.004586,
+            "rel_l2_err": 0.001663,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 53.216,
+          "bw_gb_s": 832.5,
+          "tflops": 53.3
+        },
+        "mode0_per_ch_M=64": {
+          "pass": true,
+          "parity": {
+            "cosine": 0.9999987,
+            "max_abs_err": 0.061733,
+            "mean_abs_err": 0.004582,
+            "rel_l2_err": 0.001662,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 61.408,
+          "bw_gb_s": 721.4,
+          "tflops": 92.3
+        },
+        "mode1_blk128_M=1": {
+          "pass": true,
+          "parity": {
+            "cosine": 0.9999986,
+            "max_abs_err": 0.993774,
+            "mean_abs_err": 0.116774,
+            "rel_l2_err": 0.001665,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 51.168,
+          "bw_gb_s": 865.8
+        },
+        "mode1_blk128_M=16": {
+          "pass": true,
+          "parity": {
+            "cosine": 0.9999987,
+            "max_abs_err": 0.999939,
+            "mean_abs_err": 0.116703,
+            "rel_l2_err": 0.001657,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 53.248,
+          "bw_gb_s": 832.0
+        },
+        "mode1_blk128_M=64": {
+          "pass": true,
+          "parity": {
+            "cosine": 0.9999987,
+            "max_abs_err": 0.999939,
+            "mean_abs_err": 0.11675,
+            "rel_l2_err": 0.001656,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 73.728,
+          "bw_gb_s": 600.9
+        },
+        "fused_gate_up_swiglu_quant_M16": {
+          "pass": true,
+          "parity": {
+            "cosine": 0.9997325,
+            "max_abs_err": 210.402344,
+            "mean_abs_err": 6.254376,
+            "rel_l2_err": 0.02313,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 157.696
+        },
+        "mode2_mxfp8_M=16": {
+          "pass": true,
+          "parity": {
+            "cosine": 0.9999987,
+            "max_abs_err": 4094.5,
+            "mean_abs_err": 439.504181,
+            "rel_l2_err": 0.001663,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 55.296,
+          "bw_gb_s": 826.2
+        }
+      },
+      "int8": {
+        "gemm_M=1": {
+          "pass": true,
+          "path": "dp4a_gemv",
+          "parity": {
+            "cosine": 0.9999987,
+            "max_abs_err": 0.122776,
+            "mean_abs_err": 0.009417,
+            "rel_l2_err": 0.001623,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 51.2,
+          "bw_gb_s": 865.3,
+          "tflops": 1.7
+        },
+        "gemm_M=2": {
+          "pass": true,
+          "path": "s8_swapab_mma",
+          "parity": {
+            "cosine": 0.9999986,
+            "max_abs_err": 0.124897,
+            "mean_abs_err": 0.009564,
+            "rel_l2_err": 0.001654,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 51.2,
+          "bw_gb_s": 865.3,
+          "tflops": 3.5
+        },
+        "gemm_M=16": {
+          "pass": true,
+          "path": "s8_swapab_mma",
+          "parity": {
+            "cosine": 0.9999986,
+            "max_abs_err": 0.124878,
+            "mean_abs_err": 0.009535,
+            "rel_l2_err": 0.001664,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 51.424,
+          "bw_gb_s": 861.5,
+          "tflops": 27.6
+        },
+        "gemm_M=32": {
+          "pass": true,
+          "path": "s8_swapab_mma",
+          "parity": {
+            "cosine": 0.9999986,
+            "max_abs_err": 0.124966,
+            "mean_abs_err": 0.009575,
+            "rel_l2_err": 0.001656,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 53.28,
+          "bw_gb_s": 831.5,
+          "tflops": 53.2
+        },
+        "gemm_M=64": {
+          "pass": true,
+          "path": "s8_swapab_mma",
+          "parity": {
+            "cosine": 0.9999986,
+            "max_abs_err": 0.124912,
+            "mean_abs_err": 0.009596,
+            "rel_l2_err": 0.001665,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 55.328,
+          "bw_gb_s": 800.7,
+          "tflops": 102.5
+        },
+        "fused_gate_up_swiglu_M=16": {
+          "pass": true,
+          "parity": {
+            "cosine": 0.9999986,
+            "max_abs_err": 1.999451,
+            "mean_abs_err": 0.049429,
+            "rel_l2_err": 0.001675,
+            "nan_count": 0,
+            "inf_count": 0
+          },
+          "median_us": 90.112
+        }
+      },
+      "pass": true,
+      "elapsed_s": 0.52,
+      "status": "PASS"
+    }
+  },
+  "summary": {
+    "passed": 1,
+    "failed": 0,
+    "total": 1,
+    "all_passed": true
+  }
+}

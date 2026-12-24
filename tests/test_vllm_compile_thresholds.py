@@ -32,6 +32,8 @@ MATRIX_SCRIPT = REPO_ROOT / "benchmarks" / "run_dense_model_matrix.py"
 
 
 def _load_matrix_module():
+    if not MATRIX_SCRIPT.is_file():
+        pytest.skip("benchmarks/run_dense_model_matrix.py unavailable in clean-wheel test")
     spec = importlib.util.spec_from_file_location("run_dense_model_matrix", MATRIX_SCRIPT)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
