@@ -1,0 +1,70 @@
+{
+  "schema_version": "v0.3-phase5-cupti-cert-1",
+  "wheel_sha256": "44ed57c9fbcee748be85dbd6312710ee7978bf50ae7a82bdd5ee56317afe6c38",
+  "boot_cublaslt_autotune_entries": 74,
+  "live_autotune_after_boot": 0,
+  "direct_tree_mask_log": "[2026-12-24 18:51:28 PID245] MuseHybridSpec direct_tree_mask=True (cfg=True, runner=True, supports_bs=True, batch_cg=False, hooked=4, bs=1, V=64)",
+  "clean_29k_600w": {
+    "prompt_tokens": 28908,
+    "cached_tokens": 0,
+    "ttft_s": 1.5416,
+    "prefill_tps": 18751.6,
+    "needles_found": 3,
+    "needles_total": 3,
+    "content_sha256": "9a5a6665bb88db318dac186184b8b568aa958edc2a721146c16c5cad7d2c1949"
+  },
+  "cupti_29k_prefill": {
+    "total_kernel_count": 1272,
+    "span_ms": 1466.27,
+    "gpu_busy_ms": 1464.27,
+    "exposed_gaps_ms": 1.99,
+    "sm120_fp8_prefill_calls": 52,
+    "flashinfer_prefill_calls": 0,
+    "nvfp4_embedding_gather_calls": 1,
+    "nvfp4_embedding_gather_ms": 0.2294,
+    "buckets": {
+      "gemm_linear": {
+        "calls": 320,
+        "ms": 963.897
+      },
+      "sm120_fp8_prefill_attn": {
+        "calls": 52,
+        "ms": 243.96
+      },
+      "other": {
+        "calls": 586,
+        "ms": 148.114
+      },
+      "norm_quant_act_rope": {
+        "calls": 300,
+        "ms": 105.397
+      },
+      "memory_copy_memset": {
+        "calls": 13,
+        "ms": 2.677
+      },
+      "nvfp4_embedding_gather": {
+        "calls": 1,
+        "ms": 0.229
+      }
+    }
+  },
+  "cupti_v64_decode_runtime": {
+    "profiled_steps": 10,
+    "cudaLaunchKernel_total": 469,
+    "cudaLaunchKernel_per_step": 46.9,
+    "cudaGraphLaunch_total": 88,
+    "cudaMemcpyAsync_total": 337,
+    "cudaMemcpyAsync_per_step": 33.7,
+    "cudaStreamSynchronize_total": 86,
+    "cudaStreamSynchronize_per_step": 8.6,
+    "sync_total_ms": 72.5
+  },
+  "muse_step_prof_tail": [
+    "[2026-12-24 18:51:32 PID245] [MUSE_STEP_PROF] n=3 plen~174 modes={'stage1': 3} cg=3/3 avg_tau=6.667 eff_tps=359.5 | wall_round=18.544ms wall_in=4.375ms gpu_tot=18.101ms host_bubble=0.502ms suffix=0.110ms | draft=3.790ms tree=0.108ms prep=0.079ms verify=14.049ms accept=0.030ms compact=0.011ms draftkv=0.028ms",
+    "[2026-12-24 18:51:49 PID245] [MUSE_STEP_PROF] n=25 plen~285 modes={'stage1': 23, 'tier_b': 2} cg=25/25 avg_tau=4.520 eff_tps=252.0 | wall_round=17.938ms wall_in=4.149ms gpu_tot=17.677ms host_bubble=0.296ms suffix=0.067ms | draft=3.362ms tree=0.105ms prep=0.082ms verify=14.055ms accept=0.034ms compact=0.014ms draftkv=0.028ms",
+    "[2026-12-24 18:51:50 PID245] [MUSE_STEP_PROF] n=25 plen~380 modes={'stage1': 25} cg=25/25 avg_tau=3.600 eff_tps=205.1 | wall_round=17.555ms wall_in=4.009ms gpu_tot=17.353ms host_bubble=0.209ms suffix=0.054ms | draft=3.299ms tree=0.099ms prep=0.081ms verify=13.806ms accept=0.030ms compact=0.012ms draftkv=0.025ms",
+    "[2026-12-24 18:51:50 PID245] [MUSE_STEP_PROF] n=25 plen~482 modes={'stage1': 25} cg=25/25 avg_tau=4.480 eff_tps=257.1 | wall_round=17.424ms wall_in=3.998ms gpu_tot=17.205ms host_bubble=0.218ms suffix=0.055ms | draft=3.294ms tree=0.099ms prep=0.080ms verify=13.663ms accept=0.029ms compact=0.012ms draftkv=0.027ms",
+    "[2026-12-24 18:51:51 PID245] [MUSE_STEP_PROF] n=25 plen~614 modes={'stage1': 24, 'tier_b': 1} cg=25/25 avg_tau=4.920 eff_tps=282.5 | wall_round=17.418ms wall_in=4.005ms gpu_tot=17.212ms host_bubble=0.208ms suffix=0.055ms | draft=3.295ms tree=0.099ms prep=0.081ms verify=13.664ms accept=0.030ms compact=0.013ms draftkv=0.025ms"
+  ]
+}

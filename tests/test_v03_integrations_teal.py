@@ -939,11 +939,15 @@ class TestSglangAndVllmWiring:
             with patch.object(torch.cuda, "is_available", return_value=True):
                 with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
                     with patch.object(lh, "_a16_stream_key", return_value=(0, 999)):
-                        with patch.object(lh, "_a16_default_stream_key", return_value=(0, 0)):
-                            fp4_cap, sf_cap, al_cap = lh._get_a16_cublaslt_act_scratch(dev, 128, 256)
-                            assert fp4_cap.data_ptr() == base_fp4_ptr
-                            assert sf_cap.data_ptr() == base_sf_ptr
-                            assert al_cap.data_ptr() == base_al_ptr
+                        fp4_cap, sf_cap, al_cap = lh._get_a16_cublaslt_act_scratch(dev, 128, 256)
+                        assert fp4_cap.data_ptr() != base_fp4_ptr
+                        assert sf_cap.data_ptr() != base_sf_ptr
+                        assert al_cap.data_ptr() != base_al_ptr
+                    with patch.object(lh, "_a16_stream_key", return_value=(0, 0)):
+                        fp4_same, sf_same, al_same = lh._get_a16_cublaslt_act_scratch(dev, 128, 256)
+                        assert fp4_same.data_ptr() == base_fp4_ptr
+                        assert sf_same.data_ptr() == base_sf_ptr
+                        assert al_same.data_ptr() == base_al_ptr
 
             # 2) _quantize_bf16_to_nvfp4_for_cublaslt reuses scratch with zero torch.zeros on M=128 and M=300.
             lh._A16_CUBLASLT_SCRATCH[(0, 0)][1][: 512 * 16].fill_(0x5A)
@@ -1159,11 +1163,16 @@ class TestSglangAndVllmWiring:
                                     out = lh.run_a16_dynamic_cublaslt_nvfp4(x_128, w_fp4, w_sf, wgs, min_m=1)
                                     assert out is not None
                                     assert events == ["legacy"]
-                                    # Once default stream (0, 0) is warmed, capture uses dynamic quant!
+                                    # Warming default stream (0, 0) must NOT qualify capture stream (0, 777)!
                                     lh._DYN_AMAX_WARMED_STREAMS.add((0, 0))
                                     out2 = lh.run_a16_dynamic_cublaslt_nvfp4(x_128, w_fp4, w_sf, wgs, min_m=1)
                                     assert out2 is not None
-                                    assert events == ["legacy", "dyn"]
+                                    assert events == ["legacy", "legacy"]
+                                    # Once capture stream (0, 777) itself is warmed, capture uses dynamic quant!
+                                    lh._DYN_AMAX_WARMED_STREAMS.add((0, 777))
+                                    out3 = lh.run_a16_dynamic_cublaslt_nvfp4(x_128, w_fp4, w_sf, wgs, min_m=1)
+                                    assert out3 is not None
+                                    assert events == ["legacy", "legacy", "dyn"]
             finally:
                 torch.ops = orig_ops  # type: ignore[assignment]
 

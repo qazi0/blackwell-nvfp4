@@ -826,7 +826,7 @@ def test_phase4d_vllm_auto_registration_and_sglang_suffix_hooks(monkeypatch: pyt
     assert calls == ["neutral", "quant", "linear", "mlp_fusion", "suffix", "mtp_hybrid"]
 
     # 3) _prewarm_vllm_cublaslt_shapes deduplicates across 52 identical layers
-    vllm_lk._PREWARMED_VLLM_CUBLASLT_SHAPES.clear()
+    monkeypatch.setattr(vllm_lk, "_PREWARMED_VLLM_CUBLASLT_SHAPES", set())
     seen_batches: List[list] = []
 
     class _FakeClt:
@@ -875,8 +875,12 @@ def test_phase4d_vllm_auto_registration_and_sglang_suffix_hooks(monkeypatch: pyt
     assert ml_sess == 3 and cont_sess[:2] == [903, 904]
 
     # 5) register_suffix_hooks fails open with zero crash when SGLang is absent
+    monkeypatch.setenv("BLACKWELL_NVFP4_SGLANG_SUFFIX", "1")
     monkeypatch.setattr(sgl_suf, "_PATCHED", False)
     monkeypatch.setitem(sys.modules, "sglang.srt.speculative.ngram_worker", None)
+    spec_pkg = sys.modules.get("sglang.srt.speculative")
+    if spec_pkg is not None and hasattr(spec_pkg, "ngram_worker"):
+        monkeypatch.delattr(spec_pkg, "ngram_worker")
     sgl_suf.register_suffix_hooks()
     assert sgl_suf._PATCHED is False
 

@@ -848,8 +848,8 @@ class TestWave1StaticContracts:
         assert '"BLACKWELL_NVFP4_USE_NVFP4_QK"' in trt
         assert '"BLACKWELL_NVFP4_NVFP4_QK"' in trt
         assert 'os.environ.get("BLACKWELL_NVFP4_SPARSE_KV", "0") == "1"' in trt
-        assert 'os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "0") == "1"' in trt
-        assert 'os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "0") == "1"' in fi
+        assert 'os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "1")' in trt
+        assert 'os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "1")' in fi
 
 
 # =============================================================================
@@ -907,7 +907,7 @@ class TestFixPass1StaticContracts:
 
     def test_fp8_prefill_register_spill_fix(self) -> None:
         prefill = (REPO_ROOT / "csrc/kernels/sm120_fp8_prefill_attn.cuh").read_text(encoding="utf-8")
-        assert "__launch_bounds__(256, 1)" in prefill
+        assert "__launch_bounds__(128, 3)" in prefill
         assert "float qf[4][8];" not in prefill
         assert "float kf[4][8];" not in prefill
 
@@ -932,8 +932,8 @@ class TestFixPass1StaticContracts:
         assert "def _maybe_update_sm120_sparse_k_bounds(" in fi
         assert fi.count("self._maybe_update_sm120_sparse_k_bounds(layer, k, forward_batch)") >= 3
         # P1 #12: FlashInfer ragged FP8 prefill guards sinks + verify + reuses qo_indptr.
-        assert "and attention_sink is None" in fi
-        assert "and not forward_batch.forward_mode.is_target_verify()" in fi
+        assert "attention_sink is not None" in fi
+        assert "forward_batch.forward_mode.is_target_verify()" in fi
         assert "is_paged=False," in fi
         assert "cu_seqlens = qo_indptr_list[wrapper_idx][: bs_ext + 1]" in fi
 
@@ -1785,13 +1785,19 @@ class TestFixPass1RuntimeRegressions:
             "_FUSED_PREFILL_NORM_FP4_SUPPORTED",
             "_muse_attn_bridge_max_m",
             "_muse_cublaslt_prefill_enabled",
+            "_muse_fused_prefill_norm_enabled",
+            "_muse_interlayer_norm_fusion_enabled",
             "_muse_dev_index",
             "_muse_stream_ptr",
             "_muse_default_stream_ptr",
             "_muse_is_capturing",
             "_get_muse_prefill_ffn_scratch",
+            "_get_muse_prefill_dyn_fp4_scratch",
             "_prewarm_muse_cublaslt_prefill",
             "_has_swizzled_nvfp4_weights",
+            "_is_valid_bf16_norm_w",
+            "_can_use_fused_postnorm_add_rmsnorm_fp4_quant",
+            "_can_run_muse_prefill_next_qkvg_fusion",
             "_can_run_muse_attn_bridge",
             "_run_muse_attn_bridge",
             "_can_run_muse_cublaslt_prefill_ffn",
@@ -1992,7 +1998,7 @@ class TestFixPass1RuntimeRegressions:
         assert ns["_FUSED_PREFILL_NORM_FP4_SUPPORTED"] is False
         assert trace[0] == f"bf16_to_fp4:(256, {H // 2}):(256, {H // 16})"
 
-        # Boot pre-warm deduplication for (512, 4096, 8192) x (gate_up, down)
+        # Boot pre-warm deduplication for (512, 4096, 8192, 16384, 32768) x (gate_up, down)
         prewarm_calls: List[List[Tuple[int, int, int]]] = []
         monkeypatch.setenv("BLACKWELL_NVFP4_CUBLASLT_PREFILL", "1")
         monkeypatch.setattr(
@@ -2012,6 +2018,10 @@ class TestFixPass1RuntimeRegressions:
             (4096, H, I_DIM),
             (8192, 2 * I_DIM, H),
             (8192, H, I_DIM),
+            (16384, 2 * I_DIM, H),
+            (16384, H, I_DIM),
+            (32768, 2 * I_DIM, H),
+            (32768, H, I_DIM),
         ]
 
         # Default Attention-Bridge cap raised to M <= 64 (covering V=64 verify!)
@@ -2086,7 +2096,8 @@ class TestIteration3ACliffRegressions:
 
         # O(T) pre-quantization + transposed V_T + 41.5 KiB Ping-Pong cp.async.cg pipeline.
         assert "void sm120_prefill_init_tiles_kernel(" in fp8
-        assert "void sm120_prefill_kv_stats_kernel(" in fp8
+        assert "void sm120_prefill_kv_stats_partials_kernel(" in fp8
+        assert "void sm120_prefill_kv_stats_reduce_kernel(" in fp8
         assert "void sm120_prequant_kv_fp8_kernel(" in fp8
         assert "cp_async_16B_cg(" in fp8
         assert "cp_async_commit();" in fp8
@@ -2242,13 +2253,16 @@ class TestFixPass3StaticContracts:
         assert ops_cu.count('check_stride_aligned(k.size(0), fp.k_stride_page, 2, 16, "k", "page");') == 1
         assert ops_cu.count('check_stride_aligned(k.size(0), xp.k_stride_page, 2, 16, "k", "page");') == 1
 
-        # P0 #1 & P0 #2 in flashinfer_backend.py: global-only + sliced bt_p + exact window_left.
-        paged_blk = fi[fi.find("q_paged_3d = q.view(") : fi.find("o = prefill_wrapper_paged.forward(")]
-        assert "and layer.sliding_window_size < 0" in paged_blk
-        assert "max_kv_pages_p = max(" in paged_blk
-        assert "req_to_tok_all[\n                        forward_batch.req_pool_indices, :max_kv_cols_p" in paged_blk
+        # P0 #1 & P0 #2 in flashinfer_backend.py: unified _prepare_sm120_paged_fp8_prefill
+        # (supporting BOTH global and SWA layers with full->SWA translation, sliced bt_p,
+        # exact window_left, and self.device initialization before warmup).
+        assert "self.device = model_runner.device" in fi
+        paged_blk = fi[fi.find("q_paged_3d = q_3d_raw") : fi.find("o = prefill_wrapper_paged.forward(")]
+        assert "self._prepare_sm120_paged_fp8_prefill(" in paged_blk
         assert "window_left=layer.sliding_window_size," in paged_blk
         assert "window_left=paged_window_left," not in paged_blk
+        assert "max_kv_pages_p = max(1, (max_kv_len_p + self.page_size - 1) // self.page_size)" in fi
+        assert "forward_batch.req_pool_indices[:bs_p], :max_kv_cols_p" in fi
 
         # P0 #1 & P0 #2 in trtllm_mha_backend.py: cross-attn guard + sliced bt_fp8 + overlay marker.
         assert "self._sm120_overlay_nvfp4_attn = True" in trt
@@ -2426,12 +2440,19 @@ def test_p0_4_p1_4_p2_8_muse_glimmer_capture_safety_runtime(
         "_PREFILL_BF16_POOL_MAX_M",
         "_FUSED_PREFILL_NORM_FP4_SUPPORTED",
         "_muse_attn_bridge_max_m",
+        "_muse_cublaslt_prefill_enabled",
+        "_muse_fused_prefill_norm_enabled",
+        "_muse_interlayer_norm_fusion_enabled",
         "_muse_dev_index",
         "_muse_stream_ptr",
         "_muse_default_stream_ptr",
         "_muse_is_capturing",
         "_get_muse_prefill_ffn_scratch",
+        "_get_muse_prefill_dyn_fp4_scratch",
         "_has_swizzled_nvfp4_weights",
+        "_is_valid_bf16_norm_w",
+        "_can_use_fused_postnorm_add_rmsnorm_fp4_quant",
+        "_can_run_muse_prefill_next_qkvg_fusion",
         "_can_run_muse_attn_bridge",
         "_run_muse_cublaslt_prefill_ffn",
     }
@@ -2457,8 +2478,8 @@ def test_p0_4_p1_4_p2_8_muse_glimmer_capture_safety_runtime(
                 mod_body.append(node)
     exec(compile(ast.Module(body=mod_body, type_ignores=[]), "muse_glimmer.py", "exec"), ns)
 
-    # P1 #4: During capture, if capture-stream entry exists with smaller/missing buffer,
-    # _get_muse_prefill_ffn_scratch MUST reuse default_entry buffer instead of allocating.
+    # Capture-stream isolation: if capture-stream entry exists with smaller/missing buffer,
+    # _get_muse_prefill_ffn_scratch MUST allocate isolated buffers instead of aliasing default_entry.
     H, I_DIM, K_O = 256, 512, 256
     ns["_PREFILL_FFN_SCRATCH"].clear()
     state = {"capturing": False, "stream": 0, "default": 0}
@@ -2474,12 +2495,12 @@ def test_p0_4_p1_4_p2_8_muse_glimmer_capture_safety_runtime(
     ns["_get_muse_prefill_ffn_scratch"](torch.device("cpu"), 128, H, I_DIM, need_res_buf=False)
     assert "res_buf" not in ns["_PREFILL_FFN_SCRATCH"][(0, 77)]
 
-    # Now capture on stream=77 requesting M=256 WITH res_buf: MUST hit default_entry[0, 0] for both!
+    # Capture on stream=77 requesting M=256 WITH res_buf: MUST NOT alias default_entry[0, 0]!
     state["capturing"] = True
     cap_bufs = ns["_get_muse_prefill_ffn_scratch"](torch.device("cpu"), 256, H, I_DIM, need_res_buf=True)
-    assert cap_bufs[0].data_ptr() == def_bufs[0].data_ptr()  # act_fp4 from default_entry
+    assert cap_bufs[0].data_ptr() != def_bufs[0].data_ptr()  # isolated act_fp4
     assert cap_bufs[6] is not None and def_bufs[6] is not None
-    assert cap_bufs[6].data_ptr() == def_bufs[6].data_ptr()  # res_buf from default_entry
+    assert cap_bufs[6].data_ptr() != def_bufs[6].data_ptr()  # isolated res_buf
 
     class _FakeCudaTensor(torch.Tensor):
         @staticmethod
@@ -2582,9 +2603,10 @@ def test_p0_4_p1_4_p2_8_muse_glimmer_capture_safety_runtime(
     ns["_run_muse_cublaslt_prefill_ffn"](fake_layer, x_256, pre_add_residual=x_256)
     assert probe_calls == ["fused_add_rmsnorm_fp4"]
 
-    # #130 Live-Silicon P0 CUDA-Graph UAF Regression:
-    # 1) Warm default stream at M=512 -> capture M=416 -> eager grow to M=4096 (FP4) and M=768 (BF16).
+    # #130 Live-Silicon P0 CUDA-Graph UAF Regression + Cross-Stream Isolation:
+    # 1) Warm stream 0 at M=512 -> capture M=416 on SAME stream 0 -> eager grow to M=4096 / M=768.
     #    Every previously captured Tensor MUST stay alive in _PREFILL_FFN_RETIRED_SCRATCH (zero UAF!).
+    # 2) Capture on a DIFFERENT unwarmed stream 77 MUST NOT alias stream 0's mutable scratch buffers.
     import gc
     import weakref
 
@@ -2598,9 +2620,15 @@ def test_p0_4_p1_4_p2_8_muse_glimmer_capture_safety_runtime(
     orig_refs = {k: weakref.ref(t) for k, t in orig_entry.items()}
     orig_ptrs = {k: int(t.data_ptr()) for k, t in orig_entry.items()}
 
-    # Simulate prefill CUDA graph capture at M=416 on transient capture stream 77.
+    # Capturing on an unwarmed non-default stream 77 must allocate isolated buffers (zero aliasing).
     state["capturing"] = True
     state["stream"] = 77
+    iso_bufs = ns["_get_muse_prefill_ffn_scratch"](torch.device("cpu"), 416, H, I_DIM, need_res_buf=True)
+    iso_ptrs = {int(t.data_ptr()) for t in iso_bufs if t is not None}
+    assert iso_ptrs.isdisjoint(orig_ptrs.values()), "Unwarmed capture stream aliased default-stream scratch!"
+
+    # Capturing on the SAME warmed stream 0 reuses stream 0's scratch and pins it against eager growth UAF.
+    state["stream"] = 0
     ns["_get_muse_prefill_ffn_scratch"](torch.device("cpu"), 416, H, I_DIM, need_res_buf=True)
     assert all(ptr in ns["_PREFILL_FFN_CAPTURED_PTRS"] for ptr in orig_ptrs.values())
 
@@ -2623,7 +2651,7 @@ def test_p0_4_p1_4_p2_8_muse_glimmer_capture_safety_runtime(
     assert fp4_pre[2] is None and fp4_pre[5] is None and fp4_pre[6] is None
     ns["_get_muse_prefill_ffn_scratch"](torch.device("cpu"), 512, H, I_DIM, need_res_buf=True)
     state["capturing"] = True
-    state["stream"] = 77
+    state["stream"] = 0
     ns["_get_muse_prefill_ffn_scratch"](torch.device("cpu"), 416, H, I_DIM, need_res_buf=True)
     state["capturing"] = False
     state["stream"] = 0
@@ -2860,18 +2888,59 @@ def test_phase4c_item4_flashinfer_two_stage_radix_prefix_fp8_prefill() -> None:
         ("sm120_fp8_prefill", (1, 129), [0, 8192], [8204], 8192, -1, "NHD"),
     ]
 
-    # 2) SWA layer (sliding_window_size=2047) MUST fail closed to 2-stage FlashInfer + tail store.
+    # 2) SWA layer (sliding_window_size=2047) on a plain single-pool BF16 cache MUST ALSO
+    #    dispatch single-pass paged SM120 FP8 prefill with window_left=2047 (zero silent fallback!).
     layer_swa = SimpleNamespace(**{**layer_global.__dict__, "layer_id": 0, "sliding_window_size": 2047})
     events.clear()
     backend.forward_extend(q, k, v, layer_swa, fb, save_kv_cache=True)
+    assert events == [
+        "kv_store",
+        "k_bounds",
+        ("sm120_fp8_prefill", (1, 129), [0, 8192], [8204], 8192, 2047, "NHD"),
+    ]
+
+    # 2b) SWA layer backed by SWAKVPool MUST translate req_to_token via full_to_swa_index_mapping
+    #     and dispatch sm120_fp8_prefill with translated SWA page IDs!
+    backend.use_sliding_window_kv_pool = True
+    full_to_swa = torch.full((4096 * page_size,), -1, dtype=torch.int64)
+    # Map full pages 0..128 to reversed SWA pages (200 - pg) to verify exact translation!
+    for pg in range(129):
+        full_to_swa[pg * page_size : (pg + 1) * page_size] = (200 - pg) * page_size + torch.arange(page_size)
+    backend.token_to_kv_pool.full_to_swa_index_mapping = full_to_swa
+    captured_bts: List[torch.Tensor] = []
+    orig_fp8 = backend._sm120_nvfp4_attn_mod.fp8_prefill_attn
+
+    def _capture_fp8(*a, **kw):
+        captured_bts.append(kw["block_tables"].clone())
+        return orig_fp8(*a, **kw)
+
+    backend._sm120_nvfp4_attn_mod.fp8_prefill_attn = _capture_fp8
+    events.clear()
+    backend.forward_extend(q, k, v, layer_swa, fb, save_kv_cache=True)
+    assert events == [
+        "kv_store",
+        "k_bounds",
+        ("sm120_fp8_prefill", (1, 129), [0, 8192], [8204], 8192, 2047, "NHD"),
+    ]
+    assert captured_bts[-1][0, :4].tolist() == [200, 199, 198, 197]
+    assert captured_bts[-1][0, 128].item() == 72
+
+    # 2c) Missing full_to_swa_index_mapping on an SWAKVPool SWA layer MUST fail closed cleanly
+    #     to 2-stage FlashInfer instead of indexing the SWA pool with raw full-pool IDs!
+    backend.token_to_kv_pool.full_to_swa_index_mapping = None
+    backend._sm120_nvfp4_attn_mod.fp8_prefill_attn = orig_fp8
+    events.clear()
+    backend.forward_extend(q, k, v, layer_swa, fb, save_kv_cache=True)
     assert events == ["fi_ragged0", "fi_paged0", "merge_state", "kv_store", "k_bounds"]
+    backend.use_sliding_window_kv_pool = False
 
     # 3) save_kv_cache=False MUST fail closed to 2-stage FlashInfer (never assumes new KV in pool).
     events.clear()
     backend.forward_extend(q, k, v, layer_global, fb, save_kv_cache=False)
     assert events == ["fi_ragged1", "fi_paged1", "merge_state"]
 
-    # 4) prefill_uses_dequant_workspace=True MUST fail closed to 2-stage FlashInfer.
+    # 4) prefill_uses_dequant_workspace=True MUST fail closed on global NVFP4 layers,
+    #    while hybrid_nvfp4_full_bf16_swa=True STILL allows SWA BF16 layers to run FP8 prefill!
     backend.prefill_uses_dequant_workspace = True
     backend.token_to_kv_pool.get_flashinfer_dequant_workspace_kv_buffer = lambda *a, **k: (k_pool, v_pool)
     backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
@@ -2880,3 +2949,986 @@ def test_phase4c_item4_flashinfer_two_stage_radix_prefix_fp8_prefill() -> None:
     events.clear()
     backend.forward_extend(q, k, v, layer_global, fb, save_kv_cache=True)
     assert events == ["fi_ragged1", "fi_paged1", "merge_state", "kv_store", "k_bounds"]
+
+    backend.token_to_kv_pool.hybrid_nvfp4_full_bf16_swa = True
+    events.clear()
+    backend.forward_extend(q, k, v, layer_swa, fb, save_kv_cache=True)
+    assert events == [
+        "kv_store",
+        "k_bounds",
+        ("sm120_fp8_prefill", (1, 129), [0, 8192], [8204], 8192, 2047, "NHD"),
+    ]
+
+
+# =============================================================================
+# 10. SM120a SWA FP8 Prefill Optimization, Diagnostic Counters & Cascade Routing
+# =============================================================================
+
+
+@requires_repo_src
+def test_sm120_fp8_prefill_swa_tile_skip_and_optimization_contracts() -> None:
+    """Verify SWA active-window tile trimming, L2-friendly grid order, PV loop flip, and zero-copy ragged."""
+    fp8 = (REPO_ROOT / "csrc/kernels/sm120_fp8_prefill_attn.cuh").read_text(encoding="utf-8")
+    ops_cu = (REPO_ROOT / "csrc/bindings/nvfp4_attn_ops.cu").read_text(encoding="utf-8")
+    fi = (REPO_ROOT / "sglang_overlays/python/flashinfer_backend.py").read_text(encoding="utf-8")
+    trt = (REPO_ROOT / "sglang_overlays/python/trtllm_mha_backend.py").read_text(encoding="utf-8")
+
+    # SWA active-window tile trimming in Stage 0A/0B/0C/1 + C++ scratch allocation.
+    assert "int32_t* kv_tile_offset;" in fp8
+    assert "fp.kv_tile_offset = reinterpret_cast<int32_t*>(base + off);" in ops_cu
+    assert "const int32_t seq_min_k = (p.window_left >= 0) ? max(0, prefix_len - p.window_left) : 0;" in fp8
+    assert "if (abs_tok < min_k || abs_tok >= kv_len) continue;" in fp8
+    assert "if (abs_tok < min_k || abs_tok >= kv_len) return nullptr;" in fp8
+    assert "const uint32_t first_tile = max(tile_off_b, static_cast<uint32_t>(min_visible_k) / BN);" in fp8
+    assert "const int64_t swa_tiles_ub = (window_left >= 0)" in ops_cu
+
+    # SM120a throughput optimizations: BM=64 128-thread 3-CTA/SM (32.5 KiB SMEM, 168 regs/thread),
+    # cp_async_wait<1>() double-overlapped K(nxt) prefetch, strided 128-bit Stage 0B,
+    # reversed q_tile GQA L2 grid, double-buffered qa, folded log2(448) softmax, outer-nh PV.
+    assert "static_assert(sizeof(Fp8PrefillSmem) <= 33280u" in fp8
+    assert "__launch_bounds__(128, 3)" in fp8
+    assert "cp_async_wait<1>();" in fp8
+    assert "const dim3 grid_stats(" in fp8
+    assert "const uint32_t q_tile = (num_q64_tiles - 1u) - blockIdx.y;" in fp8
+    assert "const dim3 grid_attn(params.num_qo_heads * params.batch_size, params.max_q_tiles * 2u, 1u);" in fp8
+    assert "uint32_t qa_cur[4], qa_nxt[4];" in fp8
+    assert "constexpr float kLog2Fp8Max = 8.807354922057604f;" in fp8
+    assert "*reinterpret_cast<const float2*>(&smem.sK_scale[stage][k0_loc])" in fp8
+    pv_start = fp8.find("// 2D. Direct-into-o_acc FP32 PV")
+    assert pv_start != -1
+    pv_blk = fp8[pv_start : pv_start + 1200]
+    assert pv_blk.find("for (uint32_t nh = 0; nh < 2u; ++nh)") < pv_blk.find("for (uint32_t dp = 0; dp < 8u; ++dp)")
+
+    # bf16_swa_attn exposes optional lse_out for BF16 Cascade shared-prefix merge.
+    assert "bool causal, Tensor(c!)? lse_out=None) -> ()" in ops_cu
+
+    # Zero-atomic bit-exact deterministic KV stats reduction (kills #195 float atomicAdd drift!).
+    stage0a_onward = fp8[fp8.find("Stage 0A:") :]
+    assert "atomicAdd(" not in stage0a_onward
+    assert "atomicMax(" not in stage0a_onward
+    assert "sm120_prefill_kv_stats_partials_kernel" in fp8
+    assert "sm120_prefill_kv_stats_reduce_kernel" in fp8
+    assert "fp.v_amax_partials = reinterpret_cast<float*>(base + off);" in ops_cu
+    assert "fp.k_mean_partials = reinterpret_cast<float*>(base + off);" in ops_cu
+
+    # Zero-copy strided Q support (-19.1 ms 52x direct_copy_kernel_cuda elimination on 29K!).
+    assert "int64_t q_stride_tok;" in fp8
+    assert "fp.q_stride_tok = q.stride(0);" in ops_cu
+    assert "xp.q_stride_tok = q.stride(0);" in ops_cu
+    assert "q_3d_raw = q.view(-1, layer.tp_q_head_num, layer.head_dim)" in fi
+
+    # FlashInfer Bug #1 fix + self.req_to_token_pool lookup (#171) + hit/miss counters + Cascade wiring
+    # + sync-free SWA kv_indices translation (#201/#208: avoids 2x cudaStreamSynchronize/round and
+    # translates all `paged_kernel_lens_sum + draft_token_num * bs` entries for EAGLE_VERIFY & DFLASH_VERIFY!).
+    assert "self.device = model_runner.device" in fi
+    assert 'getattr(self, "req_to_token_pool", None)' in fi
+    assert "def _record_sm120_fp8_prefill_hit(" in fi
+    assert "def _record_sm120_fp8_prefill_miss(" in fi
+    assert "cascade_extend_plan" in fi
+    assert "nvfp4_cascade_prefix_merge(" in fi
+    assert "in (SpecInputType.EAGLE_VERIFY, SpecInputType.DFLASH_VERIFY)" in fi
+    assert "int(paged_kernel_lens_sum) + int(spec_info.draft_token_num) * bs" in fi
+
+    # Runtime regression test for #208: DFLASH_VERIFY & EAGLE_VERIFY SWA translation on >2047 prompts
+    # MUST translate all `paged_kernel_lens_sum + draft_token_num * bs` entries without reading `kv_indptr[-1]`.
+    import ast
+
+    fi_tree = ast.parse(fi, filename="flashinfer_backend.py")
+    updater_cls = next(
+        n for n in fi_tree.body if isinstance(n, ast.ClassDef) and n.name == "FlashInferIndicesUpdaterPrefill"
+    )
+    cbf_node = next(
+        n for n in updater_cls.body if isinstance(n, ast.FunctionDef) and n.name == "call_begin_forward"
+    )
+
+    class _SpecInputType:
+        EAGLE_VERIFY = "EAGLE_VERIFY"
+        DFLASH_VERIFY = "DFLASH_VERIFY"
+        EAGLE_DRAFT_EXTEND = "EAGLE_DRAFT_EXTEND"
+
+    class _IdSpaceKind:
+        SLIDING_WINDOW = "SLIDING_WINDOW"
+        FULL = "FULL"
+
+    class _SpecInput:
+        pass
+
+    class _NoSyncIndptr:
+        def __getitem__(self, idx):
+            raise AssertionError("call_begin_forward must NOT read kv_indptr[-1] for EAGLE_VERIFY/DFLASH_VERIFY")
+
+    cbf_ns: Dict[str, Any] = {
+        "torch": torch,
+        "Optional": Optional,
+        "SpecInput": _SpecInput,
+        "SpecInputType": _SpecInputType,
+        "IdSpaceKind": _IdSpaceKind,
+        "WindowRead": Any,
+        "IterationIds": Any,
+        "MultiItemScoringParams": Any,
+        "BatchPrefillWithRaggedKVCacheWrapper": Any,
+        "BatchPrefillWithPagedKVCacheWrapper": Any,
+        "fast_prefill_plan": object(),
+        "_verify_plan_uniform_q_len": lambda _s: None,
+    }
+    exec(compile(ast.Module(body=[cbf_node], type_ignores=[]), "flashinfer_backend.py", "exec"), cbf_ns)
+
+    if torch is None:
+        return
+
+    for mode_name, draft_k in ((_SpecInputType.DFLASH_VERIFY, 8), (_SpecInputType.EAGLE_VERIFY, 64)):
+        bs_t = 2
+        prefix_sum = 2047 * bs_t
+        total_toks = prefix_sum + draft_k * bs_t
+        kv_buf = torch.arange(1, total_toks + 17, dtype=torch.int32)
+        translated_slices: List[int] = []
+
+        class _Spec(_SpecInput):
+            spec_input_type = mode_name
+            draft_token_num = draft_k
+            num_tokens_per_req = draft_k
+
+            def generate_attn_arg_prefill(self, **kw):
+                return kv_buf, _NoSyncIndptr(), torch.tensor([0, draft_k, 2 * draft_k], dtype=torch.int32), None
+
+        class _Upd:
+            call_begin_forward = cbf_ns["call_begin_forward"]
+            attn_backend = SimpleNamespace(runner_ids=SimpleNamespace(reads_are_translated=False))
+            _swa_kv_pool = object()
+            _swa_space = SimpleNamespace(
+                ids=lambda t: (translated_slices.append(int(t.numel())) or (t + 100000))
+            )
+            num_qo_heads = 32
+            num_kv_heads = 2
+            head_dim = 128
+            q_data_type = torch.bfloat16
+            data_type = torch.bfloat16
+            kv_last_page_len = torch.ones((4,), dtype=torch.int32)
+
+        wrapper_p = SimpleNamespace(
+            is_cuda_graph_enabled=False,
+            _custom_mask_buf=None,
+            begin_forward=lambda *a, **kw: None,
+        )
+        _Upd().call_begin_forward(
+            None,
+            wrapper_p,
+            torch.arange(bs_t, dtype=torch.int32),
+            torch.full((bs_t,), 2047, dtype=torch.int32),
+            prefix_sum,
+            torch.full((bs_t,), 4096, dtype=torch.int32),
+            None,
+            None,
+            None,
+            None,
+            False,
+            _Spec(),
+            use_sliding_window_kv_pool=True,
+            plan=None,
+        )
+        assert translated_slices == [total_toks], (
+            f"{mode_name} must translate all {total_toks} SWA kv_indices, got {translated_slices}"
+        )
+        assert int(kv_buf[total_toks - 1].item()) == total_toks + 100000
+        assert int(kv_buf[total_toks].item()) == total_toks + 1  # untouched sentinel past active prefix
+
+    # Regression test for #210: DFLASH_VERIFY passes expanded `seq_lens_cpu = prefix + K`
+    # while GPU `seq_lens = prefix`; test prefix=7, 2045 (boundary!), 32000, live_cpu=None,
+    # padded len(live_cpu) != bs, and ragged_verify_layout fallback.
+    usw_node = next(
+        n for n in updater_cls.body if isinstance(n, ast.FunctionDef) and n.name == "update_sliding_window"
+    )
+    usw_ns = dict(cbf_ns)
+    usw_ns["window_read"] = lambda seq_lens, prefix_lens, window, prefix_only: SimpleNamespace(
+        lens=torch.clamp(seq_lens, max=window),
+        start=torch.clamp(seq_lens - window, min=0),
+        window=window,
+        window_left=window,
+    )
+    usw_ns["List"] = List
+    exec(compile(ast.Module(body=[usw_node], type_ignores=[]), "flashinfer_backend.py", "exec"), usw_ns)
+
+    for pref, live_opt, gpu_seq, expected_sum, expected_last in [
+        (7, torch.tensor([7], dtype=torch.int32), [7], 7, 15),
+        (2045, torch.tensor([2045], dtype=torch.int32), [2045], 2045, 2053),
+        (32000, torch.tensor([32000], dtype=torch.int32), [32000], 2047, 2055),
+        (7, None, [7], 7, 15),
+        (7, torch.tensor([7], dtype=torch.int32), [7, 1], 8, 24),  # padded bs=2 != len(live_cpu)=1
+    ]:
+        bs_d = len(gpu_seq)
+        k_draft = 8
+        captured_swa: List[Tuple[int, int]] = []
+
+        class _SpecD(_SpecInput):
+            spec_input_type = _SpecInputType.DFLASH_VERIFY
+            draft_token_num = k_draft
+            num_tokens_per_req = k_draft
+            live_seq_lens_cpu = live_opt
+            ragged_verify_layout = None
+
+            def generate_attn_arg_prefill(self, *, paged_kernel_lens_sum, **kw):
+                buf = torch.arange(1, expected_last + 16, dtype=torch.int32)
+                return buf, _NoSyncIndptr(), torch.zeros(bs_d + 1, dtype=torch.int32), None
+
+        class _Upd2:
+            update_sliding_window = usw_ns["update_sliding_window"]
+            call_begin_forward = cbf_ns["call_begin_forward"]
+            attn_backend = SimpleNamespace(
+                runner_ids=SimpleNamespace(reads_are_translated=False),
+                token_to_kv_pool=SimpleNamespace(hybrid_nvfp4_full_bf16_swa=False),
+            )
+            sliding_window_size = 2047
+            _swa_kv_pool = object()
+            _swa_space = SimpleNamespace(
+                ids=lambda t: (captured_swa.append((int(t.numel()), int(t[-1].item()))) or (t + 100000))
+            )
+            prefill_wrappers_ragged = [None, None]
+            kv_indptr = [torch.zeros(bs_d + 1, dtype=torch.int32), torch.zeros(bs_d + 1, dtype=torch.int32)]
+            qo_indptr = [torch.zeros(bs_d + 1, dtype=torch.int32), torch.zeros(bs_d + 1, dtype=torch.int32)]
+            num_qo_heads = 32
+            num_kv_heads = 2
+            head_dim = 128
+            q_data_type = torch.bfloat16
+            data_type = torch.bfloat16
+            kv_last_page_len = torch.ones((bs_d + 1,), dtype=torch.int32)
+
+        def _fake_cbf(self_u, wr, wp, rpi, pkl, pkls, *rest, use_sliding_window_kv_pool=False, **kw):
+            if use_sliding_window_kv_pool:
+                assert pkls == expected_sum, f"pref={pref} live={live_opt} got sum={pkls} != {expected_sum}"
+                cbf_ns["call_begin_forward"](
+                    self_u, wr, wp, rpi, pkl, pkls, *rest,
+                    use_sliding_window_kv_pool=True, **kw,
+                )
+
+        _Upd2.call_begin_forward = _fake_cbf
+        w_noop = SimpleNamespace(
+            is_cuda_graph_enabled=False, _custom_mask_buf=None, begin_forward=lambda *a, **kw: None
+        )
+        _Upd2().update_sliding_window(
+            torch.arange(bs_d, dtype=torch.int32),
+            torch.tensor(gpu_seq, dtype=torch.int32),
+            torch.tensor([x + k_draft for x in gpu_seq], dtype=torch.int32),
+            sum(gpu_seq),
+            None,
+            [w_noop, w_noop],
+            False,
+            None,
+            _SpecD(),
+            plan=None,
+        )
+        assert captured_swa == [(expected_last, expected_last)], (
+            f"pref={pref} live={live_opt}: expected exact {expected_last} translated entries, got {captured_swa}"
+        )
+
+    # Ragged verify layout MUST fall back to kv_indptr[-1] cleanly.
+    rag_fallback_hit: List[bool] = []
+
+    class _IndptrTrack:
+        def __getitem__(self, idx):
+            rag_fallback_hit.append(True)
+            return 12
+
+    class _SpecRag(_SpecInput):
+        spec_input_type = _SpecInputType.DFLASH_VERIFY
+        draft_token_num = 8
+        num_tokens_per_req = 8
+        ragged_verify_layout = object()
+
+        def generate_attn_arg_prefill(self, **kw):
+            return torch.arange(1, 30, dtype=torch.int32), _IndptrTrack(), torch.zeros(2, dtype=torch.int32), None
+
+    class _UpdRag:
+        call_begin_forward = cbf_ns["call_begin_forward"]
+        attn_backend = SimpleNamespace(runner_ids=SimpleNamespace(reads_are_translated=False))
+        _swa_kv_pool = object()
+        _swa_space = SimpleNamespace(ids=lambda t: t)
+        num_qo_heads = 32
+        num_kv_heads = 2
+        head_dim = 128
+        q_data_type = torch.bfloat16
+        data_type = torch.bfloat16
+        kv_last_page_len = torch.ones((2,), dtype=torch.int32)
+
+    _UpdRag().call_begin_forward(
+        None,
+        SimpleNamespace(is_cuda_graph_enabled=False, _custom_mask_buf=None, begin_forward=lambda *a, **kw: None),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([7], dtype=torch.int32),
+        7,
+        torch.tensor([7], dtype=torch.int32),
+        None,
+        None,
+        None,
+        None,
+        False,
+        _SpecRag(),
+        use_sliding_window_kv_pool=True,
+        plan=None,
+    )
+    assert rag_fallback_hit == [True]
+
+    # TRTLLM MHA Cascade wiring (with BF16 K<=2 gate) + FP8 prefill diagnostics.
+    assert "cascade_plan: Optional[tuple] = None" in trt
+    assert "bf16_cascade_max_q_len" in trt
+    assert "detect_shared_prefix_pages(" in trt
+    assert "nvfp4_cascade_shared_prefix_attn(" in trt
+    assert "bf16_cascade_shared_prefix_attn(" in trt
+
+
+@requires_torch
+@pytest.mark.parametrize("window_left", [2047, 4095])
+def test_swa_tile_skipping_evicted_prefix_isolation_and_folded_fp8_parity(
+    window_left: int,
+) -> None:
+    """Prove SWA Stage 0A/0B/0C/1 tile trimming skips evicted prefix tokens & hits cos >= 0.999."""
+    torch.manual_seed(2026 + window_left)
+    BN = 64
+    BM = 64
+    D = 128
+    # Simulate chunked prefill with evicted SWA prefix (< prefix_len - window_left):
+    # use realistic relative geometry scaled so CPU test finishes in < 100 ms.
+    prefix_len = window_left + 195  # non-tile-aligned boundary inside tile!
+    q_len = 300                     # non-BM-aligned tail!
+    kv_len = prefix_len + q_len
+    sm_scale = D**-0.5
+
+    seq_min_k = max(0, prefix_len - window_left)
+    first_tile_b = seq_min_k >> 6
+    end_tile_b = (kv_len + 63) >> 6
+    assert seq_min_k == 195
+    assert first_tile_b == 3  # tiles 0, 1, 2 completely skipped; tokens 192..194 masked in tile 3!
+
+    q = torch.randn((q_len, D), dtype=torch.bfloat16)
+    k = torch.randn((kv_len, D), dtype=torch.bfloat16)
+    v = torch.randn((kv_len, D), dtype=torch.bfloat16)
+    # Add realistic transformer structure: Smooth-K DC outlier channel + local/semantic alignment
+    # (pure i.i.d. N(0,1) over 4096 keys cancels true signal by 1/sqrt(4096)=64x).
+    k[:, 0] += 8.0
+    q[:, :16] += 1.5
+    k[:, :16] += 1.5
+    for qi_i in range(q_len):
+        k[prefix_len + qi_i] = q[qi_i] * 1.2 + k[prefix_len + qi_i] * 0.5
+
+    # Poison ALL evicted prefix positions [0 .. seq_min_k - 1] with NaN/huge garbage
+    # mirroring evicted SWAKVPool dummy slots!
+    k_poison = k.clone()
+    v_poison = v.clone()
+    k_poison[:seq_min_k] = float("nan")
+    v_poison[:seq_min_k] = float("nan")
+
+    # Exact FP32 reference over active window [max(0, q_abs - window_left), q_abs].
+    qf = q.float()
+    kf = k.float()
+    vf = v.float()
+    q_abs = torch.arange(q_len) + prefix_len
+    k_abs = torch.arange(kv_len)
+    vis = (k_abs[None, :] <= q_abs[:, None]) & (k_abs[None, :] >= (q_abs[:, None] - window_left))
+    ref_logits = (qf @ kf.T) * sm_scale
+    ref_logits = ref_logits.masked_fill(~vis, float("-inf"))
+    ref_out = torch.softmax(ref_logits, dim=-1) @ vf
+
+    # Simulate exact sm120_fp8_prefill_attn Stage 0B/0C/1 on poisoned K/V with folded log2(448):
+    # Stage 0B reads ONLY [seq_min_k .. kv_len - 1] (never touches NaN prefix!).
+    active_k = k_poison[seq_min_k:kv_len].float()
+    active_v = v_poison[seq_min_k:kv_len].float()
+    assert torch.isfinite(active_k).all() and torch.isfinite(active_v).all()
+    k_mean = active_k.mean(dim=0, keepdim=True)
+    v_amax = active_v.abs().amax(dim=0).clamp_min(1e-12)
+
+    # Stage 0C FP8 E4M3 quantization of active K (Smooth-K) and V (per-channel).
+    k_smooth = active_k - k_mean
+    k_row_amax = k_smooth.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12)
+    k_scale = k_row_amax / 448.0
+    k_fp8 = (k_smooth / k_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+
+    v_inv_scale = 448.0 / v_amax
+    v_fp8 = (active_v * v_inv_scale[None, :]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+
+    # Stage 1 Q quantization + tile-by-tile online softmax with folded q_sc + log2(448).
+    q_row_amax = qf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12)
+    q_scale_log2e = (q_row_amax / 448.0) * sm_scale * math.log2(math.e)
+    q_fp8 = (qf / (q_row_amax / 448.0)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+    log2_448 = math.log2(448.0)
+
+    out_sim = torch.zeros_like(ref_out)
+    for qt in range((q_len + BM - 1) // BM):
+        qs = qt * BM
+        qe = min(qs + BM, q_len)
+        min_vis_k = max(0, prefix_len + qs - window_left)
+        max_vis_k = prefix_len + qe - 1
+        ft = max(first_tile_b, min_vis_k // BN)
+        et = min((max_vis_k + BN) // BN, end_tile_b)
+        m_run = torch.full((qe - qs,), float("-inf"))
+        l_run = torch.zeros((qe - qs,))
+        o_run = torch.zeros((qe - qs, D))
+        q_sc = q_scale_log2e[qs:qe, 0]
+        for tile_idx in range(ft, et):
+            t_start = tile_idx * BN
+            t_end = min(t_start + BN, kv_len)
+            is_interior = (
+                (t_start + BN <= kv_len)
+                and (t_start + BN - 1 <= prefix_len + qs)
+                and (t_start >= prefix_len + qe - 1 - window_left)
+            )
+            # Check is_interior mathematical soundness against exact visibility mask!
+            if is_interior:
+                assert bool(vis[qs:qe, t_start : t_start + BN].all().item())
+            # Build tile K/V (skipping < seq_min_k safely!).
+            k_tile = torch.zeros((BN, D))
+            ks_tile = torch.ones((BN,))
+            v_tile = torch.zeros((BN, D))
+            for r in range(t_end - t_start):
+                abs_t = t_start + r
+                if abs_t >= seq_min_k:
+                    k_tile[r] = k_fp8[abs_t - seq_min_k]
+                    ks_tile[r] = k_scale[abs_t - seq_min_k, 0]
+                    v_tile[r] = v_fp8[abs_t - seq_min_k]
+            s_tile = (q_fp8[qs:qe] @ k_tile.T) * ks_tile[None, :]
+            if not is_interior:
+                tile_vis = torch.zeros((qe - qs, BN), dtype=torch.bool)
+                tile_vis[:, : t_end - t_start] = vis[qs:qe, t_start:t_end]
+                s_tile = s_tile.masked_fill(~tile_vis, float("-inf"))
+            m_t = s_tile.amax(dim=-1)
+            active_row = m_t > float("-inf")
+            m_new = torch.where(active_row, torch.maximum(m_run, m_t), m_run)
+            alpha = torch.where(
+                (~active_row) | (m_run == float("-inf")),
+                torch.where(active_row, torch.zeros_like(m_run), torch.ones_like(m_run)),
+                torch.exp2((m_run - m_new) * q_sc),
+            )
+            safe_diff = torch.where(
+                active_row[:, None],
+                (s_tile - m_new[:, None]) * q_sc[:, None] + log2_448,
+                torch.full_like(s_tile, float("-inf")),
+            )
+            e_tile = torch.where(active_row[:, None], torch.exp2(safe_diff), torch.zeros_like(s_tile))
+            p_fp8 = e_tile.clamp(0.0, 448.0).to(torch.float8_e4m3fn).float()
+            l_run = l_run * alpha + e_tile.sum(dim=-1)
+            o_run = o_run * alpha[:, None] + (p_fp8 @ v_tile)
+            m_run = m_new
+        out_sim[qs:qe] = (o_run * (v_amax[None, :] / 448.0)) / l_run[:, None]
+
+    assert torch.isfinite(out_sim).all()
+    cos = F.cosine_similarity(out_sim.reshape(-1), ref_out.reshape(-1), dim=0).item()
+    assert cos >= 0.999, f"SWA folded FP8 prefill cosine too low for W={window_left}: {cos:.6f}"
+
+
+@requires_torch
+def test_cascade_shared_prefix_detection_lse_parity_and_overlay_routing() -> None:
+    """Verify detect_shared_prefix_pages, exact LSE merge parity (q=1 & q=8), and backend routing."""
+    # 1. detect_shared_prefix_pages: zero-cost None for c=1..3, exact prefix detection for B=45.
+    bt_c1 = torch.arange(16, dtype=torch.int32).view(1, 16)
+    sl_c1 = torch.tensor([1024], dtype=torch.int32)
+    assert attn_ops.detect_shared_prefix_pages(bt_c1, sl_c1, page_size=64, q_len_per_req=1) is None
+
+    bs = 45
+    page_size = 64
+    shared_pages_gt = 12  # 768 shared prefix tokens
+    bt_45 = torch.zeros((bs, 20), dtype=torch.int32)
+    shared_ids = torch.arange(100, 100 + shared_pages_gt, dtype=torch.int32)
+    bt_45[:, :shared_pages_gt] = shared_ids.unsqueeze(0)
+    for b in range(bs):
+        bt_45[b, shared_pages_gt:] = 500 + b * 10 + torch.arange(8, dtype=torch.int32)
+    sl_45 = torch.full((bs,), shared_pages_gt * page_size + 128, dtype=torch.int32)
+    sl_45[7] = shared_pages_gt * page_size + 16  # shortest agent still has >= 8 suffix tokens!
+
+    plan = attn_ops.detect_shared_prefix_pages(
+        bt_45, sl_45, page_size=page_size, q_len_per_req=8, min_shared_pages=4, min_batch_size=4
+    )
+    assert plan is not None
+    sh_pages, pre_bt, pre_len, suf_bt, suf_lens = plan
+    assert sh_pages == shared_pages_gt
+    assert tuple(pre_bt.shape) == (1, shared_pages_gt) and torch.equal(pre_bt[0], shared_ids)
+    assert pre_len.tolist() == [shared_pages_gt * page_size]
+    assert tuple(suf_bt.shape) == (bs, 20 - shared_pages_gt)
+    assert suf_lens[7].item() == 16 and suf_lens[0].item() == 128
+
+    # Divergent page 0 across requests -> returns None cleanly.
+    bt_div = bt_45.clone()
+    bt_div[3, 0] = 9999
+    assert attn_ops.detect_shared_prefix_pages(bt_div, sl_45, page_size=page_size, q_len_per_req=8) is None
+
+    # 2. Exact mathematical LSE merge parity for batched verify (B=8, K=8) sharing 256 prefix tokens.
+    torch.manual_seed(99)
+    B, K, H, D = 8, 8, 4, 128
+    L_pre, L_suf = 256, 32
+    sc = D**-0.5
+    q = torch.randn((B, K, H, D), dtype=torch.bfloat16)
+    k_pre = torch.randn((L_pre, H, D), dtype=torch.bfloat16)
+    v_pre = torch.randn((L_pre, H, D), dtype=torch.bfloat16)
+    k_suf = torch.randn((B, L_suf, H, D), dtype=torch.bfloat16)
+    v_suf = torch.randn((B, L_suf, H, D), dtype=torch.bfloat16)
+
+    # Full single-pass reference (causal over [L_pre | L_suf]).
+    ref_list = []
+    o_pre_list, lse_pre_list, o_suf_list, lse_suf_list = [], [], [], []
+    suf_prefix = L_suf - K
+    q_idx = torch.arange(K)[:, None]
+    k_suf_idx = torch.arange(L_suf)[None, :]
+    suf_mask = k_suf_idx <= (suf_prefix + q_idx)
+    for b in range(B):
+        qb = q[b].float().transpose(0, 1)  # [H, K, D]
+        kpb = k_pre.float().transpose(0, 1)  # [H, L_pre, D]
+        vpb = v_pre.float().transpose(0, 1)
+        ksb = k_suf[b].float().transpose(0, 1)
+        vsb = v_suf[b].float().transpose(0, 1)
+        k_all = torch.cat([kpb, ksb], dim=1)
+        v_all = torch.cat([vpb, vsb], dim=1)
+        full_mask = torch.cat([torch.ones((K, L_pre), dtype=torch.bool), suf_mask], dim=1)
+        s_all = (qb @ k_all.transpose(-1, -2)) * sc
+        s_all = s_all.masked_fill(~full_mask[None, :, :], float("-inf"))
+        ref_list.append((torch.softmax(s_all, dim=-1) @ v_all).transpose(0, 1))
+
+        # Level 1 (shared prefix, causal=False, log2 LSE)
+        s_p = (qb @ kpb.transpose(-1, -2)) * sc
+        lse_p = torch.logsumexp(s_p, dim=-1) / math.log(2.0)  # [H, K]
+        o_p = (torch.softmax(s_p, dim=-1) @ vpb).transpose(0, 1).to(torch.bfloat16)
+        o_pre_list.append(o_p)
+        lse_pre_list.append(lse_p.transpose(0, 1))
+
+        # Level 2 (unique suffix, causal=True, log2 LSE)
+        s_s = (qb @ ksb.transpose(-1, -2)) * sc
+        s_s = s_s.masked_fill(~suf_mask[None, :, :], float("-inf"))
+        lse_s = torch.logsumexp(s_s, dim=-1) / math.log(2.0)
+        o_s = (torch.softmax(s_s, dim=-1) @ vsb).transpose(0, 1).to(torch.bfloat16)
+        o_suf_list.append(o_s)
+        lse_suf_list.append(lse_s.transpose(0, 1))
+
+    o_merged, _ = attn_ops.nvfp4_cascade_prefix_merge(
+        torch.stack(o_pre_list, dim=0).reshape(B * K, H, D),
+        torch.stack(lse_pre_list, dim=0).reshape(B * K, H),
+        torch.stack(o_suf_list, dim=0).reshape(B * K, H, D),
+        torch.stack(lse_suf_list, dim=0).reshape(B * K, H),
+        lse_is_log2=True,
+    )
+    ref_full = torch.stack(ref_list, dim=0).reshape(B * K, H, D)
+    cos_cascade = F.cosine_similarity(o_merged.float().reshape(-1), ref_full.reshape(-1), dim=0).item()
+    assert cos_cascade >= 0.9999, f"Cascade LSE merge parity failed: cos={cos_cascade:.6f}"
+
+    # -inf safety check (empty prefix or empty suffix with NaN payload never propagates NaN).
+    o_nan = torch.full((4, H, D), float("nan"), dtype=torch.bfloat16)
+    o_good = torch.randn((4, H, D), dtype=torch.bfloat16)
+    lse_inf = torch.full((4, H), float("-inf"), dtype=torch.float32)
+    lse_ok = torch.zeros((4, H), dtype=torch.float32)
+    m_suf, _ = attn_ops.nvfp4_cascade_prefix_merge(o_nan, lse_inf, o_good, lse_ok, lse_is_log2=True)
+    assert torch.equal(m_suf, o_good)
+    m_pre, _ = attn_ops.nvfp4_cascade_prefix_merge(o_good, lse_ok, o_nan, lse_inf, lse_is_log2=True)
+    assert torch.equal(m_pre, o_good)
+
+    # 3. Zero-copy strided ragged Q/K/V alignment helpers (qkvg.split(...) views!).
+    qkvg = torch.zeros((64, 4096 + 256 + 256 + 4096), dtype=torch.bfloat16)
+    q_strided, k_strided, v_strided, _ = qkvg.split([4096, 256, 256, 4096], dim=-1)
+    q_v = q_strided.view(64, 32, 128)
+    k_v = k_strided.view(64, 2, 128)
+    v_v = v_strided.view(64, 2, 128)
+    assert not q_v.is_contiguous() and not k_v.is_contiguous() and not v_v.is_contiguous()
+    if (qkvg.data_ptr() % 16) == 0:
+        assert attn_ops._is_aligned_ragged_q(q_v)
+        assert attn_ops._is_aligned_ragged_kv(k_v)
+        assert attn_ops._is_aligned_ragged_kv(v_v)
+
+    # 4. FlashInfer diagnostic counters + Cascade shared-prefix extend routing.
+    import ast
+
+    fi_path = REPO_ROOT / "sglang_overlays/python/flashinfer_backend.py"
+    trt_path = REPO_ROOT / "sglang_overlays/python/trtllm_mha_backend.py"
+    if not (fi_path.is_file() and trt_path.is_file()):
+        # Clean-wheel container (sglang_overlays/ unmounted): sections 1-3 verified runtime ops.
+        return
+    fi_src = fi_path.read_text(encoding="utf-8")
+    tree = ast.parse(fi_src, filename=str(fi_path))
+    fi_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "FlashInferAttnBackend")
+    wanted = {
+        "_record_sm120_fp8_prefill_hit",
+        "_record_sm120_fp8_prefill_miss",
+        "_prepare_sm120_paged_fp8_prefill",
+        "forward_extend",
+    }
+    method_nodes = [n for n in fi_cls.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+    assert len(method_nodes) == 4
+    fi_events: List[Any] = []
+    fi_logs: List[str] = []
+
+    class _AttentionType:
+        DECODER = "DECODER"
+        ENCODER_ONLY = "ENCODER_ONLY"
+
+    class _WrapperDispatch:
+        SLIDING_WINDOW = "SLIDING_WINDOW"
+
+    ns: Dict[str, Any] = {
+        "torch": torch,
+        "AttentionType": _AttentionType,
+        "WrapperDispatch": _WrapperDispatch,
+        "RadixAttention": Any,
+        "ForwardBatch": Any,
+        "KVWriteLoc": SimpleNamespace(for_layer=lambda *a, **k: "loc"),
+        "window_write_locs": lambda *a, **k: None,
+        "debug_kernel_api": lambda fn: fn,
+        "print_info_once": lambda msg: fi_logs.append(msg),
+        "_safe_merge_state": lambda o1, s1, o2, s2: (fi_events.append("fi_merge") or o1, s1),
+    }
+    exec(compile(ast.Module(body=method_nodes, type_ignores=[]), str(fi_path), "exec"), ns)
+
+    k_pool = torch.zeros((64 * 64, 2, 128), dtype=torch.bfloat16)
+    v_pool = torch.zeros((64 * 64, 2, 128), dtype=torch.bfloat16)
+
+    class _W:
+        _window_left = -1
+
+        def __init__(self, name: str):
+            self.name = name
+
+        def forward_return_lse(self, q_in, *a, **kw):
+            fi_events.append(self.name)
+            return torch.zeros_like(q_in), torch.zeros(q_in.shape[:2], dtype=torch.float32)
+
+    class _Mod:
+        def can_run_fp8_prefill_attn(self, *a, **kw):
+            return False
+
+        def fp8_prefill_reject_reason(self, *a, max_q_len=0, min_extend_len=512, **kw):
+            return f"max_q_len({max_q_len})<min_extend_len({min_extend_len})"
+
+        def can_run_bf16_cascade_attn(self, *a, **kw):
+            return True
+
+        def bf16_swa_attn(self, q_in, kv, bt, sl, **kw):
+            fi_events.append(("cascade_prefix", tuple(bt.shape), sl.tolist(), kw["q_len_per_req"], kw["causal"]))
+            return torch.ones_like(q_in)
+
+        def nvfp4_cascade_prefix_merge(self, o2, l2, o1, l1, **kw):
+            fi_events.append(("cascade_merge", kw["lse_is_log2"]))
+            return o2, l2
+
+    class _KVL:
+        def store(self, *a, **k):
+            fi_events.append("store")
+
+        def kv(self):
+            return (k_pool, v_pool)
+
+    class _Bk:
+        _record_sm120_fp8_prefill_hit = ns["_record_sm120_fp8_prefill_hit"]
+        _record_sm120_fp8_prefill_miss = ns["_record_sm120_fp8_prefill_miss"]
+        _prepare_sm120_paged_fp8_prefill = ns["_prepare_sm120_paged_fp8_prefill"]
+        forward_extend = ns["forward_extend"]
+        dispatch_reason = None
+        page_size = 64
+        is_dllm_model = False
+        prefill_uses_dequant_workspace = False
+        use_sliding_window_kv_pool = False
+        runner_ids = None
+        token_to_kv_pool = SimpleNamespace(kv_layout="NHD", hybrid_nvfp4_full_bf16_swa=False)
+        kv_layers = SimpleNamespace(layer=lambda _: _KVL(), read=lambda _: _KVL())
+        _sm120_fp8_prefill_enabled = True
+        _sm120_fp8_prefill_min_len = 512
+        _sm120_nvfp4_attn_mod = _Mod()
+        qo_indptr = [torch.tensor([0, 32, 64, 96, 128], dtype=torch.int32)] * 2
+        prefill_wrappers_ragged = [_W("fi_rag0"), _W("fi_rag1")]
+        forward_metadata = SimpleNamespace(
+            cp_wrapper=None,
+            prefill_wrappers=[_W("fi_pag0"), _W("fi_pag1")],
+            ragged_wrappers=None,
+            multi_item_params=None,
+            use_ragged=True,
+            extend_no_prefix=False,
+            swa_out_cache_loc=None,
+            cascade_extend_plan=(
+                8,
+                torch.arange(8, dtype=torch.int32).view(1, 8),
+                torch.tensor([512], dtype=torch.int32),
+            ),
+        )
+
+        def _get_wrapper_idx(self, layer):
+            return 1 if layer.sliding_window_size < 0 else 0
+
+        def _kv_write_scales(self, _):
+            return ()
+
+        def _maybe_update_sm120_sparse_k_bounds(self, *a, **k):
+            pass
+
+    bk = _Bk()
+    fb_c = SimpleNamespace(
+        forward_mode=_FakeMode(extend=True, verify=False),
+        seq_lens=torch.tensor([544, 544, 544, 544], dtype=torch.int32),
+        seq_lens_cpu=[544, 544, 544, 544],
+        extend_seq_lens=torch.tensor([32, 32, 32, 32], dtype=torch.int32),
+        extend_seq_lens_cpu=[32, 32, 32, 32],
+        extend_prefix_lens_cpu=[512, 512, 512, 512],
+        req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros((4, 1024), dtype=torch.int32)),
+        req_pool_indices=torch.arange(4, dtype=torch.int64),
+    )
+    lg = SimpleNamespace(
+        layer_id=3, sliding_window_size=-1, logit_cap=0.0, is_cross_attention=False,
+        attn_type=_AttentionType.DECODER, tp_q_head_num=32, tp_k_head_num=2, tp_v_head_num=2,
+        head_dim=128, scaling=128**-0.5, sinks=None, k_scale_float=1.0, v_scale_float=1.0,
+    )
+    q_c = torch.zeros((128, 32 * 128), dtype=torch.bfloat16)
+    k_c = torch.zeros((128, 2 * 128), dtype=torch.bfloat16)
+    v_c = torch.zeros((128, 2 * 128), dtype=torch.bfloat16)
+
+    # Global layer with shared-prefix extend plan -> skips fi_pag1, runs Cascade prefix + merge!
+    fi_events.clear()
+    bk.forward_extend(q_c, k_c, v_c, lg, fb_c, save_kv_cache=True)
+    assert fi_events == [
+        "fi_rag1",
+        ("cascade_prefix", (1, 8), [512], 128, False),
+        ("cascade_merge", True),
+        "store",
+    ]
+    assert bk._sm120_cascade_hits == 1
+    assert bk._sm120_fp8_prefill_misses == 1
+
+    # SWA layer -> falls back to FlashInfer paged + merge cleanly (Cascade is global-only).
+    ls = SimpleNamespace(**{**lg.__dict__, "layer_id": 0, "sliding_window_size": 2047})
+    fi_events.clear()
+    bk.forward_extend(q_c, k_c, v_c, ls, fb_c, save_kv_cache=True)
+    assert fi_events == ["fi_rag0", "fi_pag0", "fi_merge", "store"]
+
+    # Eligible long prefill (max_q_len=1024 >= 512) with logit_cap > 0 logs one-shot diagnostic!
+    lg_cap = SimpleNamespace(**{**lg.__dict__, "logit_cap": 30.0})
+    fb_big = SimpleNamespace(**{**fb_c.__dict__, "extend_seq_lens_cpu": [1024, 1024, 1024, 1024]})
+    fi_logs.clear()
+    bk._prepare_sm120_paged_fp8_prefill(
+        q_c.view(-1, 32, 128), (k_pool, v_pool), lg_cap, fb_big,
+        wrapper_idx=1, causal=True, attention_sink=None, hybrid_bf16_swa=False, logits_soft_cap=30.0,
+    )
+    assert any("paged:logits_soft_cap" in m for m in fi_logs)
+    assert bk._sm120_fp8_prefill_miss_reasons.get("logits_soft_cap") == 1
+
+    # 5. TRTLLMHAAttnBackend._run_fixed_q_len_decode Cascade routing (BF16 + NVFP4 + SWA skip + no-split).
+    import contextlib
+
+    trt_path = REPO_ROOT / "sglang_overlays/python/trtllm_mha_backend.py"
+    trt_src = trt_path.read_text(encoding="utf-8")
+    trt_tree = ast.parse(trt_src, filename=str(trt_path))
+    trt_cls = next(n for n in trt_tree.body if isinstance(n, ast.ClassDef) and n.name == "TRTLLMHAAttnBackend")
+    run_decode_node = next(
+        n for n in trt_cls.body if isinstance(n, ast.FunctionDef) and n.name == "_run_fixed_q_len_decode"
+    )
+    trt_events: List[Any] = []
+    trt_ns: Dict[str, Any] = {
+        "torch": torch,
+        "Optional": Optional,
+        "Union": Any,
+        "_XQA_SEMAPHORE_BYTES": 0,
+        "print_info_once": lambda msg: trt_events.append(("log", msg)),
+        "envs": SimpleNamespace(
+            SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR=SimpleNamespace(get=lambda: 0.0)
+        ),
+        "flashinfer": SimpleNamespace(
+            decode=SimpleNamespace(
+                trtllm_batch_decode_with_kv_cache=lambda **kw: (
+                    trt_events.append(("fi_decode", kw["window_left"], int(kw["seq_lens"].shape[0])))
+                    or torch.zeros_like(kw["query"])
+                ),
+            )
+        ),
+        "run_planned_groups": lambda **kw: (_ for _ in ()).throw(AssertionError("should not split cascade")),
+    }
+    exec(compile(ast.Module(body=[run_decode_node], type_ignores=[]), str(trt_path), "exec"), trt_ns)
+
+    class _TrtMod:
+        def can_run_bf16_cascade_attn(self, *a, window_left=-1, **kw):
+            return window_left < 0
+
+        def bf16_cascade_shared_prefix_attn(self, q_in, kv, pre_bt, pre_len, suf_bt, suf_lens, **kw):
+            trt_events.append(("bf16_cascade", int(suf_lens.shape[0]), kw["q_len_per_req"]))
+            return torch.ones_like(q_in)
+
+        def can_run_nvfp4_nope_attn(self, *a, window_left=-1, **kw):
+            return window_left < 0
+
+        def resolve_nvfp4_qk_enabled(self, *a, **kw):
+            return False
+
+        def nvfp4_cascade_shared_prefix_attn(self, q_in, kv, pre_bt, pre_len, suf_bt, suf_lens, **kw):
+            trt_events.append(("nvfp4_cascade", int(suf_lens.shape[0]), kw["q_len_per_req"]))
+            return torch.ones_like(q_in)
+
+        def can_run_bf16_swa_attn(self, *a, **kw):
+            return False
+
+    pt_t = torch.arange(4 * 16, dtype=torch.int32).view(4, 16)
+    sl_t = torch.tensor([600, 620, 640, 660], dtype=torch.int32)
+    c_plan = (
+        8,
+        pt_t[0:1, :8].contiguous(),
+        torch.tensor([512], dtype=torch.int32),
+        pt_t[:, 8:].contiguous(),
+        sl_t - 512,
+        8,
+    )
+
+    class _TrtBk:
+        _run_fixed_q_len_decode = trt_ns["_run_fixed_q_len_decode"]
+        q_data_type = torch.bfloat16
+        is_xqa_impl = True
+        use_nvfp4_native_decode = False
+        _sm120_nvfp4_attn_mod = _TrtMod()
+        _sm120_nvfp4_attn_fp8_tc = False
+        _sm120_nvfp4_attn_nvfp4_qk_override = None
+        _sm120_bf16_swa_attn = True
+        decode_seq_len_splits = 2  # Must stay 1 when cascade_plan is active!
+        decode_split_hoist = True
+        max_kv_len = 4096
+        workspace_buffer = torch.zeros((64,), dtype=torch.uint8)
+        _multi_ctas_kv_counter_buffer = None
+        forward_metadata = SimpleNamespace(page_table=pt_t, cascade_plan=c_plan)
+
+        def _resolve_native_custom_mask(self, *a, **kw):
+            return None
+
+        def _is_default_xqa_causal_mask(self, *a, **kw):
+            return True
+
+        def _slice_xqa_mask(self, *a, **kw):
+            return None
+
+        def _full_attn_kv_split_scope(self, **kw):
+            return contextlib.nullcontext()
+
+    tbk = _TrtBk()
+    q_t = torch.zeros((4 * 8, 32, 128), dtype=torch.bfloat16)
+    kv_bf16 = (
+        torch.zeros((64, 2, 64, 128), dtype=torch.bfloat16),
+        torch.zeros((64, 2, 64, 128), dtype=torch.bfloat16),
+    )
+    kv_fp4 = (
+        torch.zeros((64, 2, 64, 64), dtype=torch.uint8),
+        torch.zeros((64, 2, 64, 64), dtype=torch.uint8),
+    )
+    sf_fp4 = (
+        torch.zeros((64, 2, 64, 8), dtype=torch.uint8),
+        torch.zeros((64, 2, 64, 8), dtype=torch.uint8),
+    )
+
+    # Global BF16 decode (q_len=1 <= 2) -> BF16 Cascade without splitting despite decode_seq_len_splits=2.
+    assert attn_ops.bf16_cascade_max_q_len() == 2
+    c_plan_k1 = (
+        8,
+        pt_t[0:1, :8].contiguous(),
+        torch.tensor([512], dtype=torch.int32),
+        pt_t[:, 8:].contiguous(),
+        sl_t - 512,
+        1,
+    )
+    tbk.forward_metadata.cascade_plan = c_plan_k1
+    trt_events.clear()
+    tbk._run_fixed_q_len_decode(
+        q_t[:4], kv_bf16, pt_t, sl_t, bmm1_scale=0.1, bmm2_scale=1.0, window_left=-1,
+        sinks=None, q_len_per_req=1, layer_id=3,
+    )
+    assert ("bf16_cascade", 4, 1) in trt_events
+    assert not any(ev[0] == "fi_decode" for ev in trt_events)
+
+    # Global NVFP4 verify (q_len=8) -> NVFP4 Cascade stays enabled.
+    tbk.forward_metadata.cascade_plan = c_plan
+    trt_events.clear()
+    tbk._run_fixed_q_len_decode(
+        q_t, kv_fp4, pt_t, sl_t, bmm1_scale=0.1, bmm2_scale=1.0, window_left=-1,
+        sinks=None, q_len_per_req=8, kv_cache_sf=sf_fp4, layer_id=3,
+    )
+    assert ("nvfp4_cascade", 4, 8) in trt_events
+
+    # Verify FlashInfer _prepare_sm120_paged_fp8_prefill uses self.req_to_token_pool when
+    # forward_batch lacks req_to_token_pool (#171 live SGLang layout!).
+    class _ModAllow:
+        def can_run_fp8_prefill_attn(self, *a, **kw):
+            return True
+
+    bk._sm120_nvfp4_attn_mod = _ModAllow()
+    bk.req_to_token_pool = SimpleNamespace(req_to_token=torch.zeros((4, 2048), dtype=torch.int32))
+    fb_no_pool = SimpleNamespace(
+        forward_mode=_FakeMode(extend=True, verify=False),
+        seq_lens=torch.tensor([1024, 1024, 1024, 1024], dtype=torch.int32),
+        seq_lens_cpu=[1024, 1024, 1024, 1024],
+        extend_seq_lens=torch.tensor([512, 512, 512, 512], dtype=torch.int32),
+        extend_seq_lens_cpu=[512, 512, 512, 512],
+        extend_prefix_lens_cpu=[512, 512, 512, 512],
+        req_pool_indices=torch.arange(4, dtype=torch.int64),
+    )
+    paged_ok = bk._prepare_sm120_paged_fp8_prefill(
+        torch.zeros((2048, 32, 128), dtype=torch.bfloat16), (k_pool, v_pool), lg, fb_no_pool,
+        wrapper_idx=1, causal=True, attention_sink=None, hybrid_bf16_swa=False, logits_soft_cap=0.0,
+    )
+    assert paged_ok is not None, "paged FP8 prefill must resolve self.req_to_token_pool (#171)"
+
+    # SWA layer (window_left=2047) -> skips Cascade cleanly and runs FlashInfer decode!
+    trt_events.clear()
+    tbk._run_fixed_q_len_decode(
+        q_t, kv_bf16, pt_t, sl_t, bmm1_scale=0.1, bmm2_scale=1.0, window_left=2047,
+        sinks=None, q_len_per_req=8, layer_id=0,
+    )
+    assert trt_events == [("fi_decode", 2047, 4)]
+
+    # c=1 batch (cascade_plan=None) -> zero Cascade dispatch.
+    tbk.forward_metadata.cascade_plan = None
+    trt_events.clear()
+    tbk._run_fixed_q_len_decode(
+        q_t[:8], kv_bf16, pt_t[:1], sl_t[:1], bmm1_scale=0.1, bmm2_scale=1.0, window_left=-1,
+        sinks=None, q_len_per_req=8, layer_id=3,
+    )
+    assert trt_events == [("fi_decode", -1, 1)]
+
+
+@requires_torch
+def test_gpu_fp8_prefill_bit_exact_determinism_10x() -> None:
+    """Verify #195 fix: 10/10 bit-exact repeatability at L=1076 (Panel L:p2) for SWA & Global."""
+    if not (torch.cuda.is_available() and attn_ops.ensure_nvfp4_attn_loaded()):
+        pytest.skip("SM120 CUDA fp8_prefill_attn op not available")
+    if torch.cuda.get_device_capability()[0] < 12:
+        pytest.skip("Requires SM120 Blackwell GPU")
+
+    torch.manual_seed(202604)
+    dev = torch.device("cuda")
+    L = 1076
+    Hq, Hkv, D = 32, 2, 128
+    # Strided qkvg.split views mirroring live Muse-Glimmer-1.5 prefill!
+    qkvg = torch.randn((L, Hq * D + Hkv * D + Hkv * D + Hq * D), dtype=torch.bfloat16, device=dev)
+    q_s, k_s, v_s, _ = qkvg.split([Hq * D, Hkv * D, Hkv * D, Hq * D], dim=-1)
+    q_v = q_s.view(L, Hq, D)
+    k_v = k_s.view(L, Hkv, D)
+    v_v = v_s.view(L, Hkv, D)
+    cu = torch.tensor([0, L], dtype=torch.int32, device=dev)
+
+    # Ragged 10-repeat bit-exact check for both SWA_2047 and GLOBAL_-1.
+    for wl in (2047, -1):
+        ref_out = attn_ops.fp8_prefill_attn(
+            q_v, k_v, v_v, cu, cu, max_q_len=L, window_left=wl, causal=True, use_smooth_k=True
+        )
+        for rep in range(10):
+            cur_out = attn_ops.fp8_prefill_attn(
+                q_v, k_v, v_v, cu, cu, max_q_len=L, window_left=wl, causal=True, use_smooth_k=True
+            )
+            assert torch.equal(cur_out, ref_out), (
+                f"Non-deterministic ragged fp8_prefill_attn at L={L}, wl={wl}, rep={rep}: "
+                f"max_diff={(cur_out.float() - ref_out.float()).abs().max().item()}"
+            )
+
+    # Paged NHD (page_size=64) 10-repeat bit-exact check for both SWA_2047 and GLOBAL_-1.
+    page_size = 64
+    num_pages = (L + page_size - 1) // page_size
+    k_paged = torch.zeros((num_pages, page_size, Hkv, D), dtype=torch.bfloat16, device=dev)
+    v_paged = torch.zeros((num_pages, page_size, Hkv, D), dtype=torch.bfloat16, device=dev)
+    k_paged.view(-1, Hkv, D)[:L].copy_(k_v)
+    v_paged.view(-1, Hkv, D)[:L].copy_(v_v)
+    bt = torch.arange(num_pages, dtype=torch.int32, device=dev).unsqueeze(0)
+    sl = torch.tensor([L], dtype=torch.int32, device=dev)
+    for wl in (2047, -1):
+        ref_p = attn_ops.fp8_prefill_attn(
+            q_v, k_paged, v_paged, cu, sl, max_q_len=L, block_tables=bt,
+            kv_layout="NHD", window_left=wl, causal=True, use_smooth_k=True,
+        )
+        for rep in range(10):
+            cur_p = attn_ops.fp8_prefill_attn(
+                q_v, k_paged, v_paged, cu, sl, max_q_len=L, block_tables=bt,
+                kv_layout="NHD", window_left=wl, causal=True, use_smooth_k=True,
+            )
+            assert torch.equal(cur_p, ref_p), (
+                f"Non-deterministic paged fp8_prefill_attn at L={L}, wl={wl}, rep={rep}: "
+                f"max_diff={(cur_p.float() - ref_p.float()).abs().max().item()}"
+            )

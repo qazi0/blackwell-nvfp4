@@ -1,0 +1,49 @@
+{
+  "schema_version": "v0.3-phase5-clean-wheel-cert-1",
+  "wheel": {
+    "filename": "blackwell_nvfp4-0.3.0-cp311-abi3-linux_x86_64.whl",
+    "size_bytes": 6206865,
+    "sha256": "89884b09ec165b7819fee3bb0cc96ba87f1399005e410ceba00eacf9c4afd09f",
+    "abi": "cp311-abi3-linux_x86_64",
+    "native_schemas": 114,
+    "native_schema_breakdown": {
+      "cuda": 69,
+      "composite_implicit_autograd": 33,
+      "cpu": 12
+    },
+    "python_composite_ops": 10,
+    "total_dispatch_schemas": 124,
+    "build_warnings": 0,
+    "benchmarked_pre_audit_wheel_sha256": "44ed57c9fbcee748be85dbd6312710ee7978bf50ae7a82bdd5ee56317afe6c38"
+  },
+  "clean_wheel_gpu_pytest": {
+    "py312_cu134": {
+      "python": "3.12.16",
+      "torch": "2.15.0+cu134",
+      "image": "ghcr.io/qazi0/blackwell-nvfp4:0.2.0",
+      "passed": 442,
+      "skipped": 113,
+      "failed": 0,
+      "duration_s": 57.69,
+      "csrc_mounted": false,
+      "sglang_overlays_mounted": false
+    },
+    "py314_cu130": {
+      "python": "3.14.11",
+      "torch": "2.14.0+cu130",
+      "image": "vllm/vllm-openai:muse-glimmer-15-x86_64-cu130",
+      "passed": 445,
+      "skipped": 114,
+      "failed": 0,
+      "duration_s": 56.3,
+      "csrc_mounted": false,
+      "sglang_overlays_mounted": false
+    }
+  },
+  "zero_overlay_multi_model_boot_warnings": {
+    "cascade3-fp8-dflash2": 0,
+    "qwen3.8-27b-nvfp4": 0,
+    "qwen3-32b-nvfp4": 0,
+    "gemma-4-31b-nvfp4": 0
+  }
+}

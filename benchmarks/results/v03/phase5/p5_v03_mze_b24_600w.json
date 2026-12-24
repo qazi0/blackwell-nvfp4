@@ -1,0 +1,134 @@
+{
+  "label": "p5_v03_mze_b24_600w",
+  "model_id": "muse-glimmer-1.5",
+  "port": 8000,
+  "gpu": 0,
+  "timestamp": "2026-12-24T18:41:48Z",
+  "panels": {
+    "F_stoch": {
+      "mean_decode_tps": 535.61,
+      "median_decode_tps": 530.6,
+      "weighted_decode_tps": 502.72,
+      "median_ttft_s": 0.0826,
+      "max_cached_tokens": 0,
+      "eos_count": 4,
+      "ast_count": 0,
+      "gpu": {
+        "n_samples": 52,
+        "power_mean_w": 362.04,
+        "power_max_w": 431.44,
+        "enforced_limit_w": 600.0,
+        "mem_max_mib": 73795.0,
+        "util_mean_pct": 76.5,
+        "sm_clock_median_mhz": 2370.0,
+        "temp_max_c": 50.3
+      },
+      "runs": [
+        {
+          "prompt_tokens": 273,
+          "cached_tokens": 0,
+          "completion_tokens": 1798,
+          "ttft_s": 0.1686,
+          "decode_s": 4.8091,
+          "wall_s": 4.9777,
+          "decode_tps": 373.67,
+          "e2e_tps": 361.21,
+          "prefill_tps": 1619.7,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ast_ok": null,
+          "echo_detected": false,
+          "content_sha256": "5d7d4be6ede29683b33e620552106e15077fb7eeeddeb8d27290fa0894dd48cd",
+          "full_sha256": "0d42f4c4ef3fcdec354bd10cb1797b41df43a4e08f0105f4bd5f3751c3ef9952",
+          "content_chars": 6298,
+          "reasoning_chars": 494,
+          "preview": "```python\n\"\"\"SPSC ring buffer and work-stealing deque.\n\nSelf-contained, standard-library only. No external dependencies.\n\"\"\"\n\nfrom __future__ import annotations\n\nfrom collections import deque\nfrom typing import Generic, Iterable, List, Opti",
+          "name": "f1_spsc_deque",
+          "flush": {
+            "ok": true,
+            "status": 200,
+            "endpoint": "/flush_cache"
+          }
+        },
+        {
+          "prompt_tokens": 270,
+          "cached_tokens": 0,
+          "completion_tokens": 1574,
+          "ttft_s": 0.0842,
+          "decode_s": 2.6123,
+          "wall_s": 2.6966,
+          "decode_tps": 602.15,
+          "e2e_tps": 583.71,
+          "prefill_tps": 3205.0,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ast_ok": null,
+          "echo_detected": false,
+          "content_sha256": "8dd1432ebe8d2f8657af7025f827fe606a3037076f00bad23a0a09717a09906d",
+          "full_sha256": "9d202c92704fb9dc43bab964889ec25b9dfbb5d679f0d45106f1d8f1eb524c76",
+          "content_chars": 5691,
+          "reasoning_chars": 723,
+          "preview": "```python\n\"\"\"Thread-safe token bucket rate limiter with per-tenant isolation.\"\"\"\n\nimport threading\nimport time\nfrom typing import Callable, Dict, Optional, Tuple\n\n\nclass TokenBucket:\n    \"\"\"A token bucket with lazy refill based on an inject",
+          "name": "f2_token_bucket_limiter",
+          "flush": {
+            "ok": true,
+            "status": 200,
+            "endpoint": "/flush_cache"
+          }
+        },
+        {
+          "prompt_tokens": 304,
+          "cached_tokens": 0,
+          "completion_tokens": 1421,
+          "ttft_s": 0.081,
+          "decode_s": 3.0933,
+          "wall_s": 3.1744,
+          "decode_tps": 459.05,
+          "e2e_tps": 447.64,
+          "prefill_tps": 3750.8,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ast_ok": null,
+          "echo_detected": false,
+          "content_sha256": "fbc3e4828518ea76eefbfbc2d824fb7d9575c2a782580dd38ce38f27802e2ff3",
+          "full_sha256": "61c0f235b7bb7ca0caa4b6640e9280cbf92198cb80c7b6a8dd18920c542e8a3a",
+          "content_chars": 4755,
+          "reasoning_chars": 1270,
+          "preview": "```python\n\"\"\"Binary frame codec with incremental decoding and CRC32 validation.\n\nWire format:\n    magic    2 bytes   b'BV'\n    version  1 byte    1\n    type     1 byte    Frame.msg_type\n    length   4 bytes   big-endian payload length\n    p",
+          "name": "f3_binary_frame_codec",
+          "flush": {
+            "ok": true,
+            "status": 200,
+            "endpoint": "/flush_cache"
+          }
+        },
+        {
+          "prompt_tokens": 289,
+          "cached_tokens": 0,
+          "completion_tokens": 1714,
+          "ttft_s": 0.0753,
+          "decode_s": 2.4209,
+          "wall_s": 2.4962,
+          "decode_tps": 707.57,
+          "e2e_tps": 686.63,
+          "prefill_tps": 3838.3,
+          "finish_reason": "stop",
+          "eos_reached": true,
+          "ast_ok": null,
+          "echo_detected": false,
+          "content_sha256": "a67e74915bc3718cec058592a9174a99d3e33b28ecbe2a18902f308d00308897",
+          "full_sha256": "429e72c9a91f0fae6c00b6e46a3c32ff95919cae35da5c7ecefff2a73c2d2f51",
+          "content_chars": 6062,
+          "reasoning_chars": 525,
+          "preview": "```python\nfrom __future__ import annotations\n\nimport time\nfrom typing import Any, Callable, Dict, Optional\n\n\nclass _Node:\n    __slots__ = (\"key\", \"value\", \"expires_at\", \"prev\", \"next\")\n\n    def __init__(self, key: Any = None, value: Any = N",
+          "name": "f4_lru_ttl_cache",
+          "flush": {
+            "ok": true,
+            "status": 200,
+            "endpoint": "/flush_cache"
+          }
+        }
+      ]
+    }
+  }
+}

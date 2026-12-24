@@ -553,10 +553,11 @@ def test_vocab_topk_nan_never_leaks_and_fix_pass_contracts() -> None:
     dyn_scratch_fn = w4a4_cu[
         w4a4_cu.index("DynAmaxScratch get_dyn_amax_scratch") : w4a4_cu.index("void bf16_to_fp4_dynamic_quant_cuda")
     ]
+    # Both T4A composite and Dynamic-AMAX quant scratch MUST isolate capture streams
+    # (never borrow mutable default-stream scratch across streams).
     for scratch_fn in (t4a_scratch_fn, dyn_scratch_fn):
-        cap_blk = scratch_fn[scratch_fn.index("if (capturing)") : scratch_fn.index("auto inserted")]
-        assert "getDefaultCUDAStream(dev_idx)" in cap_blk
-        assert "def_it != gmap.end()" in cap_blk
+        cap_blk = scratch_fn[scratch_fn.index("const bool capturing") : scratch_fn.index("auto inserted")]
+        assert "getDefaultCUDAStream" not in cap_blk
         assert "TORCH_CHECK(" in cap_blk
     assert "w4a4_is_cpp_scratch_warmed_impl" in w4a4_cu
     assert "next_norm_w->defined()" in w4a4_cu
@@ -612,6 +613,7 @@ def test_t4a_and_t4c_overlays_pure_aot_cpp_fused_and_attn_bridge_m64() -> None:
         assert "MuseSm120Nvfp4Ops" not in src
         assert "MuseSm120W4A16Ops" not in src
 
+    pytest.importorskip("torch")
     t4a = _load_module_direct(t4a_path, "_test_iter3a_t4a")
     t4c = _load_module_direct(t4c_path, "_test_iter3a_t4c")
 
@@ -1006,6 +1008,7 @@ def test_fixpass3_t4a_t4c_tp_guard_post_success_warmth_and_ptr_cache_invalidatio
     if not (t4a_path.exists() and t4c_path.exists()):
         pytest.skip("sglang_overlays/ not mounted (clean-wheel test environment)")
 
+    pytest.importorskip("torch")
     t4a = _load_module_direct(t4a_path, "_test_fp3_t4a")
     t4c = _load_module_direct(t4c_path, "_test_fp3_t4c")
 
@@ -1316,3 +1319,33 @@ def test_fp8_and_int8_growable_scratch_pins_retired_buffers_against_cuda_graph_u
         int8_mod._RETIRED_INT8_REFS[:] = orig_int8_ret
         sys.modules.pop("_test_fp8_uaf_mod", None)
         sys.modules.pop("_test_int8_uaf_mod", None)
+
+
+def test_cublaslt_nvfp4_faketensor_mode_zero_warnings() -> None:
+    """Verify FakeTensorMode tracing of cuBLASLt NVFP4 wrappers raises zero errors or warnings."""
+    import warnings
+
+    torch = pytest.importorskip("torch")
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    try:
+        from blackwell_nvfp4.ops import cublaslt_nvfp4 as clt
+    except ImportError:
+        clt = CUBLAS_MOD
+
+    op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    has_sig = op_ns is not None and hasattr(op_ns, "fused_sigmoid_mul_dyn_fp4_quant")
+    has_swiglu = op_ns is not None and hasattr(op_ns, "swiglu_to_nvfp4_swizzled")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        with FakeTensorMode():
+            a = torch.empty((16, 128), dtype=torch.bfloat16, device="cuda")
+            g = torch.empty((16, 128), dtype=torch.bfloat16, device="cuda")
+            si = torch.empty((1,), dtype=torch.float32, device="cuda")
+            assert clt.can_run_fused_sigmoid_mul_dyn_fp4_quant(a, g, si) is has_sig
+            if has_swiglu:
+                gu = torch.empty((16, 256), dtype=torch.bfloat16, device="cuda")
+                fp4, sf = clt.swiglu_to_nvfp4_swizzled(gu, si)
+                assert tuple(fp4.shape) == (16, 64)
+                assert tuple(sf.shape) == clt.swizzled_sf_shape(16, 128)
