@@ -15,8 +15,9 @@
 import logging
 import math
 import os
+import threading
 from array import array
-from typing import Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -361,6 +362,549 @@ class MuseGlimmerAttention(nn.Module):
         return out
 
 
+_MUSE_ATTN_BRIDGE_WARMED_DEVICES: set[Tuple[int, int]] = set()
+_MUSE_CUBLASLT_WARMED_DEVICES: set[int] = set()
+_PREWARMED_CUBLASLT_SHAPES: set[Tuple[int, int, int, int]] = set()
+_PREFILL_FFN_SCRATCH_LOCK = threading.Lock()
+_PREFILL_FFN_SCRATCH: Dict[Tuple[int, int], Dict[str, torch.Tensor]] = {}
+_PREFILL_FFN_CAPTURED_PTRS: set[int] = set()
+_PREFILL_FFN_RETIRED_SCRATCH: List[torch.Tensor] = []
+_PREFILL_FP4_POOL_MAX_M = 8192
+_PREFILL_BF16_POOL_MAX_M = 1024
+_FUSED_PREFILL_NORM_FP4_SUPPORTED: Optional[bool] = None
+
+
+def _muse_attn_bridge_max_m() -> int:
+    if os.environ.get("BLACKWELL_NVFP4_ATTN_BRIDGE", "1") != "1":
+        return 0
+    return max(0, min(64, int(os.environ.get("BLACKWELL_NVFP4_ATTN_BRIDGE_MAX_M", "64"))))
+
+
+def _muse_cublaslt_prefill_enabled() -> bool:
+    return os.environ.get("BLACKWELL_NVFP4_CUBLASLT_PREFILL", "1") == "1"
+
+
+def _muse_dev_index(device: torch.device) -> int:
+    if device.index is not None:
+        return int(device.index)
+    if torch.cuda.is_available():
+        return int(torch.cuda.current_device())
+    return 0
+
+
+def _muse_stream_ptr(device: torch.device) -> int:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return 0
+    return int(torch.cuda.current_stream(device).cuda_stream)
+
+
+def _muse_default_stream_ptr(device: torch.device) -> int:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return 0
+    return int(torch.cuda.default_stream(device).cuda_stream)
+
+
+def _muse_is_capturing() -> bool:
+    return bool(torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+
+
+def _get_muse_prefill_ffn_scratch(
+    device: torch.device,
+    m: int,
+    h: int,
+    i_dim: int,
+    *,
+    need_res_buf: bool = False,
+    fp4_only: bool = False,
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    Optional[torch.Tensor],
+    torch.Tensor,
+    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+]:
+    """Return zero-memset per-(device, stream) growable scratch slices for prefill cuBLASLt FFN.
+
+    Pools compact FP4/SF buffers persistently up to M <= 8192 (~117 MiB) and pools BF16
+    buffers up to M <= 1024 (covering all 30 prefill CUDA graphs 4..512 with zero
+    allocations during capture). Any pooled buffer whose raw address was read during
+    CUDA graph capture is retired into `_PREFILL_FFN_RETIRED_SCRATCH` if ever replaced,
+    preventing CUDA-graph use-after-free across later eager prefill chunks.
+    """
+    m_pad = ((m + 127) // 128) * 128
+    h_sf_cols = (((h // 16) + 3) // 4) * 4
+    i_sf_cols = (((i_dim // 16) + 3) // 4) * 4
+    act_fp4_n = m * (h // 2)
+    act_sf_n = m_pad * h_sf_cols
+    mid_fp4_n = m * (i_dim // 2)
+    mid_sf_n = m_pad * i_sf_cols
+    gu_n = m * (2 * i_dim)
+    dn_n = m * h
+
+    dev_idx = _muse_dev_index(device)
+    s_ptr = _muse_stream_ptr(device)
+    capturing = _muse_is_capturing()
+    key = (dev_idx, s_ptr)
+
+    with _PREFILL_FFN_SCRATCH_LOCK:
+        entry = _PREFILL_FFN_SCRATCH.get(key)
+        default_entry = (
+            _PREFILL_FFN_SCRATCH.get((dev_idx, _muse_default_stream_ptr(device)))
+            if capturing
+            else None
+        )
+        if entry is None and default_entry is not None:
+            entry = default_entry
+        if entry is None:
+            entry = {}
+            if not capturing:
+                _PREFILL_FFN_SCRATCH[key] = entry
+
+        def _ensure_u8(name: str, needed: int) -> torch.Tensor:
+            buf = entry.get(name)
+            if buf is None or buf.numel() < needed or buf.device != device:
+                if capturing and default_entry is not None and default_entry is not entry:
+                    def_buf = default_entry.get(name)
+                    if def_buf is not None and def_buf.numel() >= needed and def_buf.device == device:
+                        _PREFILL_FFN_CAPTURED_PTRS.add(int(def_buf.data_ptr()))
+                        return def_buf[:needed]
+                new_buf = torch.empty((needed,), dtype=torch.uint8, device=device)
+                if not capturing:
+                    if buf is not None and int(buf.data_ptr()) in _PREFILL_FFN_CAPTURED_PTRS:
+                        _PREFILL_FFN_RETIRED_SCRATCH.append(buf)
+                    entry[name] = new_buf
+                return new_buf
+            if capturing:
+                _PREFILL_FFN_CAPTURED_PTRS.add(int(buf.data_ptr()))
+            return buf[:needed]
+
+        if m <= _PREFILL_FP4_POOL_MAX_M:
+            act_fp4 = _ensure_u8("act_fp4", act_fp4_n).view(m, h // 2)
+            act_sf = _ensure_u8("act_sf", act_sf_n).view(m_pad, h_sf_cols)
+            mid_fp4 = _ensure_u8("mid_fp4", mid_fp4_n).view(m, i_dim // 2)
+            mid_sf = _ensure_u8("mid_sf", mid_sf_n).view(m_pad, i_sf_cols)
+        else:
+            act_fp4 = torch.empty((m, h // 2), dtype=torch.uint8, device=device)
+            act_sf = torch.empty((m_pad, h_sf_cols), dtype=torch.uint8, device=device)
+            mid_fp4 = torch.empty((m, i_dim // 2), dtype=torch.uint8, device=device)
+            mid_sf = torch.empty((m_pad, i_sf_cols), dtype=torch.uint8, device=device)
+
+        if fp4_only:
+            gate_up = None
+            down_out = None
+            res_buf = None
+        elif m <= _PREFILL_BF16_POOL_MAX_M:
+            def _ensure_bf16(name: str, needed: int) -> torch.Tensor:
+                buf = entry.get(name)
+                if buf is None or buf.numel() < needed or buf.device != device:
+                    if capturing and default_entry is not None and default_entry is not entry:
+                        def_buf = default_entry.get(name)
+                        if def_buf is not None and def_buf.numel() >= needed and def_buf.device == device:
+                            _PREFILL_FFN_CAPTURED_PTRS.add(int(def_buf.data_ptr()))
+                            return def_buf[:needed]
+                    new_buf = torch.empty((needed,), dtype=torch.bfloat16, device=device)
+                    if not capturing:
+                        if buf is not None and int(buf.data_ptr()) in _PREFILL_FFN_CAPTURED_PTRS:
+                            _PREFILL_FFN_RETIRED_SCRATCH.append(buf)
+                        entry[name] = new_buf
+                    return new_buf
+                if capturing:
+                    _PREFILL_FFN_CAPTURED_PTRS.add(int(buf.data_ptr()))
+                return buf[:needed]
+
+            gate_up = _ensure_bf16("gate_up", gu_n).view(m, 2 * i_dim)
+            down_out = _ensure_bf16("down_out", dn_n).view(m, h)
+            res_buf = _ensure_bf16("res_buf", dn_n).view(m, h) if need_res_buf else None
+        else:
+            gate_up = torch.empty((m, 2 * i_dim), dtype=torch.bfloat16, device=device)
+            down_out = torch.empty((m, h), dtype=torch.bfloat16, device=device)
+            res_buf = torch.empty((m, h), dtype=torch.bfloat16, device=device) if need_res_buf else None
+
+    return act_fp4, act_sf, gate_up, mid_fp4, mid_sf, down_out, res_buf
+
+
+def _prewarm_muse_cublaslt_prefill(
+    device: torch.device,
+    h: int,
+    i_dim: int,
+    *,
+    m_shapes: Tuple[int, ...] = (512, 4096, 8192),
+) -> None:
+    """Pre-warm cuBLASLt NVFP4 heuristics and default-stream scratch once per unique shape."""
+    if not _muse_cublaslt_prefill_enabled() or _muse_is_capturing():
+        return
+    if h < 64 or (h % 64) != 0 or i_dim < 64 or (i_dim % 64) != 0:
+        return
+    try:
+        from blackwell_nvfp4.ops import cublaslt_nvfp4 as _cublaslt_mod
+    except Exception:
+        return
+
+    dev_idx = _muse_dev_index(device)
+    if dev_idx not in _MUSE_CUBLASLT_WARMED_DEVICES:
+        _cublaslt_mod.cublaslt_nvfp4_warmup(device)
+        _MUSE_CUBLASLT_WARMED_DEVICES.add(dev_idx)
+
+    # Pre-size default-stream FP4/SF scratch up to M=8192 (~117 MiB) so normal chunked
+    # prefills never reallocate or replace buffers captured by prefill CUDA graphs, and
+    # pre-size BF16 scratch up to M=512 (~55 MiB) for all 30 prefill CUDA graphs (4..512).
+    if device.type == "cuda" and torch.cuda.is_available():
+        _get_muse_prefill_ffn_scratch(
+            device, _PREFILL_FP4_POOL_MAX_M, h, i_dim, fp4_only=True
+        )
+        _get_muse_prefill_ffn_scratch(device, 512, h, i_dim, need_res_buf=True)
+
+    pending: List[Tuple[int, int, int]] = []
+    for m_val in m_shapes:
+        for n_val, k_val in ((2 * i_dim, h), (h, i_dim)):
+            shape_key = (dev_idx, int(m_val), int(n_val), int(k_val))
+            if shape_key not in _PREWARMED_CUBLASLT_SHAPES:
+                pending.append((int(m_val), int(n_val), int(k_val)))
+    if not pending:
+        return
+    prewarm_fn = getattr(_cublaslt_mod, "cublaslt_nvfp4_prewarm_shapes", None)
+    if callable(prewarm_fn):
+        prewarm_fn(device, pending)
+        for m_val, n_val, k_val in pending:
+            _PREWARMED_CUBLASLT_SHAPES.add((dev_idx, m_val, n_val, k_val))
+
+
+def _has_swizzled_nvfp4_weights(proj: nn.Module, n: int, k: int) -> bool:
+    w = getattr(proj, "weight", None)
+    w_sf = getattr(proj, "weight_scale_interleaved", None)
+    in_s = getattr(proj, "input_scale_inv", None)
+    alpha = getattr(proj, "alpha", None)
+    if getattr(proj, "bias", None) is not None:
+        return False
+    if getattr(proj, "weights_padding_cols", 0) != 0:
+        return False
+    if not (
+        isinstance(w, torch.Tensor)
+        and isinstance(w_sf, torch.Tensor)
+        and isinstance(in_s, torch.Tensor)
+        and isinstance(alpha, torch.Tensor)
+    ):
+        return False
+    if not (w.is_cuda and w_sf.is_cuda and in_s.is_cuda and alpha.is_cuda):
+        return False
+    if not (w.is_contiguous() and w_sf.is_contiguous() and w.element_size() == 1 and w_sf.element_size() == 1):
+        return False
+    if w.shape != (n, k // 2):
+        return False
+    n_pad = ((n + 127) // 128) * 128
+    k_sf_pad = (((k // 16) + 3) // 4) * 4
+    return w_sf.numel() >= n_pad * k_sf_pad
+
+
+def _can_run_muse_attn_bridge(
+    layer: "MuseGlimmerDecoderLayer", attn_out: torch.Tensor, residual: torch.Tensor
+) -> bool:
+    """Check eligibility for Decode M<=64 Attention-Bridge (W4A16 o_proj -> W4A4 FFN)."""
+    max_m = _muse_attn_bridge_max_m()
+    if max_m <= 0:
+        return False
+    if not (
+        isinstance(attn_out, torch.Tensor)
+        and isinstance(residual, torch.Tensor)
+        and attn_out.ndim == 2
+        and residual.ndim == 2
+        and attn_out.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and attn_out.is_cuda
+        and residual.is_cuda
+    ):
+        return False
+    m, k_o = int(attn_out.shape[0]), int(attn_out.shape[1])
+    h = int(residual.shape[1])
+    if m < 1 or m > max_m or int(residual.shape[0]) != m:
+        return False
+    if h > 8192 or (h % 256) != 0 or (k_o % 128) != 0:
+        return False
+    op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    if op_ns is None or not (
+        hasattr(op_ns, "w4a16_gemm_postnorm_res_rmsnorm_fp4_quant")
+        and hasattr(op_ns, "w4a4_mlp_postnorm_from_fp4_fused_c")
+    ):
+        return False
+    stream_key = (_muse_dev_index(residual.device), _muse_stream_ptr(residual.device))
+    if _muse_is_capturing() and stream_key not in _MUSE_ATTN_BRIDGE_WARMED_DEVICES:
+        return False
+
+    o_proj = layer.self_attn.o_proj
+    if getattr(o_proj, "tp_size", 1) != 1 or getattr(o_proj, "bias", None) is not None:
+        return False
+    w_o = getattr(o_proj, "_t4b_w", None)
+    ws_o = getattr(o_proj, "_t4b_ws", None)
+    wgs_o = getattr(o_proj, "_t4b_wgs", None)
+    if not (
+        isinstance(w_o, torch.Tensor)
+        and isinstance(ws_o, torch.Tensor)
+        and isinstance(wgs_o, torch.Tensor)
+        and w_o.is_cuda
+        and ws_o.is_cuda
+        and wgs_o.is_cuda
+        and w_o.is_contiguous()
+        and ws_o.is_contiguous()
+        and w_o.shape == (h, k_o // 2)
+        and ws_o.shape == (h, k_o // 16)
+    ):
+        return False
+
+    for norm_mod in (
+        layer.post_attn_norm,
+        layer.post_attention_layernorm,
+        layer.post_ffn_norm,
+    ):
+        nw = getattr(norm_mod, "weight", None)
+        if not (isinstance(nw, torch.Tensor) and nw.is_cuda and nw.dtype == torch.bfloat16 and nw.shape == (h,)):
+            return False
+
+    gu = layer.mlp.gate_up_proj
+    dn = layer.mlp.down_proj
+    if getattr(dn, "tp_size", 1) != 1:
+        return False
+    dn_w = getattr(dn, "weight", None)
+    if not isinstance(dn_w, torch.Tensor) or dn_w.ndim != 2:
+        return False
+    i_dim = int(dn_w.shape[1]) * 2
+    if i_dim > 32768 or (i_dim % 256) != 0:
+        return False
+    return _has_swizzled_nvfp4_weights(gu, 2 * i_dim, h) and _has_swizzled_nvfp4_weights(dn, h, i_dim)
+
+
+def _run_muse_attn_bridge(
+    layer: "MuseGlimmerDecoderLayer", attn_out: torch.Tensor, residual: torch.Tensor
+) -> torch.Tensor:
+    """Run fused Attention-Bridge: W4A16 o_proj + PostAttnNorm + Res + FFN PreNorm + FP4 -> W4A4 FFN."""
+    from blackwell_nvfp4.ops.w4a4 import (
+        w4a4_mlp_postnorm_from_fp4_fused_c,
+        w4a4_warmup_cpp_scratch,
+    )
+    from blackwell_nvfp4.ops.w4a16 import w4a16_linear_postnorm_res_rmsnorm_fp4_quant
+    from blackwell_nvfp4.workspace import get_t4c_partials
+
+    stream_key = (_muse_dev_index(residual.device), _muse_stream_ptr(residual.device))
+    if stream_key not in _MUSE_ATTN_BRIDGE_WARMED_DEVICES:
+        if not _muse_is_capturing():
+            get_t4c_partials(residual.device)
+            w4a4_warmup_cpp_scratch(residual.device)
+            _MUSE_ATTN_BRIDGE_WARMED_DEVICES.add(stream_key)
+
+    o_proj = layer.self_attn.o_proj
+    post_attn_norm = layer.post_attn_norm
+    ffn_pre_norm = layer.post_attention_layernorm
+    post_ffn_norm = layer.post_ffn_norm
+    gu = layer.mlp.gate_up_proj
+    dn = layer.mlp.down_proj
+
+    post_attn_eps = float(getattr(post_attn_norm, "variance_epsilon", getattr(post_attn_norm, "eps", 1e-5)))
+    ffn_pre_eps = float(getattr(ffn_pre_norm, "variance_epsilon", getattr(ffn_pre_norm, "eps", 1e-5)))
+    post_ffn_eps = float(getattr(post_ffn_norm, "variance_epsilon", getattr(post_ffn_norm, "eps", 1e-5)))
+
+    res_after_attn, act_fp4, act_sf = w4a16_linear_postnorm_res_rmsnorm_fp4_quant(
+        attn_out,
+        o_proj._t4b_w,
+        o_proj._t4b_ws,
+        o_proj._t4b_wgs,
+        post_attn_norm.weight.data,
+        residual,
+        post_attn_eps,
+        ffn_pre_norm.weight.data,
+        ffn_pre_eps,
+        gu.input_scale_inv.data,
+    )
+    return w4a4_mlp_postnorm_from_fp4_fused_c(
+        act_fp4,
+        act_sf,
+        res_after_attn,
+        gu.weight.data,
+        gu.weight_scale_interleaved.data,
+        gu.alpha.data,
+        dn.weight.data,
+        dn.weight_scale_interleaved.data,
+        dn.alpha.data,
+        dn.input_scale_inv.data,
+        post_ffn_norm.weight.data,
+        post_ffn_eps,
+    )
+
+
+def _can_run_muse_cublaslt_prefill_ffn(
+    layer: "MuseGlimmerDecoderLayer", hidden_states: torch.Tensor
+) -> bool:
+    """Check eligibility for Prefill M>128 cuBLASLt NVFP4 + fused SwiGLU-to-NVFP4 FFN.
+
+    Must return the same decision during eager pre-capture warmup and CUDA graph capture
+    so SGLang's pre-capture warmup populates cuBLASLt's algo cache and captures the same
+    cuBLASLt path (avoiding un-prepared fallback to flashinfer_cutedsl mid-capture).
+    """
+    if not _muse_cublaslt_prefill_enabled():
+        return False
+    if not (
+        isinstance(hidden_states, torch.Tensor)
+        and hidden_states.ndim == 2
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.is_cuda
+    ):
+        return False
+    m, h = int(hidden_states.shape[0]), int(hidden_states.shape[1])
+    if m <= 128 or h < 64 or (h % 64) != 0:
+        return False
+    op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    if op_ns is None or not (
+        hasattr(op_ns, "bf16_to_fp4_quant")
+        and hasattr(op_ns, "cublaslt_nvfp4_gemm")
+        and hasattr(op_ns, "swiglu_to_nvfp4_swizzled")
+    ):
+        return False
+    gu = layer.mlp.gate_up_proj
+    dn = layer.mlp.down_proj
+    if getattr(dn, "tp_size", 1) != 1:
+        return False
+    dn_w = getattr(dn, "weight", None)
+    if not isinstance(dn_w, torch.Tensor) or dn_w.ndim != 2:
+        return False
+    i_dim = int(dn_w.shape[1]) * 2
+    if i_dim < 64 or (i_dim % 64) != 0:
+        return False
+    return _has_swizzled_nvfp4_weights(gu, 2 * i_dim, h) and _has_swizzled_nvfp4_weights(dn, h, i_dim)
+
+
+def _run_muse_cublaslt_prefill_ffn(
+    layer: "MuseGlimmerDecoderLayer",
+    hidden_states: torch.Tensor,
+    *,
+    pre_add_residual: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Run Prefill M>128 NVFP4 FFN via cuBLASLt + fused Norm->NVFP4 + SwiGLU->NVFP4.
+
+    Eliminates per-layer torch.zeros/Memset via a per-(device, stream) growable scratch pool
+    and fuses ResidualAdd + post_attention_layernorm + BF16->FP4 into one kernel when
+    arbitrary-M `fused_add_rmsnorm_fp4_quant` / `fused_rmsnorm_fp4_quant` is available.
+    """
+    global _FUSED_PREFILL_NORM_FP4_SUPPORTED
+    from blackwell_nvfp4.ops.cublaslt_nvfp4 import (
+        cublaslt_nvfp4_gemm,
+        cublaslt_nvfp4_warmup,
+        swiglu_to_nvfp4_swizzled,
+    )
+
+    dev_idx = _muse_dev_index(hidden_states.device)
+    if dev_idx not in _MUSE_CUBLASLT_WARMED_DEVICES:
+        if not _muse_is_capturing():
+            cublaslt_nvfp4_warmup(hidden_states.device)
+            _MUSE_CUBLASLT_WARMED_DEVICES.add(dev_idx)
+
+    gu = layer.mlp.gate_up_proj
+    dn = layer.mlp.down_proj
+    x_c = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+    m, h = int(x_c.shape[0]), int(x_c.shape[1])
+    i_dim = int(dn.weight.shape[1]) * 2
+
+    op_ns = torch.ops.blackwell_nvfp4
+    pre_norm_mod = layer.post_attention_layernorm
+    pre_norm_w = getattr(pre_norm_mod, "weight", None)
+    can_try_fused_norm = (
+        os.environ.get("BLACKWELL_NVFP4_FUSED_PREFILL_NORM", "1") != "0"
+        and _FUSED_PREFILL_NORM_FP4_SUPPORTED is not False
+        and not (_FUSED_PREFILL_NORM_FP4_SUPPORTED is None and _muse_is_capturing())
+        and h <= 8192
+        and (h % 64) == 0
+        and isinstance(pre_norm_w, torch.Tensor)
+        and pre_norm_w.is_cuda
+        and pre_norm_w.dtype == torch.bfloat16
+        and pre_norm_w.ndim == 1
+        and int(pre_norm_w.shape[0]) == h
+    )
+    want_add_fused = (
+        can_try_fused_norm
+        and pre_add_residual is not None
+        and hasattr(op_ns, "fused_add_rmsnorm_fp4_quant")
+    )
+    want_norm_fused = (
+        can_try_fused_norm
+        and pre_add_residual is None
+        and hasattr(op_ns, "fused_rmsnorm_fp4_quant")
+    )
+
+    act_fp4, act_sf, gate_up, mid_fp4, mid_sf, down_out, res_buf = _get_muse_prefill_ffn_scratch(
+        x_c.device, m, h, i_dim, need_res_buf=want_add_fused
+    )
+
+    quant_done = False
+    residual: torch.Tensor
+    if want_add_fused and res_buf is not None:
+        res_in_c = pre_add_residual if pre_add_residual.is_contiguous() else pre_add_residual.contiguous()
+        pre_eps = float(getattr(pre_norm_mod, "variance_epsilon", getattr(pre_norm_mod, "eps", 1e-5)))
+        if _FUSED_PREFILL_NORM_FP4_SUPPORTED is True:
+            op_ns.fused_add_rmsnorm_fp4_quant(
+                x_c, res_in_c, pre_norm_w.data, gu.input_scale_inv.data, pre_eps, res_buf, act_fp4, act_sf
+            )
+            residual = res_buf
+            quant_done = True
+        else:
+            try:
+                op_ns.fused_add_rmsnorm_fp4_quant(
+                    x_c, res_in_c, pre_norm_w.data, gu.input_scale_inv.data, pre_eps, res_buf, act_fp4, act_sf
+                )
+                _FUSED_PREFILL_NORM_FP4_SUPPORTED = True
+                residual = res_buf
+                quant_done = True
+            except RuntimeError:
+                _FUSED_PREFILL_NORM_FP4_SUPPORTED = False
+    elif want_norm_fused:
+        pre_eps = float(getattr(pre_norm_mod, "variance_epsilon", getattr(pre_norm_mod, "eps", 1e-5)))
+        if _FUSED_PREFILL_NORM_FP4_SUPPORTED is True:
+            op_ns.fused_rmsnorm_fp4_quant(
+                x_c, pre_norm_w.data, gu.input_scale_inv.data, pre_eps, act_fp4, act_sf
+            )
+            residual = x_c
+            quant_done = True
+        else:
+            try:
+                op_ns.fused_rmsnorm_fp4_quant(
+                    x_c, pre_norm_w.data, gu.input_scale_inv.data, pre_eps, act_fp4, act_sf
+                )
+                _FUSED_PREFILL_NORM_FP4_SUPPORTED = True
+                residual = x_c
+                quant_done = True
+            except RuntimeError:
+                _FUSED_PREFILL_NORM_FP4_SUPPORTED = False
+
+    if not quant_done:
+        residual = (pre_add_residual + x_c) if pre_add_residual is not None else x_c
+        normed = pre_norm_mod(residual)
+        normed_c = normed if normed.is_contiguous() else normed.contiguous()
+        # Contract: M > 128 bf16_to_fp4_quant zeroes padded scale rows [M, M_pad) in-kernel.
+        op_ns.bf16_to_fp4_quant(normed_c, gu.input_scale_inv.data, act_fp4, act_sf)
+
+    gate_up = cublaslt_nvfp4_gemm(
+        act_fp4,
+        act_sf,
+        gu.weight.data,
+        gu.weight_scale_interleaved.data,
+        gu.alpha.data,
+        out=gate_up,
+    )
+    mid_fp4, mid_sf = swiglu_to_nvfp4_swizzled(
+        gate_up,
+        dn.input_scale_inv.data,
+        out_fp4=mid_fp4,
+        out_sf=mid_sf,
+    )
+    down_out = cublaslt_nvfp4_gemm(
+        mid_fp4,
+        mid_sf,
+        dn.weight.data,
+        dn.weight_scale_interleaved.data,
+        dn.alpha.data,
+        out=down_out,
+    )
+    return residual + layer.post_ffn_norm(down_out)
+
+
 class MuseGlimmerDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -395,10 +939,13 @@ class MuseGlimmerDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         residual = hidden_states
+        attn_post_normed: Optional[torch.Tensor] = None
         if self._use_t4c_o_proj:
             from sglang.srt.models.muse_sm120_t4c import (
+                can_run_t4c_attn_bridge,
                 can_run_t4c_o_proj_fused,
                 can_run_t4c_qkv_gate_fused,
+                run_t4c_attn_bridge,
                 run_t4c_o_proj_postnorm_res,
                 run_t4c_rmsnorm_qkv_gate,
             )
@@ -417,6 +964,11 @@ class MuseGlimmerDecoderLayer(nn.Module):
                     return_pre_o_proj=True,
                     precomputed_qkvg=precomputed_qkvg,
                 )
+                if self._use_t4a_ffn:
+                    if can_run_t4c_attn_bridge(self, attn_out, residual):
+                        return run_t4c_attn_bridge(self, attn_out, residual)
+                    if not _muse_is_capturing() and _can_run_muse_attn_bridge(self, attn_out, residual):
+                        return _run_muse_attn_bridge(self, attn_out, residual)
                 hidden_states = run_t4c_o_proj_postnorm_res(self, attn_out, residual)
             else:
                 hidden_states = self.self_attn(
@@ -425,11 +977,18 @@ class MuseGlimmerDecoderLayer(nn.Module):
                     forward_batch,
                     precomputed_qkvg=precomputed_qkvg,
                 )
-                hidden_states = residual + self.post_attn_norm(hidden_states)
+                attn_post_normed = self.post_attn_norm(hidden_states)
         else:
             hidden_states = self.input_layernorm(hidden_states)
             hidden_states = self.self_attn(positions, hidden_states, forward_batch)
-            hidden_states = residual + self.post_attn_norm(hidden_states)
+            attn_post_normed = self.post_attn_norm(hidden_states)
+
+        if attn_post_normed is not None:
+            if _can_run_muse_cublaslt_prefill_ffn(self, attn_post_normed):
+                return _run_muse_cublaslt_prefill_ffn(
+                    self, attn_post_normed, pre_add_residual=residual
+                )
+            hidden_states = residual + attn_post_normed
 
         if self._use_t4a_ffn:
             from sglang.srt.models.muse_sm120_t4a import can_run_t4a_ffn, run_t4a_ffn
@@ -437,11 +996,188 @@ class MuseGlimmerDecoderLayer(nn.Module):
             if can_run_t4a_ffn(self, hidden_states):
                 return run_t4a_ffn(self, hidden_states)
 
+        if _can_run_muse_cublaslt_prefill_ffn(self, hidden_states):
+            return _run_muse_cublaslt_prefill_ffn(self, hidden_states)
+
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
         hidden_states = residual + self.post_ffn_norm(hidden_states)
         return hidden_states
+
+
+def _try_muse_sparse_last_layer(
+    layer: MuseGlimmerDecoderLayer,
+    final_norm: nn.Module,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    forward_batch: ForwardBatch,
+    logit_indices: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """Lossless Exact Sparse Final Layer (L=last) execution for Muse-Glimmer prefill.
+
+    Stores K/V for all T tokens (via zero-copy [K, V] weight slice when dense) and runs
+    attention, output_gate, o_proj, post-attn norm, MLP, post-ffn norm, and final_norm
+    ONLY on `logit_indices` (0 tokens when `num_logits == 0`, B tokens when `0 < B <= T//2`),
+    scattering the exact final-normed rows back so LogitsProcessor slices cleanly once.
+    """
+    try:
+        from blackwell_nvfp4.ops.nvfp4_attn import (
+            build_dense_kv_prefix_reader,
+            is_standard_rotary_emb_safe,
+            project_kv_zero_copy,
+            project_q_and_gate_zero_copy,
+            sparse_last_layer_single_query_attn,
+            store_kv_only_for_sparse_last_layer,
+        )
+    except Exception:
+        return None
+
+    attn = layer.self_attn
+    if not is_standard_rotary_emb_safe(getattr(attn, "rotary_emb", None), positions):
+        return None
+    num_logits = int(logit_indices.numel())
+    prefix_reader = None
+    if num_logits > 0:
+        prefix_reader = build_dense_kv_prefix_reader(attn.attn, forward_batch)
+        if prefix_reader is None:
+            return None
+
+    residual = hidden_states
+    normed_all = layer.input_layernorm(hidden_states)
+
+    q_sub = None
+    gate_sub = None
+    if attn.fuse_qkv_gate:
+        kv_pair = project_kv_zero_copy(
+            attn.qkv_gate_proj,
+            normed_all,
+            q_size=attn.q_size,
+            kv_size=attn.kv_size,
+            has_gate=True,
+        )
+        if kv_pair is not None:
+            k, v = kv_pair
+            if num_logits > 0:
+                qg_pair = project_q_and_gate_zero_copy(
+                    attn.qkv_gate_proj,
+                    normed_all[logit_indices],
+                    q_size=attn.q_size,
+                    kv_size=attn.kv_size,
+                    has_gate=True,
+                )
+                if qg_pair is None:
+                    return None
+                q_sub, gate_sub = qg_pair
+        else:
+            qkvg, _ = attn.qkv_gate_proj(normed_all)
+            q_all, k, v, gate_all = qkvg.split(
+                [attn.q_size, attn.kv_size, attn.kv_size, attn.q_size], dim=-1
+            )
+            if num_logits > 0:
+                q_sub = q_all[logit_indices]
+                gate_sub = gate_all[logit_indices]
+    elif attn.unfused_qkv:
+        k, _ = attn.k_proj(normed_all)
+        v, _ = attn.v_proj(normed_all)
+        if num_logits > 0:
+            normed_sub = normed_all[logit_indices]
+            q_sub, _ = attn.q_proj(normed_sub)
+            if attn.use_output_gate:
+                gate_sub, _ = attn.output_gate_proj(normed_sub)
+    else:
+        kv_pair = project_kv_zero_copy(
+            attn.qkv_proj,
+            normed_all,
+            q_size=attn.q_size,
+            kv_size=attn.kv_size,
+            has_gate=False,
+        )
+        if kv_pair is not None:
+            k, v = kv_pair
+            if num_logits > 0:
+                qg_pair = project_q_and_gate_zero_copy(
+                    attn.qkv_proj,
+                    normed_all[logit_indices],
+                    q_size=attn.q_size,
+                    kv_size=attn.kv_size,
+                    has_gate=False,
+                )
+                if qg_pair is None:
+                    return None
+                q_sub, _ = qg_pair
+        else:
+            qkv, _ = attn.qkv_proj(normed_all)
+            q_all, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
+            if num_logits > 0:
+                q_sub = q_all[logit_indices]
+        if num_logits > 0 and attn.use_output_gate:
+            gate_sub, _ = attn.output_gate_proj(normed_all[logit_indices])
+
+    if attn.qk_norm is not None:
+        k_normed = attn.qk_norm(k.reshape(-1, attn.head_dim)).reshape_as(k)
+        k = k_normed
+        if num_logits > 0 and q_sub is not None:
+            q_sub = attn.qk_norm(q_sub.reshape(-1, attn.head_dim)).reshape_as(q_sub)
+
+    if attn.rotary_emb is not None:
+        try:
+            q_dummy = k.new_zeros((k.shape[0], attn.head_dim))
+            _, k = attn.rotary_emb(positions, q_dummy, k)
+            if num_logits > 0 and q_sub is not None:
+                pos_sub = positions[logit_indices]
+                k_dummy = q_sub.new_zeros((q_sub.shape[0], attn.head_dim))
+                q_sub, _ = attn.rotary_emb(pos_sub, q_sub, k_dummy)
+        except (ValueError, RuntimeError, AssertionError):
+            return None
+
+    stored = store_kv_only_for_sparse_last_layer(
+        attn.attn,
+        k,
+        v,
+        forward_batch,
+        num_kv_heads=attn.num_kv_heads,
+        head_dim=attn.head_dim,
+    )
+    if not stored:
+        return None
+
+    if num_logits == 0:
+        return hidden_states
+
+    attn_sub = sparse_last_layer_single_query_attn(
+        q_sub,
+        k,
+        v,
+        logit_indices=logit_indices,
+        extend_seq_lens=forward_batch.extend_seq_lens,
+        extend_prefix_lens=getattr(forward_batch, "extend_prefix_lens", None),
+        scaling=attn.scaling,
+        num_heads=attn.num_heads,
+        num_kv_heads=attn.num_kv_heads,
+        head_dim=attn.head_dim,
+        window_left=attn.attn.sliding_window_size,
+        logit_cap=float(getattr(attn.attn, "logit_cap", 0.0) or 0.0),
+        kv_prefix_reader=prefix_reader,
+    )
+    if attn_sub is None:
+        return None
+
+    if attn.use_output_gate and gate_sub is not None:
+        if _is_cuda or _is_cpu:
+            attn_sub = fused_sigmoid_mul(attn_sub, gate_sub, inplace=True)
+        else:
+            attn_sub = torch.sigmoid(gate_sub) * attn_sub
+
+    o_sub, _ = attn.o_proj(attn_sub)
+    h_sub = residual[logit_indices] + layer.post_attn_norm(o_sub)
+    mlp_sub = layer.mlp(layer.post_attention_layernorm(h_sub))
+    h_sub = h_sub + layer.post_ffn_norm(mlp_sub)
+    h_sub = final_norm(h_sub)
+
+    out_hidden = hidden_states.clone()
+    out_hidden[logit_indices] = h_sub
+    return out_hidden
 
 
 class MuseGlimmerModel(nn.Module):
@@ -497,12 +1233,42 @@ class MuseGlimmerModel(nn.Module):
             hidden_states = self.embed_norm(hidden_states)
 
         aux_hidden_states = []
+        last_idx = len(self.layers) - 1
+        sparse_last_done = False
         for i, layer in enumerate(self.layers):
             if i in self.layers_to_capture:
                 aux_hidden_states.append(hidden_states)
+            if i == last_idx and os.environ.get("BLACKWELL_NVFP4_SPARSE_LAST_LAYER", "0") == "1":
+                try:
+                    from blackwell_nvfp4.ops.nvfp4_attn import (
+                        resolve_sparse_last_layer_indices,
+                    )
+                    logit_indices = resolve_sparse_last_layer_indices(
+                        forward_batch,
+                        int(hidden_states.shape[0]),
+                        last_layer_id=i,
+                        layers_to_capture=self.layers_to_capture,
+                        tp_size=get_parallel().tp_size,
+                    )
+                except Exception:
+                    logit_indices = None
+                if logit_indices is not None:
+                    sparse_out = _try_muse_sparse_last_layer(
+                        layer,
+                        self.norm,
+                        positions,
+                        hidden_states,
+                        forward_batch,
+                        logit_indices,
+                    )
+                    if sparse_out is not None:
+                        hidden_states = sparse_out
+                        sparse_last_done = True
+                        continue
             hidden_states = layer(positions, hidden_states, forward_batch)
 
-        hidden_states = self.norm(hidden_states)
+        if not sparse_last_done:
+            hidden_states = self.norm(hidden_states)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -1123,11 +1889,26 @@ class MuseGlimmerForCausalLM(nn.Module):
                 loaded += 1
 
         logger.info("Muse Glimmer: loaded %d weight tensors", loaded)
+        model_dev = next(self.parameters()).device
         if os.environ.get("MUSE_TURBO_SM120_MLP_T4A", "0") == "1":
             from sglang.srt.models.muse_sm120_t4a import warmup_t4a
 
-            warmup_t4a(next(self.parameters()).device)
+            warmup_t4a(model_dev)
             logger.info("Muse Glimmer: Tier 4A SM120a custom FFN kernels compiled and warmed.")
+        if os.environ.get("MUSE_TURBO_SM120_W4A16_T4C", "0") == "1":
+            from sglang.srt.models.muse_sm120_t4c import warmup_t4c
+
+            warmup_t4c(model_dev)
+            logger.info("Muse Glimmer: Tier 4C SM120a W4A16 & Attention-Bridge scratch warmed.")
+        if _muse_cublaslt_prefill_enabled():
+            h_sz = int(getattr(self.config, "hidden_size", 0) or 0)
+            i_sz = int(getattr(self.config, "intermediate_size", 0) or 0)
+            if len(self.model.layers) > 0:
+                dn_w0 = getattr(self.model.layers[0].mlp.down_proj, "weight", None)
+                if isinstance(dn_w0, torch.Tensor) and dn_w0.ndim == 2:
+                    h_sz = int(dn_w0.shape[0])
+                    i_sz = int(dn_w0.shape[1]) * (2 if dn_w0.element_size() == 1 else 1)
+            _prewarm_muse_cublaslt_prefill(model_dev, h_sz, i_sz)
 
 
 class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):

@@ -1,6 +1,12 @@
+import collections
+import ctypes
+from dataclasses import dataclass
 import logging
+import math
 import os
-from typing import Dict, List, Optional, Tuple
+import sys
+import threading
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -19,6 +25,361 @@ from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
 
 logger = logging.getLogger(__name__)
 GB = 1024 * 1024 * 1024
+DEFAULT_PINNED_SLAB_BYTES = 2 * 1024 * 1024  # 2 MiB hugepage-aligned slab
+_MADV_HUGEPAGE = 14
+
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _masked_scatter_rows_u8_kernel(
+        dst_ptr,
+        src_ptr,
+        dst_idx_ptr,
+        mask_ptr,
+        n_rows,
+        row_bytes,
+        stride_dst_row,
+        stride_src_row,
+        BLOCK_BYTES: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        if row >= n_rows:
+            return
+        is_valid = tl.load(mask_ptr + row)
+        if is_valid == 0:
+            return
+        dst_row = tl.load(dst_idx_ptr + row)
+        if dst_row <= 0:
+            return
+        col_blk = tl.program_id(1)
+        cols = col_blk * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
+        in_bounds = cols < row_bytes
+        vals = tl.load(src_ptr + row * stride_src_row + cols, mask=in_bounds)
+        tl.store(dst_ptr + dst_row * stride_dst_row + cols, vals, mask=in_bounds)
+
+    _HAS_TRITON_MASKED_SCATTER = True
+except Exception:
+    _masked_scatter_rows_u8_kernel = None
+    _HAS_TRITON_MASKED_SCATTER = False
+
+
+def _try_advise_hugepage(data_ptr: int, num_bytes: int) -> bool:
+    """Best-effort Linux madvise(MADV_HUGEPAGE) hint on a preallocated host slab arena."""
+    if not sys.platform.startswith("linux") or data_ptr <= 0 or num_bytes <= 0:
+        return False
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        page_align = 4096
+        aligned_ptr = data_ptr & ~(page_align - 1)
+        aligned_len = num_bytes + (data_ptr - aligned_ptr)
+        ret = libc.madvise(
+            ctypes.c_void_p(aligned_ptr),
+            ctypes.c_size_t(aligned_len),
+            ctypes.c_int(_MADV_HUGEPAGE),
+        )
+        return ret == 0
+    except Exception:
+        return False
+
+
+@dataclass
+class SlabCopyHandle:
+    """Metadata for an asynchronous GPU <-> PinnedSlabPool copy (zero host syncs)."""
+
+    slab_ids: Tuple[int, ...]
+    tensor_specs: Tuple[Tuple[Tuple[int, ...], torch.dtype, int], ...]
+    total_bytes: int
+    event: Optional[Any] = None
+
+
+@dataclass
+class SWATailSlabOffload:
+    """Handle for zero-sync asymmetric SWA-tail (or full+SWA) slab offload."""
+
+    swa_handle: Optional[SlabCopyHandle]
+    full_handle: Optional[SlabCopyHandle]
+    swa_positions: Optional[torch.Tensor]
+    num_tokens: int
+    include_full: bool
+    include_swa: bool
+    last_h2d_event: Optional[Any] = None
+
+
+class PinnedSlabPool:
+    """Startup-preallocated fixed-size pinned host slab pool for zero-sync KV offload.
+
+    Eliminates lazy `cudaHostAlloc` stalls, per-request `torch.cat` copies, and
+    blocking `.cpu()` / `torch.any()` synchronizations when offloading KV prefixes
+    or idle-agent SWA tails across PCIe Gen5 into host RAM.
+    """
+
+    def __init__(
+        self,
+        num_slabs: int,
+        slab_bytes: int = DEFAULT_PINNED_SLAB_BYTES,
+        *,
+        pin_memory: Optional[bool] = None,
+        advise_hugepage: bool = True,
+    ) -> None:
+        if num_slabs <= 0 or slab_bytes <= 0:
+            raise ValueError(
+                f"num_slabs ({num_slabs}) and slab_bytes ({slab_bytes}) must be positive."
+            )
+        self.num_slabs = int(num_slabs)
+        self.slab_bytes = int(slab_bytes)
+        self.total_bytes = self.num_slabs * self.slab_bytes
+        use_pin = torch.cuda.is_available() if pin_memory is None else bool(pin_memory)
+        self.pinned = False
+        if use_pin:
+            try:
+                self._arena = torch.empty(
+                    (self.num_slabs, self.slab_bytes),
+                    dtype=torch.uint8,
+                    pin_memory=True,
+                )
+                self.pinned = True
+            except Exception as exc:
+                logger.warning(
+                    "PinnedSlabPool falling back to pageable host arena: %s", exc
+                )
+                self._arena = torch.empty(
+                    (self.num_slabs, self.slab_bytes), dtype=torch.uint8
+                )
+        else:
+            self._arena = torch.empty(
+                (self.num_slabs, self.slab_bytes), dtype=torch.uint8
+            )
+
+        self.hugepage_advised = (
+            _try_advise_hugepage(self._arena.data_ptr(), self.total_bytes)
+            if advise_hugepage
+            else False
+        )
+        self._lock = threading.Lock()
+        self._free: collections.deque[int] = collections.deque(range(self.num_slabs))
+        self._in_use: set[int] = set()
+        self._slab_events: Dict[int, Any] = {}
+        self._d2h_bytes = 0
+        self._h2d_bytes = 0
+        self._acquire_hits = 0
+        self._acquire_misses = 0
+
+    def slabs_needed(self, num_bytes: int) -> int:
+        if num_bytes <= 0:
+            return 0
+        return int(math.ceil(num_bytes / self.slab_bytes))
+
+    def acquire(self, n_slabs: int) -> Optional[Tuple[int, ...]]:
+        """Acquire `n_slabs` slab IDs in O(n_slabs) without allocating host memory."""
+        if n_slabs <= 0:
+            return ()
+        with self._lock:
+            if len(self._free) < n_slabs:
+                self._acquire_misses += 1
+                return None
+            ids = tuple(self._free.popleft() for _ in range(n_slabs))
+            self._in_use.update(ids)
+            self._acquire_hits += 1
+            return ids
+
+    def _pop_slab_events(self, slab_ids: Sequence[int]) -> List[Any]:
+        evs: List[Any] = []
+        with self._lock:
+            for sid in slab_ids:
+                ev = self._slab_events.pop(int(sid), None)
+                if ev is not None:
+                    evs.append(ev)
+        return evs
+
+    def release(self, slab_ids: Sequence[int], *, event: Optional[Any] = None) -> None:
+        """Return slab IDs to the free list in O(len(slab_ids)) with optional CUDA event fence."""
+        if not slab_ids:
+            return
+        with self._lock:
+            for sid in slab_ids:
+                if sid in self._in_use:
+                    self._in_use.remove(sid)
+                    if event is not None:
+                        self._slab_events[int(sid)] = event
+                    self._free.append(sid)
+
+    def slab_view(self, slab_id: int) -> torch.Tensor:
+        return self._arena[slab_id]
+
+    def copy_d2h_async(
+        self,
+        tensors: Sequence[torch.Tensor],
+        *,
+        stream: Optional[Any] = None,
+    ) -> Optional[SlabCopyHandle]:
+        """Pack and copy `tensors` into preallocated pinned slabs with zero host sync."""
+        specs: List[Tuple[Tuple[int, ...], torch.dtype, int]] = []
+        flat_u8: List[torch.Tensor] = []
+        total_bytes = 0
+        has_cuda = False
+        for t in tensors:
+            c = t if t.is_contiguous() else t.contiguous()
+            nbytes = int(c.numel() * c.element_size())
+            specs.append((tuple(c.shape), c.dtype, nbytes))
+            flat_u8.append(c.view(-1).view(torch.uint8))
+            total_bytes += nbytes
+            if c.is_cuda:
+                has_cuda = True
+
+        n_slabs = self.slabs_needed(total_bytes)
+        slab_ids = self.acquire(n_slabs)
+        if slab_ids is None:
+            return None
+
+        pending_evs = self._pop_slab_events(slab_ids)
+        event = None
+        if has_cuda and torch.cuda.is_available():
+            cur_stream = torch.cuda.current_stream()
+            copy_stream = stream if stream is not None else cur_stream
+            if copy_stream is not cur_stream:
+                copy_stream.wait_stream(cur_stream)
+            for ev in pending_evs:
+                copy_stream.wait_event(ev)
+            ctx = torch.cuda.stream(copy_stream)
+        else:
+            for ev in pending_evs:
+                if hasattr(ev, "synchronize"):
+                    ev.synchronize()
+            cur_stream = None
+            copy_stream = None
+            ctx = None
+
+        def _do_copy() -> None:
+            slab_cursor = 0
+            slab_offset = 0
+            for src in flat_u8:
+                if copy_stream is not None and copy_stream is not cur_stream and src.is_cuda:
+                    src.record_stream(copy_stream)
+                rem = int(src.numel())
+                src_off = 0
+                while rem > 0:
+                    room = self.slab_bytes - slab_offset
+                    take = min(rem, room)
+                    dst_slice = self._arena[slab_ids[slab_cursor]][
+                        slab_offset : slab_offset + take
+                    ]
+                    dst_slice.copy_(
+                        src[src_off : src_off + take], non_blocking=self.pinned
+                    )
+                    src_off += take
+                    slab_offset += take
+                    rem -= take
+                    if slab_offset == self.slab_bytes:
+                        slab_cursor += 1
+                        slab_offset = 0
+
+        if ctx is not None:
+            with ctx:
+                _do_copy()
+                event = torch.cuda.Event()
+                event.record(copy_stream)
+        else:
+            _do_copy()
+
+        with self._lock:
+            self._d2h_bytes += total_bytes
+        return SlabCopyHandle(
+            slab_ids=slab_ids,
+            tensor_specs=tuple(specs),
+            total_bytes=total_bytes,
+            event=event,
+        )
+
+    def copy_h2d_async(
+        self,
+        handle: SlabCopyHandle,
+        dst_tensors: Sequence[torch.Tensor],
+        *,
+        stream: Optional[Any] = None,
+        release_after: bool = False,
+    ) -> Optional[Any]:
+        """Restore tensors from pinned slabs into `dst_tensors` asynchronously."""
+        if len(dst_tensors) != len(handle.tensor_specs):
+            raise ValueError(
+                f"Expected {len(handle.tensor_specs)} dst_tensors, got {len(dst_tensors)}"
+            )
+        has_cuda = any(t.is_cuda for t in dst_tensors)
+        event = None
+        if has_cuda and torch.cuda.is_available():
+            cur_stream = torch.cuda.current_stream()
+            copy_stream = stream if stream is not None else cur_stream
+            if copy_stream is not cur_stream:
+                copy_stream.wait_stream(cur_stream)
+            if handle.event is not None:
+                copy_stream.wait_event(handle.event)
+            ctx = torch.cuda.stream(copy_stream)
+        else:
+            cur_stream = None
+            copy_stream = None
+            ctx = None
+
+        def _do_copy() -> None:
+            slab_cursor = 0
+            slab_offset = 0
+            for dst, (shape, dtype, nbytes) in zip(dst_tensors, handle.tensor_specs):
+                if tuple(dst.shape) != shape or dst.dtype != dtype:
+                    raise ValueError(
+                        f"Destination tensor mismatch: got {tuple(dst.shape)} {dst.dtype}, "
+                        f"expected {shape} {dtype}"
+                    )
+                if not dst.is_contiguous():
+                    raise ValueError("Destination tensors for copy_h2d_async must be contiguous.")
+                if copy_stream is not None and copy_stream is not cur_stream and dst.is_cuda:
+                    dst.record_stream(copy_stream)
+                dst_u8 = dst.view(-1).view(torch.uint8)
+                rem = nbytes
+                dst_off = 0
+                while rem > 0:
+                    room = self.slab_bytes - slab_offset
+                    take = min(rem, room)
+                    src_slice = self._arena[handle.slab_ids[slab_cursor]][
+                        slab_offset : slab_offset + take
+                    ]
+                    dst_u8[dst_off : dst_off + take].copy_(
+                        src_slice, non_blocking=self.pinned
+                    )
+                    dst_off += take
+                    slab_offset += take
+                    rem -= take
+                    if slab_offset == self.slab_bytes:
+                        slab_cursor += 1
+                        slab_offset = 0
+
+        if ctx is not None:
+            with ctx:
+                _do_copy()
+                event = torch.cuda.Event()
+                event.record(copy_stream)
+        else:
+            _do_copy()
+
+        with self._lock:
+            self._h2d_bytes += handle.total_bytes
+        if release_after:
+            # Event-fence released slabs on CUDA so they are never overwritten before H2D finishes.
+            self.release(handle.slab_ids, event=event)
+        return event
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "num_slabs": self.num_slabs,
+                "free_slabs": len(self._free),
+                "used_slabs": len(self._in_use),
+                "slab_bytes": self.slab_bytes,
+                "total_bytes": self.total_bytes,
+                "d2h_bytes": self._d2h_bytes,
+                "h2d_bytes": self._h2d_bytes,
+                "acquire_hits": self._acquire_hits,
+                "acquire_misses": self._acquire_misses,
+            }
 
 
 def filter_window_cpu_copy(window_pool, *, swa_kv_cpu, row_mask: torch.Tensor):
@@ -482,3 +843,247 @@ class SWAKVPool(BaseSWAKVPool):
                 self.swa_kv_pool, swa_kv_cpu=swa_kv_cpu, row_mask=row_mask
             )
             self.swa_kv_pool.load_cpu_copy(swa_kv_cpu, swa_indices)
+
+    def attach_pinned_slab_pool(self, slab_pool: PinnedSlabPool) -> None:
+        """Attach a preallocated `PinnedSlabPool` for zero-sync async KV offload."""
+        self._pinned_slab_pool = slab_pool
+
+    @staticmethod
+    def _gather_pool_rows(pool, indices: torch.Tensor) -> List[torch.Tensor]:
+        """Gather per-layer `(K, V[, scales])` tensors for `indices` without host sync."""
+        gathered: List[torch.Tensor] = []
+        idx = indices.to(dtype=torch.int64)
+        for attr in ("k_buffer", "v_buffer", "k_scale_buffer", "v_scale_buffer"):
+            bufs = getattr(pool, attr, None)
+            if not bufs:
+                continue
+            for buf in bufs:
+                if isinstance(buf, torch.Tensor):
+                    gathered.append(buf.index_select(0, idx))
+        return gathered
+
+    @staticmethod
+    def _scatter_pool_rows(
+        pool, dst_indices: torch.Tensor, tensors: Sequence[torch.Tensor]
+    ) -> None:
+        """Scatter reloaded per-layer tensors back into `pool` at `dst_indices`."""
+        idx = dst_indices.to(dtype=torch.int64)
+        cursor = 0
+        for attr in ("k_buffer", "v_buffer", "k_scale_buffer", "v_scale_buffer"):
+            bufs = getattr(pool, attr, None)
+            if not bufs:
+                continue
+            for buf in bufs:
+                if isinstance(buf, torch.Tensor):
+                    buf.index_copy_(0, idx, tensors[cursor])
+                    cursor += 1
+
+    @staticmethod
+    def _scatter_pool_rows_masked(
+        pool,
+        dst_indices: torch.Tensor,
+        valid_mask: torch.Tensor,
+        tensors: Sequence[torch.Tensor],
+    ) -> None:
+        """Scatter reloaded per-layer tensors where `valid_mask & (dst_indices > 0)` (0-sync on CUDA+Triton)."""
+        idx_i64 = dst_indices.to(dtype=torch.int64).contiguous()
+        mask_u8 = valid_mask.to(device=idx_i64.device, dtype=torch.uint8).contiguous()
+        n_rows = int(idx_i64.numel())
+        if n_rows == 0:
+            return
+
+        bufs_flat: List[torch.Tensor] = []
+        for attr in ("k_buffer", "v_buffer", "k_scale_buffer", "v_scale_buffer"):
+            bufs = getattr(pool, attr, None)
+            if not bufs:
+                continue
+            for buf in bufs:
+                if isinstance(buf, torch.Tensor):
+                    bufs_flat.append(buf)
+
+        if (
+            _HAS_TRITON_MASKED_SCATTER
+            and idx_i64.is_cuda
+            and _masked_scatter_rows_u8_kernel is not None
+        ):
+            all_triton_ok = True
+            for buf, src in zip(bufs_flat, tensors):
+                if not (buf.is_cuda and src.is_cuda and buf.is_contiguous() and src.is_contiguous()):
+                    all_triton_ok = False
+                    break
+            if all_triton_ok:
+                block_bytes = 1024
+                for buf, src in zip(bufs_flat, tensors):
+                    buf_u8 = buf.view(int(buf.shape[0]), -1).view(torch.uint8)
+                    src_u8 = src.view(n_rows, -1).view(torch.uint8)
+                    row_bytes = int(src_u8.shape[1])
+                    if row_bytes == 0:
+                        continue
+                    grid = (n_rows, (row_bytes + block_bytes - 1) // block_bytes)
+                    _masked_scatter_rows_u8_kernel[grid](
+                        buf_u8,
+                        src_u8,
+                        idx_i64,
+                        mask_u8,
+                        n_rows,
+                        row_bytes,
+                        int(buf_u8.stride(0)),
+                        int(src_u8.stride(0)),
+                        BLOCK_BYTES=block_bytes,
+                    )
+                return
+
+        # Fallback (CPU or non-Triton CUDA): compute nonzero ONCE (<= 1 sync instead of 79x).
+        eff_mask = (mask_u8 != 0) & (idx_i64 > 0)
+        valid_pos = torch.nonzero(eff_mask, as_tuple=False).squeeze(-1)
+        if valid_pos.numel() == 0:
+            return
+        valid_dst = idx_i64.index_select(0, valid_pos)
+        for buf, src in zip(bufs_flat, tensors):
+            buf.index_copy_(0, valid_dst, src.index_select(0, valid_pos))
+
+    def offload_kv_slabs_async(
+        self,
+        indices: torch.Tensor,
+        *,
+        include_full: bool = True,
+        include_swa: bool = True,
+        slab_pool: Optional[PinnedSlabPool] = None,
+        stream: Optional[Any] = None,
+    ) -> Optional[SWATailSlabOffload]:
+        """Asynchronously offload full and/or SWA KV rows into `PinnedSlabPool` (0 host syncs).
+
+        For asymmetric idle-agent offloading on hybrid models (e.g. Muse-Glimmer 39 SWA + 13
+        Global NVFP4), pass `include_full=False, include_swa=True` to keep tiny Global NVFP4
+        KV GPU-resident while freeing 160 MB of BF16 SWA KV per idle tool-waiting agent.
+        """
+        pool = slab_pool if slab_pool is not None else getattr(self, "_pinned_slab_pool", None)
+        if pool is None:
+            raise RuntimeError("No PinnedSlabPool attached; call attach_pinned_slab_pool() first.")
+
+        full_handle = None
+        swa_handle = None
+        swa_positions = None
+
+        if include_full:
+            full_tensors = self._gather_pool_rows(self.full_kv_pool, indices)
+            full_handle = pool.copy_d2h_async(full_tensors, stream=stream)
+            if full_handle is None:
+                return None
+
+        if include_swa and self.full_to_swa_index_mapping is not None:
+            swa_indices = self.full_to_swa_index_mapping[indices]
+            # Avoid blocking `torch.any(swa_mask)` host sync: gather only mapped slots via
+            # direct nonzero on GPU only if needed, OR when indices are already the active
+            # tail window (e.g. last 2048 tokens) clamp slot 0 cleanly on-device.
+            swa_positions = swa_indices > 0
+            safe_swa_idx = torch.where(swa_positions, swa_indices, torch.zeros_like(swa_indices))
+            swa_tensors = self._gather_pool_rows(self.swa_kv_pool, safe_swa_idx)
+            swa_handle = pool.copy_d2h_async(swa_tensors, stream=stream)
+            if swa_handle is None:
+                if full_handle is not None:
+                    pool.release(full_handle.slab_ids, event=full_handle.event)
+                return None
+
+        return SWATailSlabOffload(
+            swa_handle=swa_handle,
+            full_handle=full_handle,
+            swa_positions=swa_positions,
+            num_tokens=int(indices.numel()),
+            include_full=bool(include_full),
+            include_swa=bool(include_swa),
+        )
+
+    def offload_swa_tail_async(
+        self,
+        tail_full_indices: torch.Tensor,
+        *,
+        slab_pool: Optional[PinnedSlabPool] = None,
+        stream: Optional[Any] = None,
+    ) -> Optional[SWATailSlabOffload]:
+        """Asymmetric idle-agent offload: offload ONLY SWA tail rows, keep Global KV on GPU."""
+        return self.offload_kv_slabs_async(
+            tail_full_indices,
+            include_full=False,
+            include_swa=True,
+            slab_pool=slab_pool,
+            stream=stream,
+        )
+
+    def reload_kv_slabs_async(
+        self,
+        offload: SWATailSlabOffload,
+        dst_indices: torch.Tensor,
+        *,
+        slab_pool: Optional[PinnedSlabPool] = None,
+        stream: Optional[Any] = None,
+    ) -> Optional[Any]:
+        """Asynchronously restore slabs back into `dst_indices` without racing or corrupting slot 0."""
+        pool = slab_pool if slab_pool is not None else getattr(self, "_pinned_slab_pool", None)
+        if pool is None:
+            raise RuntimeError("No PinnedSlabPool attached; call attach_pinned_slab_pool() first.")
+        last_event = None
+        device = dst_indices.device
+        is_cuda_dev = device.type == "cuda" and torch.cuda.is_available()
+        cur_stream = torch.cuda.current_stream() if is_cuda_dev else None
+
+        if offload.full_handle is not None:
+            dst_full = [
+                torch.empty(shape, dtype=dtype, device=device)
+                for shape, dtype, _ in offload.full_handle.tensor_specs
+            ]
+            ev_full = pool.copy_h2d_async(offload.full_handle, dst_full, stream=stream)
+            if is_cuda_dev and ev_full is not None and cur_stream is not None:
+                cur_stream.wait_event(ev_full)
+                if stream is not None and stream is not cur_stream:
+                    for t in dst_full:
+                        t.record_stream(cur_stream)
+            self._scatter_pool_rows(self.full_kv_pool, dst_indices, dst_full)
+            last_event = ev_full
+
+        if offload.swa_handle is not None and self.full_to_swa_index_mapping is not None:
+            dst_swa_idx = self.full_to_swa_index_mapping[dst_indices]
+            dst_swa = [
+                torch.empty(shape, dtype=dtype, device=device)
+                for shape, dtype, _ in offload.swa_handle.tensor_specs
+            ]
+            ev_swa = pool.copy_h2d_async(offload.swa_handle, dst_swa, stream=stream)
+            if is_cuda_dev and ev_swa is not None and cur_stream is not None:
+                cur_stream.wait_event(ev_swa)
+                if stream is not None and stream is not cur_stream:
+                    for t in dst_swa:
+                        t.record_stream(cur_stream)
+            # Strictly mask out unmapped indices (<= 0) so SWA reserved sink slot 0 is NEVER overwritten,
+            # without triggering 79x blocking CUDA boolean-mask host syncs.
+            valid_mask = dst_swa_idx > 0
+            if offload.swa_positions is not None:
+                valid_mask = valid_mask & offload.swa_positions.to(device=device)
+            self._scatter_pool_rows_masked(
+                self.swa_kv_pool, dst_swa_idx, valid_mask, dst_swa
+            )
+            last_event = ev_swa
+
+        offload.last_h2d_event = last_event
+        return last_event
+
+    def release_kv_slabs(
+        self,
+        offload: SWATailSlabOffload,
+        *,
+        slab_pool: Optional[PinnedSlabPool] = None,
+    ) -> None:
+        """Release host slabs held by `offload` back into `PinnedSlabPool` with event fencing."""
+        pool = slab_pool if slab_pool is not None else getattr(self, "_pinned_slab_pool", None)
+        if pool is None:
+            return
+        fence_ev = getattr(offload, "last_h2d_event", None)
+        if offload.full_handle is not None:
+            pool.release(
+                offload.full_handle.slab_ids,
+                event=fence_ev if fence_ev is not None else offload.full_handle.event,
+            )
+        if offload.swa_handle is not None:
+            pool.release(
+                offload.swa_handle.slab_ids,
+                event=fence_ev if fence_ev is not None else offload.swa_handle.event,
+            )

@@ -42,7 +42,7 @@ Options:
   --served-model NAME          Served OpenAI model ID
   --gpu ID                     CUDA GPU index (default: 0)
   --port PORT                  Host HTTP port (default: 8000)
-  --mem-fraction FLOAT         Static KV cache fraction (default: 0.78)
+  --mem-fraction FLOAT         Static KV cache fraction (default: 0.78; 0.62 when MUSE_DFLASH_BLOCK_SIZE>=24)
   --context-length INT         Max sequence length
   --cache-dir PATH             Persistent SGLang/FlashInfer/HF cache dir
   --wheel PATH                 Optional prebuilt blackwell_nvfp4 wheel (or BLACKWELL_NVFP4_WHEEL)
@@ -124,7 +124,12 @@ else
     CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-16}"
   else
     CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
-    MEM_FRACTION="${MEM_FRACTION:-0.78}"
+    DEFAULT_MEM_FRACTION="0.78"
+    _B_SIZE="${MUSE_DFLASH_BLOCK_SIZE:-16}"
+    if [[ "${_B_SIZE}" =~ ^[0-9]+$ ]] && [ "${_B_SIZE}" -ge 24 ] && [ "${PRESET}" != "muse-throughput" ]; then
+      DEFAULT_MEM_FRACTION="0.62"
+    fi
+    MEM_FRACTION="${MEM_FRACTION:-${DEFAULT_MEM_FRACTION}}"
     CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-32}"
   fi
 fi
@@ -144,9 +149,10 @@ DOCKER_ARGS=(
   -v "${CACHE_DIR}/sglang:/root/.cache/sglang:rw"
   -v "${CACHE_DIR}/flashinfer:/root/.cache/flashinfer:rw"
   -v "${CACHE_DIR}/hf:/root/.cache/huggingface:rw"
-  -v "${REPO_ROOT}/csrc/sm120_nvfp4_swapab.cuh:${SGL_PY}/kernels/jit/csrc/gemm/sm120_nvfp4_swapab.cuh:ro"
-  -v "${REPO_ROOT}/csrc/sm120_w4a8_gemm.cuh:${SGL_PY}/kernels/jit/csrc/gemm/sm120_w4a8_gemm.cuh:ro"
-  -v "${REPO_ROOT}/csrc/sm120_w4a16_swapab.cuh:${SGL_PY}/kernels/jit/csrc/gemm/sm120_w4a16_swapab.cuh:ro"
+  -v "${REPO_ROOT}/csrc/common:${SGL_PY}/kernels/jit/csrc/common:ro"
+  -v "${REPO_ROOT}/csrc/kernels/sm120_nvfp4_swapab.cuh:${SGL_PY}/kernels/jit/csrc/gemm/sm120_nvfp4_swapab.cuh:ro"
+  -v "${REPO_ROOT}/csrc/kernels/sm120_w4a8_gemm.cuh:${SGL_PY}/kernels/jit/csrc/gemm/sm120_w4a8_gemm.cuh:ro"
+  -v "${REPO_ROOT}/csrc/kernels/sm120_w4a16_swapab.cuh:${SGL_PY}/kernels/jit/csrc/gemm/sm120_w4a16_swapab.cuh:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/muse_sm120_t4a.py:${SGL_PY}/srt/models/muse_sm120_t4a.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/muse_sm120_t4b.py:${SGL_PY}/srt/models/muse_sm120_t4b.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/muse_sm120_t4c.py:${SGL_PY}/srt/models/muse_sm120_t4c.py:ro"
@@ -169,10 +175,18 @@ DOCKER_ARGS=(
   -v "${REPO_ROOT}/sglang_overlays/python/flashinfer_backend.py:${SGL_PY}/srt/layers/attention/flashinfer_backend.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/trtllm_mha_backend.py:${SGL_PY}/srt/layers/attention/trtllm_mha_backend.py:ro"
   -v "${REPO_ROOT}/csrc:/opt/blackwell-nvfp4/csrc:ro"
+  -e "CUDA_MODULE_LOADING=${CUDA_MODULE_LOADING:-EAGER}"
   -e SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
   -e SM120_NVFP4_MLP=1
   -e "SM120_NVFP4_MAX_M=${SM120_NVFP4_MAX_M:-128}"
   -e "SM120_NVFP4_WIDE_MAX_M=${SM120_NVFP4_WIDE_MAX_M:-64}"
+  -e "BLACKWELL_NVFP4_CUBLASLT_PREFILL=${BLACKWELL_NVFP4_CUBLASLT_PREFILL:-1}"
+  -e "BLACKWELL_NVFP4_A16_CUBLASLT_PREFILL=${BLACKWELL_NVFP4_A16_CUBLASLT_PREFILL:-1}"
+  -e "BLACKWELL_NVFP4_SPARSE_LAST_LAYER=${BLACKWELL_NVFP4_SPARSE_LAST_LAYER:-1}"
+  -e "BLACKWELL_NVFP4_W4A8_MXF8=${BLACKWELL_NVFP4_W4A8_MXF8:-0}"
+  -e "BLACKWELL_NVFP4_FP8_PREFILL=${BLACKWELL_NVFP4_FP8_PREFILL:-0}"
+  -e "BLACKWELL_NVFP4_QUEST_SPARSE_KV=${BLACKWELL_NVFP4_QUEST_SPARSE_KV:-0}"
+  -e "BLACKWELL_NVFP4_SCREENED_LMHEAD=${BLACKWELL_NVFP4_SCREENED_LMHEAD:-0}"
 )
 
 if [ -n "${CONTAINER_WHEEL}" ]; then
@@ -241,6 +255,15 @@ case "${PRESET}" in
       -e "MUSE_TURBO_W4A8_INCLUDE_LM_HEAD=${MUSE_TURBO_W4A8_INCLUDE_LM_HEAD:-${DEFAULT_T4B_LM_HEAD}}"
       -e MUSE_TURBO_SM120_W4A16_T4C=1
       -e "MUSE_TURBO_T4C_MAX_M=${MUSE_TURBO_T4C_MAX_M:-64}"
+      -e "SGLANG_OPT_DFLASH_AUX_OVERLAP=${SGLANG_OPT_DFLASH_AUX_OVERLAP:-1}"
+      -e "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH=${SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH:-1}"
+      -e "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=${SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY:-1}"
+      -e "BLACKWELL_NVFP4_SPEC_MODE=${BLACKWELL_NVFP4_SPEC_MODE:-ze}"
+      -e "BLACKWELL_NVFP4_ZE_BETA=${BLACKWELL_NVFP4_ZE_BETA:-0.25}"
+      -e "BLACKWELL_NVFP4_ADAPTIVE_K=${BLACKWELL_NVFP4_ADAPTIVE_K:-0}"
+      -e "BLACKWELL_NVFP4_ATTN_BRIDGE=${BLACKWELL_NVFP4_ATTN_BRIDGE:-1}"
+      -e "BLACKWELL_NVFP4_DRAFT_PREFILL_TAIL_CAP=${BLACKWELL_NVFP4_DRAFT_PREFILL_TAIL_CAP:-1}"
+      -e "MUSE_DFLASH_BLOCK_SIZE=${MUSE_DFLASH_BLOCK_SIZE:-16}"
     )
     SGLANG_ARGS+=(
       --trust-remote-code
@@ -266,12 +289,12 @@ case "${PRESET}" in
         -e "MUSE_TURBO_TREE_TAU=${MUSE_TURBO_TREE_TAU:-0.65}"
         -e "MUSE_TURBO_SPINE_THRESH=${MUSE_TURBO_SPINE_THRESH:-0.20}"
       )
-      SGLANG_ARGS+=(--speculative-num-draft-tokens 16)
+      SGLANG_ARGS+=(--speculative-num-draft-tokens "${MUSE_DFLASH_BLOCK_SIZE:-16}")
     elif [ "${PRESET}" = "muse-speed" ]; then
-      SGLANG_ARGS+=(--speculative-num-draft-tokens 16)
+      SGLANG_ARGS+=(--speculative-num-draft-tokens "${MUSE_DFLASH_BLOCK_SIZE:-16}")
     elif [ "${PRESET}" = "muse-ring" ]; then
       DOCKER_ARGS+=(-e SGLANG_OPT_DFLASH_DRAFT_KV_RING=1)
-      SGLANG_ARGS+=(--speculative-num-draft-tokens 16 --speculative-draft-attention-backend trtllm_mha)
+      SGLANG_ARGS+=(--speculative-num-draft-tokens "${MUSE_DFLASH_BLOCK_SIZE:-16}" --speculative-draft-attention-backend trtllm_mha)
     elif [ "${PRESET}" = "muse-throughput" ]; then
       SGLANG_ARGS+=(--speculative-num-draft-tokens 8)
     elif [ "${PRESET}" = "muse-capacity" ]; then

@@ -241,8 +241,14 @@ class TokenizerShadowProfile:
             make_diff_prefixed_view(text, "+"),
         ]
         # Single batched call uses Rust tokenizers Rayon thread pool (~8 ms 4K / ~175 ms 64K).
-        batch_out = self.tokenizer(views_text, add_special_tokens=False)
-        input_ids = batch_out["input_ids"]
+        if callable(self.tokenizer):
+            batch_out = self.tokenizer(views_text, add_special_tokens=False)
+            input_ids = batch_out["input_ids"]
+        else:
+            input_ids = [
+                self.tokenizer.encode(v, add_special_tokens=False)
+                for v in views_text
+            ]
         return [[int(t) for t in row] for row in input_ids if len(row) >= 3]
 
     def build_packed_shadow_tokens(
@@ -262,6 +268,45 @@ class TokenizerShadowProfile:
             if idx > 0:
                 packed.append(-1)
             packed.extend(v)
+        return packed
+
+    def build_workspace_packed_tokens(
+        self,
+        file_texts: Sequence[str],
+        *,
+        max_tokens_per_view: int = 131072,
+    ) -> List[int]:
+        """Pack raw + emission-format (JSON-escaped and unified-diff) workspace files
+        into a single `-1`-delimited token buffer for Tier-3 Workspace Arena indexing.
+        """
+        non_empty = [t for t in file_texts if t]
+        if not non_empty:
+            return []
+        joined = "\n".join(non_empty)
+        views_text = [
+            joined,
+            make_json_escaped_view(joined),
+            make_diff_prefixed_view(joined, " "),
+            make_diff_prefixed_view(joined, "-"),
+            make_diff_prefixed_view(joined, "+"),
+        ]
+        if callable(self.tokenizer):
+            batch_out = self.tokenizer(views_text, add_special_tokens=False)
+            input_ids = batch_out["input_ids"]
+        else:
+            input_ids = [
+                self.tokenizer.encode(v, add_special_tokens=False)
+                for v in views_text
+            ]
+        packed: List[int] = []
+        for row in input_ids:
+            if len(row) < 3:
+                continue
+            if max_tokens_per_view > 0 and len(row) > max_tokens_per_view:
+                row = row[-max_tokens_per_view:]
+            if packed:
+                packed.append(-1)
+            packed.extend(int(t) for t in row)
         return packed
 
 
@@ -501,3 +546,160 @@ class AsyncShadowSeeder:
     def shutdown(self) -> None:
         self.clear()
         self._pool.shutdown(wait=False)
+
+
+# ---------------------------------------------------------------------------
+# Canonical BPE-Safe Grammar Forced-Token Fast-Forward Extractor
+# (llguidance compute_ff_tokens + xgrammar single-allowed-bit lookahead)
+# ---------------------------------------------------------------------------
+
+
+def _single_allowed_token_from_bitmask(bitmask: Sequence[int]) -> Optional[int]:
+    """Return the sole allowed token ID if `popcount(bitmask) == 1`, else None."""
+    found_id: Optional[int] = None
+    for word_idx, raw_word in enumerate(bitmask):
+        w = int(raw_word) & 0xFFFFFFFF
+        if w == 0:
+            continue
+        # Reject if > 1 bit set in this 32-bit word or another word already had a bit.
+        if (w & (w - 1)) != 0 or found_id is not None:
+            return None
+        bit_pos = (w & -w).bit_length() - 1
+        found_id = (word_idx << 5) + bit_pos
+    return found_id
+
+
+class ForcedTokenExtractor:
+    """Extracts deterministic zero-entropy forced token runs (`ff_tokens`) from
+    active `llguidance` or `xgrammar` grammar matchers with canonical BPE safety.
+
+    Injects guaranteed 100%-accepted tokens as Priority-0 spine into
+    `extract_dflash_tree_v3` without mutating the matcher's committed state.
+    """
+
+    def __init__(
+        self,
+        *,
+        tokenizer: Any = None,
+        max_ff_tokens: int = 16,
+        verify_bpe_canonical: bool = True,
+    ) -> None:
+        self.tokenizer = tokenizer
+        self.max_ff_tokens = max(0, int(max_ff_tokens))
+        self.verify_bpe_canonical = bool(verify_bpe_canonical)
+
+    def _trim_to_canonical_bpe(
+        self,
+        ff_tokens: Sequence[int],
+        prefix_tail: Optional[Sequence[int]] = None,
+    ) -> List[int]:
+        """Keep the longest prefix of `ff_tokens` that round-trips canonically under BPE."""
+        toks = [int(t) for t in ff_tokens[: self.max_ff_tokens] if int(t) >= 0]
+        if not toks or not self.verify_bpe_canonical or self.tokenizer is None:
+            return toks
+        tail = [int(t) for t in (prefix_tail or ())][-4:]
+        try:
+            full_seq = tail + toks
+            text = self.tokenizer.decode(full_seq, skip_special_tokens=False)
+            re_ids = [int(x) for x in self.tokenizer.encode(text, add_special_tokens=False)]
+            if re_ids == full_seq:
+                return toks
+            # Find longest matching canonical prefix after `tail`.
+            if len(re_ids) < len(tail) or re_ids[: len(tail)] != tail:
+                return []
+            keep = 0
+            for a, b in zip(toks, re_ids[len(tail) :]):
+                if a != b:
+                    break
+                keep += 1
+            return toks[:keep]
+        except Exception:
+            return []
+
+    def extract(
+        self,
+        matcher: Any,
+        *,
+        prefix_tail: Optional[Sequence[int]] = None,
+        vocab_size: Optional[int] = None,
+        max_ff: Optional[int] = None,
+    ) -> List[int]:
+        """Extract up to `max_ff` forced token IDs without leaving `matcher` mutated."""
+        if matcher is None:
+            return []
+        cap = self.max_ff_tokens if max_ff is None else max(0, int(max_ff))
+        if cap <= 0:
+            return []
+
+        # Path 1: llguidance native fast-forward API (`compute_ff_tokens()`).
+        ff_fn = getattr(matcher, "compute_ff_tokens", None)
+        if callable(ff_fn):
+            try:
+                raw_ff = list(ff_fn())
+            except Exception as exc:
+                logger.debug("[blackwell-nvfp4] llguidance compute_ff_tokens error: %s", exc)
+                raw_ff = []
+            if raw_ff:
+                return self._trim_to_canonical_bpe(raw_ff[:cap], prefix_tail=prefix_tail)
+            return []
+
+        # Path 2: xgrammar matcher single-allowed-bit lookahead + guaranteed rollback.
+        fill_fn = getattr(matcher, "fill_next_token_bitmask", None)
+        accept_fn = getattr(matcher, "accept_token", None)
+        rollback_fn = getattr(matcher, "rollback", None)
+        if callable(fill_fn) and callable(accept_fn) and callable(rollback_fn):
+            v_sz = vocab_size
+            if v_sz is None:
+                v_sz = getattr(matcher, "vocab_size", None)
+            if v_sz is None and self.tokenizer is not None:
+                v_sz = getattr(self.tokenizer, "vocab_size", None)
+            if v_sz is None or int(v_sz) <= 0:
+                return []
+            num_words = (int(v_sz) + 31) // 32
+            collected: List[int] = []
+            advanced = 0
+            try:
+                for _ in range(cap):
+                    is_term = getattr(matcher, "is_terminated", None)
+                    if callable(is_term) and is_term():
+                        break
+                    try:
+                        import torch as _t
+
+                        bm = _t.empty((1, num_words), dtype=_t.int32)
+                        try:
+                            fill_fn(bm, 0)
+                        except TypeError:
+                            fill_fn(bm)
+                        words = bm[0].tolist()
+                    except Exception:
+                        words = [0] * num_words
+                        try:
+                            fill_fn(words, 0)
+                        except TypeError:
+                            fill_fn(words)
+                    sole_tok = _single_allowed_token_from_bitmask(words)
+                    if sole_tok is None or sole_tok >= int(v_sz):
+                        break
+                    if accept_fn(int(sole_tok)) is False:
+                        break
+                    advanced += 1
+                    collected.append(int(sole_tok))
+            except Exception as exc:
+                logger.debug("[blackwell-nvfp4] xgrammar ff lookahead error: %s", exc)
+            finally:
+                if advanced > 0:
+                    try:
+                        rollback_fn(advanced)
+                    except Exception:
+                        pass
+            if collected:
+                return self._trim_to_canonical_bpe(collected, prefix_tail=prefix_tail)
+            return []
+
+        # Path 3: Direct precomputed single-step bitmask sequence (unit tests / lightweight hooks).
+        if isinstance(matcher, (list, tuple)):
+            sole_tok = _single_allowed_token_from_bitmask(matcher)
+            if sole_tok is not None:
+                return self._trim_to_canonical_bpe([sole_tok], prefix_tail=prefix_tail)
+        return []

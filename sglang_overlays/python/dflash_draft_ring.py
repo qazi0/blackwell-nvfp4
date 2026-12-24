@@ -28,8 +28,14 @@ its request's whole row block in ring order instead: decode learns the floor
 its rows are relative to only from that transfer.
 """
 
+import array
+import collections
 from contextlib import nullcontext
-from typing import Any, Callable, List, Optional, Tuple
+from dataclasses import dataclass
+import hashlib
+import os
+import threading
+from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -284,6 +290,13 @@ class DFlashDraftKVRing:
             )
         # The req_generation each slot's floor was recorded at.
         self._floor_generation = torch.full((req_to_token_rows,), -1, dtype=torch.int64)
+        # Zero-sync CPU mirror of `min_pos` so DraftRingSnapshotCache reads exact
+        # paged ring floors without any blocking GPU-to-CPU synchronization.
+        self._min_pos_cpu = torch.zeros(req_to_token_rows, dtype=torch.int32)
+
+    def get_min_pos_cpu(self, req_pool_idx: int) -> int:
+        """Return the current floor `min_pos[req_pool_idx]` from the CPU mirror (0 D2H sync)."""
+        return int(self._min_pos_cpu[int(req_pool_idx)].item())
 
     def locs(
         self, req_pool_indices: torch.Tensor, positions: torch.Tensor
@@ -378,6 +391,7 @@ class DFlashDraftKVRing:
         slots = slots[fresh]
         self._floor_generation[slots] = generation[fresh]
         floors = torch.tensor([int(p) for p in prefix_lens], dtype=torch.int32)[fresh]
+        self._min_pos_cpu[slots] = floors
         device = self.min_pos.device
         self.min_pos[slots.to(device, non_blocking=True)] = floors.to(
             device, non_blocking=True
@@ -402,6 +416,7 @@ class DFlashDraftKVRing:
     def reset_floor(self, req_pool_idx: int, seq_len: int) -> None:
         """PD decode, only for a request no transfer sends a floor to: prefill's
         remote write must be the floor's only writer."""
+        self._min_pos_cpu[int(req_pool_idx)] = int(seq_len)
         self.min_pos[req_pool_idx].fill_(seq_len)
 
     def ring_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
@@ -416,3 +431,511 @@ class DFlashDraftKVRing:
             [self.min_pos.nbytes],
             [self.min_pos.element_size()],
         )
+
+
+@dataclass
+class _DraftRingSnapshotEntry:
+    slot_idx: int
+    prefix_len: int
+    min_pos: int
+    pinned: bool
+    paged: bool
+    row_count: int
+    tensor_specs: Tuple[Tuple[Tuple[int, ...], torch.dtype, int], ...]
+    event: Optional[Any] = None
+    restore_event: Optional[Any] = None
+
+
+class DraftRingSnapshotCache:
+    """Pinned host-RAM snapshot cache for `DFlashDraftKVRing` across multi-turn prefixes.
+
+    Solves the multi-turn DFlash-2 draft KV floor drop: without persistence, returning
+    to a cached turn sets `ring.min_pos = prefix_len`, truncating the draft model's
+    context to 0 tokens (`alpha` drops from 6-8 down to ~2 on the first verify rounds).
+
+    Key design guarantees:
+      - Preallocated contiguous pinned host slab arena (zero lazy `cudaHostAlloc`).
+      - Async D2H save and H2D restore with optional CUDA event chaining (zero host sync).
+      - Updates BOTH `ring.min_pos[req_pool_idx]` AND `ring._floor_generation[req_pool_idx]`
+        on restore so `DFlashDraftKVRing.record_floors()` never clobbers the restored window.
+      - LRU eviction with explicit checkpoint pinning (`pin=True`) for shared system
+        prompts and `<|eot|>` multi-agent prefix checkpoints.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_snapshots: int = 256,
+        bytes_per_snapshot: int,
+        pin_memory: Optional[bool] = None,
+    ) -> None:
+        if max_snapshots <= 0 or bytes_per_snapshot <= 0:
+            raise ValueError(
+                f"max_snapshots ({max_snapshots}) and bytes_per_snapshot ({bytes_per_snapshot}) "
+                "must be positive."
+            )
+        self.max_snapshots = int(max_snapshots)
+        self.bytes_per_snapshot = int(bytes_per_snapshot)
+        use_pin = torch.cuda.is_available() if pin_memory is None else bool(pin_memory)
+        self.pinned = False
+        if use_pin:
+            try:
+                self._arena = torch.empty(
+                    (self.max_snapshots, self.bytes_per_snapshot),
+                    dtype=torch.uint8,
+                    pin_memory=True,
+                )
+                self.pinned = True
+            except Exception:
+                self._arena = torch.empty(
+                    (self.max_snapshots, self.bytes_per_snapshot), dtype=torch.uint8
+                )
+        else:
+            self._arena = torch.empty(
+                (self.max_snapshots, self.bytes_per_snapshot), dtype=torch.uint8
+            )
+
+        self._lock = threading.Lock()
+        self._free_slots: collections.deque[int] = collections.deque(
+            range(self.max_snapshots)
+        )
+        self._entries: collections.OrderedDict[Hashable, _DraftRingSnapshotEntry] = (
+            collections.OrderedDict()
+        )
+        self._slot_events: Dict[int, Any] = {}
+        self._in_flight_keys: set[Hashable] = set()
+        self._hits = 0
+        self._misses = 0
+        self._evictions = 0
+
+    @classmethod
+    def estimate_snapshot_bytes(cls, ring: DFlashDraftKVRing) -> int:
+        """Compute exact byte footprint of one request's draft ring rows across all layers."""
+        pool = ring.pool
+        total = 0
+        for attr in ("k_buffer", "v_buffer", "k_scale_buffer", "v_scale_buffer"):
+            bufs = getattr(pool, attr, None)
+            if not bufs:
+                continue
+            for buf in bufs:
+                if isinstance(buf, torch.Tensor) and buf.ndim >= 1:
+                    row_elems = int(buf.numel() // max(1, int(buf.shape[0])))
+                    total += ring.rows_per_req * row_elems * int(buf.element_size())
+        return max(total, 1)
+
+    @classmethod
+    def from_env(
+        cls,
+        ring: Optional[DFlashDraftKVRing],
+    ) -> Optional["DraftRingSnapshotCache"]:
+        """Instantiate from `BLACKWELL_NVFP4_DRAFT_RING_SNAPSHOTS=1` (default OFF)."""
+        if ring is None or os.environ.get("BLACKWELL_NVFP4_DRAFT_RING_SNAPSHOTS", "0") != "1":
+            return None
+        max_snaps = int(os.environ.get("BLACKWELL_NVFP4_DRAFT_RING_MAX_SNAPSHOTS", "256"))
+        return cls(
+            max_snapshots=max_snaps,
+            bytes_per_snapshot=cls.estimate_snapshot_bytes(ring),
+        )
+
+    @staticmethod
+    def _ring_row_slice(
+        ring: DFlashDraftKVRing, req_pool_idx: int
+    ) -> slice:
+        start = ring.sink_rows + int(req_pool_idx) * ring.rows_per_req
+        return slice(start, start + ring.rows_per_req)
+
+    @staticmethod
+    def _iter_pool_buffers(pool: Any) -> List[torch.Tensor]:
+        out: List[torch.Tensor] = []
+        for attr in ("k_buffer", "v_buffer", "k_scale_buffer", "v_scale_buffer"):
+            bufs = getattr(pool, attr, None)
+            if not bufs:
+                continue
+            for buf in bufs:
+                if isinstance(buf, torch.Tensor):
+                    out.append(buf)
+        return out
+
+    def _acquire_slot_locked(self, key: Hashable) -> Tuple[Optional[int], Optional[Any]]:
+        if key in self._entries:
+            existing = self._entries.pop(key)
+            pending = existing.restore_event or existing.event or self._slot_events.pop(existing.slot_idx, None)
+            return existing.slot_idx, pending
+        if self._free_slots:
+            sid = self._free_slots.popleft()
+            return sid, self._slot_events.pop(sid, None)
+        # Evict oldest unpinned entry (LRU order).
+        for cand_key, cand_entry in list(self._entries.items()):
+            if not cand_entry.pinned:
+                del self._entries[cand_key]
+                self._evictions += 1
+                pending = cand_entry.restore_event or cand_entry.event or self._slot_events.pop(cand_entry.slot_idx, None)
+                return cand_entry.slot_idx, pending
+        return None, None
+
+    @staticmethod
+    def _extract_prefix_tokens(req: Any, pre_len_i: int) -> Optional[List[int]]:
+        """Extract exact first `pre_len_i` tokens from a stock SGLang Req (prompt or prompt+output)."""
+        for attr in ("origin_input_ids_unpadded", "origin_input_ids", "fill_ids"):
+            cand = getattr(req, attr, None)
+            if cand is not None and len(cand) >= pre_len_i:
+                if isinstance(cand, torch.Tensor):
+                    return cand[:pre_len_i].detach().to("cpu").view(-1).tolist()
+                return [int(x) for x in cand[:pre_len_i]]
+        # Turn-end snapshots (prefix_len = len(origin_input_ids) + len(output_ids)):
+        # concatenate prompt + generated output IDs so Turn-1 save matches Turn-2 restore.
+        out_ids = getattr(req, "output_ids", None)
+        if out_ids:
+            for attr in ("origin_input_ids_unpadded", "origin_input_ids"):
+                base = getattr(req, attr, None)
+                if base is not None and (len(base) + len(out_ids)) >= pre_len_i:
+                    need_out = pre_len_i - len(base)
+                    base_list = (
+                        base.detach().to("cpu").view(-1).tolist()
+                        if isinstance(base, torch.Tensor)
+                        else [int(x) for x in base]
+                    )
+                    if need_out <= 0:
+                        return base_list[:pre_len_i]
+                    out_slice = (
+                        out_ids[:need_out].detach().to("cpu").view(-1).tolist()
+                        if isinstance(out_ids, torch.Tensor)
+                        else [int(x) for x in out_ids[:need_out]]
+                    )
+                    return base_list + out_slice
+        return None
+
+    @staticmethod
+    def default_prefix_key(req: Any, prefix_len: int) -> Optional[Hashable]:
+        """Derive a collision-free, eviction-stable cross-turn prefix cache key from a stock SGLang Req.
+
+        Priority:
+          1. Explicit `req.prefix_cache_hash` if present.
+          2. Full-prefix BLAKE2b-128 digest of the first `prefix_len` token IDs
+             (memoized on `req.last_node` for O(1) repeated lookups while surviving
+             GPU RadixCache eviction and re-insertion with new TreeNode IDs).
+        Never keys by ephemeral `last_node.id` or `req.rid`.
+        """
+        pre_len_i = int(prefix_len)
+        if pre_len_i <= 0:
+            return None
+        prefix_hash = getattr(req, "prefix_cache_hash", None)
+        if prefix_hash is not None:
+            return (prefix_hash, pre_len_i)
+
+        last_node = getattr(req, "last_node", None)
+        if last_node is not None:
+            memo = getattr(last_node, "_bw_ring_prefix_digests", None)
+            if isinstance(memo, dict):
+                cached_key = memo.get(pre_len_i)
+                if cached_key is not None:
+                    return cached_key
+
+        seq = DraftRingSnapshotCache._extract_prefix_tokens(req, pre_len_i)
+        if seq is None:
+            return None
+        arr_code = "q" if array.array("q").itemsize == 8 else "l"
+        digest = hashlib.blake2b(
+            array.array(arr_code, (int(x) for x in seq)).tobytes(), digest_size=16
+        ).digest()
+        key = ("tok_blake2b", digest, pre_len_i)
+        if last_node is not None:
+            try:
+                memo = getattr(last_node, "_bw_ring_prefix_digests", None)
+                if not isinstance(memo, dict):
+                    memo = {}
+                    setattr(last_node, "_bw_ring_prefix_digests", memo)
+                memo[pre_len_i] = key
+            except Exception:
+                pass
+        return key
+
+    def save_snapshot(
+        self,
+        key: Hashable,
+        ring: DFlashDraftKVRing,
+        req_pool_idx: int,
+        *,
+        prefix_len: int,
+        min_pos: Optional[int] = None,
+        pin: bool = False,
+        stream: Optional[Any] = None,
+    ) -> bool:
+        """Asynchronously snapshot `req_pool_idx`'s draft ring rows into pinned host RAM.
+
+        When `stream` differs from the current CUDA stream, stages the static ring slices
+        into a contiguous device temporary on `cur_stream` before launching async D2H on
+        `stream` (protected via `record_stream`), so reusing or freeing `req_pool_idx` on
+        `cur_stream` immediately after return can never race with the in-flight D2H copy.
+        """
+        row_sl = self._ring_row_slice(ring, req_pool_idx)
+        pool_bufs = self._iter_pool_buffers(ring.pool)
+        if not pool_bufs:
+            return False
+
+        specs: List[Tuple[Tuple[int, ...], torch.dtype, int]] = []
+        src_views: List[torch.Tensor] = []
+        total_bytes = 0
+        has_cuda = False
+        first_cuda_dev = None
+        for buf in pool_bufs:
+            sub = buf[row_sl]
+            if not sub.is_contiguous():
+                sub = sub.contiguous()
+            nbytes = int(sub.numel() * sub.element_size())
+            specs.append((tuple(sub.shape), sub.dtype, nbytes))
+            src_views.append(sub.view(-1).view(torch.uint8))
+            total_bytes += nbytes
+            if sub.is_cuda:
+                has_cuda = True
+                if first_cuda_dev is None:
+                    first_cuda_dev = sub.device
+
+        if total_bytes > self.bytes_per_snapshot:
+            raise ValueError(
+                f"Snapshot requires {total_bytes} bytes > bytes_per_snapshot ({self.bytes_per_snapshot})."
+            )
+
+        with self._lock:
+            if key in self._in_flight_keys:
+                return False
+            slot_idx, pending_slot_ev = self._acquire_slot_locked(key)
+            if slot_idx is None:
+                return False
+            self._in_flight_keys.add(key)
+
+        try:
+            # Save exact ring.min_pos[req_pool_idx] from CPU mirror (zero D2H sync) so
+            # paged ring `(pos - min_pos) % rows_per_req` indexing stays 100% intact across turns.
+            if min_pos is not None:
+                saved_min_pos = int(min_pos)
+            elif hasattr(ring, "get_min_pos_cpu"):
+                saved_min_pos = int(ring.get_min_pos_cpu(req_pool_idx))
+            elif hasattr(ring, "_min_pos_cpu"):
+                saved_min_pos = int(ring._min_pos_cpu[int(req_pool_idx)].item())
+            else:
+                saved_min_pos = max(0, int(prefix_len) - int(ring.window_left))
+
+            slot_buf = self._arena[slot_idx]
+            event = None
+            if has_cuda and torch.cuda.is_available():
+                cur_stream = torch.cuda.current_stream()
+                copy_stream = stream if stream is not None else cur_stream
+                if copy_stream is not cur_stream:
+                    # Stage static ring rows into a contiguous GPU temp on cur_stream so
+                    # immediate static ring slot reuse on cur_stream is 100% race-free.
+                    staging = torch.empty((total_bytes,), dtype=torch.uint8, device=first_cuda_dev)
+                    off = 0
+                    for src in src_views:
+                        n = int(src.numel())
+                        staging[off : off + n].copy_(src, non_blocking=True)
+                        off += n
+                    copy_stream.wait_stream(cur_stream)
+                    if pending_slot_ev is not None:
+                        copy_stream.wait_event(pending_slot_ev)
+                    with torch.cuda.stream(copy_stream):
+                        staging.record_stream(copy_stream)
+                        slot_buf[:total_bytes].copy_(staging, non_blocking=self.pinned)
+                        event = torch.cuda.Event()
+                        event.record(copy_stream)
+                else:
+                    if pending_slot_ev is not None:
+                        copy_stream.wait_event(pending_slot_ev)
+                    off = 0
+                    for src in src_views:
+                        n = int(src.numel())
+                        slot_buf[off : off + n].copy_(src, non_blocking=self.pinned)
+                        off += n
+                    event = torch.cuda.Event()
+                    event.record(copy_stream)
+            else:
+                if pending_slot_ev is not None and hasattr(pending_slot_ev, "synchronize"):
+                    pending_slot_ev.synchronize()
+                off = 0
+                for src in src_views:
+                    n = int(src.numel())
+                    slot_buf[off : off + n].copy_(src, non_blocking=False)
+                    off += n
+
+            entry = _DraftRingSnapshotEntry(
+                slot_idx=slot_idx,
+                prefix_len=int(prefix_len),
+                min_pos=saved_min_pos,
+                pinned=bool(pin),
+                paged=bool(ring.paged),
+                row_count=int(ring.rows_per_req),
+                tensor_specs=tuple(specs),
+                event=event,
+            )
+            with self._lock:
+                self._entries[key] = entry
+                self._entries.move_to_end(key)
+                if event is not None:
+                    self._slot_events[slot_idx] = event
+                self._in_flight_keys.discard(key)
+            return True
+        except Exception:
+            with self._lock:
+                self._in_flight_keys.discard(key)
+                self._free_slots.append(slot_idx)
+            raise
+
+    def restore_snapshot(
+        self,
+        key: Hashable,
+        ring: DFlashDraftKVRing,
+        req_pool_idx: int,
+        *,
+        req_generation: Optional[torch.Tensor] = None,
+        stream: Optional[Any] = None,
+    ) -> bool:
+        """Restore a cached draft ring snapshot into `req_pool_idx` and preserve its floor.
+
+        Sets BOTH `ring.min_pos[req_pool_idx]` AND `ring._floor_generation[req_pool_idx]`
+        (when `req_generation` is passed) so a subsequent `ring.record_floors()` call
+        recognizes the slot as already initialized and does not overwrite `min_pos`
+        back to `prefix_len`.
+        """
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                self._misses += 1
+                return False
+            self._entries.move_to_end(key)
+            self._hits += 1
+
+        row_sl = self._ring_row_slice(ring, req_pool_idx)
+        pool_bufs = self._iter_pool_buffers(ring.pool)
+        if len(pool_bufs) != len(entry.tensor_specs):
+            return False
+
+        slot_buf = self._arena[entry.slot_idx]
+        has_cuda = any(buf.is_cuda for buf in pool_bufs)
+
+        def _do_restore() -> None:
+            off = 0
+            for buf, (shape, dtype, nbytes) in zip(pool_bufs, entry.tensor_specs):
+                dst = buf[row_sl]
+                if tuple(dst.shape) != shape or dst.dtype != dtype:
+                    raise ValueError(
+                        f"Draft ring buffer mismatch on restore: {tuple(dst.shape)} {dst.dtype} "
+                        f"vs snapshot {shape} {dtype}"
+                    )
+                if dst.is_contiguous():
+                    dst.view(-1).view(torch.uint8).copy_(
+                        slot_buf[off : off + nbytes], non_blocking=self.pinned
+                    )
+                else:
+                    tmp = (
+                        slot_buf[off : off + nbytes]
+                        .view(dtype)
+                        .view(shape)
+                        .to(dst.device, non_blocking=self.pinned)
+                    )
+                    dst.copy_(tmp, non_blocking=self.pinned)
+                off += nbytes
+
+        if has_cuda and torch.cuda.is_available():
+            cur_stream = torch.cuda.current_stream()
+            copy_stream = stream if stream is not None else cur_stream
+            if copy_stream is not cur_stream:
+                copy_stream.wait_stream(cur_stream)
+            if entry.event is not None:
+                copy_stream.wait_event(entry.event)
+            with torch.cuda.stream(copy_stream):
+                _do_restore()
+                restore_ev = torch.cuda.Event()
+                restore_ev.record(copy_stream)
+            if copy_stream is not cur_stream:
+                cur_stream.wait_stream(copy_stream)
+            with self._lock:
+                entry.restore_event = restore_ev
+                self._slot_events[entry.slot_idx] = restore_ev
+        else:
+            _do_restore()
+
+        slot = int(req_pool_idx)
+        restored_floor = max(0, min(entry.min_pos, entry.prefix_len))
+        ring.min_pos[slot] = restored_floor
+        if hasattr(ring, "_min_pos_cpu"):
+            ring._min_pos_cpu[slot] = restored_floor
+        if req_generation is not None:
+            ring._floor_generation[slot] = req_generation[slot]
+        return True
+
+    def restore_batch(
+        self,
+        reqs: Any,
+        prefix_lens: Any,
+        ring: DFlashDraftKVRing,
+        req_generation: torch.Tensor,
+        *,
+        key_fn: Optional[Callable[[Any, int], Optional[Hashable]]] = None,
+        stream: Optional[Any] = None,
+    ) -> int:
+        """Restore snapshots for all cache-hit requests in an extend batch before `record_floors`."""
+        restored = 0
+        for req, pre_len in zip(reqs, prefix_lens):
+            pre_len_i = int(pre_len)
+            if pre_len_i <= 0:
+                continue
+            if key_fn is not None:
+                key = key_fn(req, pre_len_i)
+            else:
+                key = self.default_prefix_key(req, pre_len_i)
+            if key is None:
+                continue
+            slot = int(req.kv.req_pool_idx)
+            if self.restore_snapshot(
+                key,
+                ring,
+                slot,
+                req_generation=req_generation,
+                stream=stream,
+            ):
+                restored += 1
+        return restored
+
+    def pin(self, key: Hashable) -> bool:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return False
+            entry.pinned = True
+            return True
+
+    def unpin(self, key: Hashable) -> bool:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return False
+            entry.pinned = False
+            return True
+
+    def evict(self, key: Hashable) -> bool:
+        with self._lock:
+            entry = self._entries.pop(key, None)
+            if entry is None:
+                return False
+            pending = entry.restore_event or entry.event
+            if pending is not None:
+                self._slot_events[entry.slot_idx] = pending
+            self._free_slots.append(entry.slot_idx)
+            return True
+
+    def __contains__(self, key: Hashable) -> bool:
+        with self._lock:
+            return key in self._entries
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            pinned_count = sum(1 for e in self._entries.values() if e.pinned)
+            return {
+                "capacity": self.max_snapshots,
+                "entries": len(self._entries),
+                "pinned": pinned_count,
+                "hits": self._hits,
+                "misses": self._misses,
+                "evictions": self._evictions,
+                "bytes_per_snapshot": self.bytes_per_snapshot,
+            }

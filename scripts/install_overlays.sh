@@ -10,9 +10,10 @@ if [ ! -d "${SGL_PY}/srt/models" ]; then
   exit 1
 fi
 
-install -Dm644 "${REPO_ROOT}/csrc/sm120_nvfp4_swapab.cuh"     "${SGL_PY}/kernels/jit/csrc/gemm/sm120_nvfp4_swapab.cuh"
-install -Dm644 "${REPO_ROOT}/csrc/sm120_w4a8_gemm.cuh"        "${SGL_PY}/kernels/jit/csrc/gemm/sm120_w4a8_gemm.cuh"
-install -Dm644 "${REPO_ROOT}/csrc/sm120_w4a16_swapab.cuh"     "${SGL_PY}/kernels/jit/csrc/gemm/sm120_w4a16_swapab.cuh"
+install -Dm644 "${REPO_ROOT}/csrc/common/sm120_common.cuh"           "${SGL_PY}/kernels/jit/csrc/common/sm120_common.cuh"
+install -Dm644 "${REPO_ROOT}/csrc/kernels/sm120_nvfp4_swapab.cuh"    "${SGL_PY}/kernels/jit/csrc/gemm/sm120_nvfp4_swapab.cuh"
+install -Dm644 "${REPO_ROOT}/csrc/kernels/sm120_w4a8_gemm.cuh"       "${SGL_PY}/kernels/jit/csrc/gemm/sm120_w4a8_gemm.cuh"
+install -Dm644 "${REPO_ROOT}/csrc/kernels/sm120_w4a16_swapab.cuh"    "${SGL_PY}/kernels/jit/csrc/gemm/sm120_w4a16_swapab.cuh"
 
 install -Dm644 "${REPO_ROOT}/sglang_overlays/python/muse_sm120_t4a.py"         "${SGL_PY}/srt/models/muse_sm120_t4a.py"
 install -Dm644 "${REPO_ROOT}/sglang_overlays/python/muse_sm120_t4b.py"         "${SGL_PY}/srt/models/muse_sm120_t4b.py"
@@ -36,4 +37,4 @@ install -Dm644 "${REPO_ROOT}/sglang_overlays/python/swa_memory_pool.py"        "
 install -Dm644 "${REPO_ROOT}/sglang_overlays/python/flashinfer_backend.py"     "${SGL_PY}/srt/layers/attention/flashinfer_backend.py"
 install -Dm644 "${REPO_ROOT}/sglang_overlays/python/trtllm_mha_backend.py"     "${SGL_PY}/srt/layers/attention/trtllm_mha_backend.py"
 
-echo "[blackwell-nvfp4] Installed 3 SM120a PTX kernels and 20 SGLang overlay files into ${SGL_PY}."
+echo "[blackwell-nvfp4] Installed 4 SM120a PTX headers and 21 SGLang overlay files into ${SGL_PY}."

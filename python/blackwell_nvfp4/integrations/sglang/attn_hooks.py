@@ -27,6 +27,7 @@ from ...ops.nvfp4_attn import (
     can_run_bf16_swa_attn,
     can_run_nvfp4_nope_attn,
     nvfp4_nope_attn,
+    resolve_nvfp4_qk_enabled,
     resolve_spec_custom_mask,
     warmup_nvfp4_attn,
 )
@@ -93,6 +94,20 @@ def _resolve_custom_mask(
     )
 
 
+def _overlay_handles_sm120_attn(backend) -> bool:
+    """Return True when the SM120 TRTLLMHAAttnBackend overlay itself handles native dispatch.
+
+    Delegating immediately when the overlay is armed guarantees HookRegistry hooks never
+    shadow overlay-only paths (such as BLACKWELL_NVFP4_SPARSE_KV=1 with layer_id kwargs,
+    Kernel 3B overrides, or FP8 prefill), while keeping zero-overlay stock SGLang hooked.
+    """
+    return getattr(backend, "_sm120_nvfp4_attn_mod", None) is not None and (
+        getattr(backend, "_sm120_overlay_nvfp4_attn", False)
+        or hasattr(backend, "_sm120_sparse_kv_enabled")
+        or hasattr(backend, "_sm120_nvfp4_attn_nvfp4_qk")
+    )
+
+
 def register_attn_hooks() -> None:
     """Attach `HookRegistry` hooks onto `TRTLLMHAAttnBackend` for SM120 NVFP4 KV."""
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
@@ -150,7 +165,26 @@ def register_attn_hooks() -> None:
         out: Optional[torch.Tensor] = None,
         out_dtype: Optional[torch.dtype] = None,
         mask: Optional[torch.Tensor] = None,
+        **kwargs,
     ) -> torch.Tensor:
+        if _overlay_handles_sm120_attn(self):
+            return original_fn(
+                self,
+                query,
+                kv_cache,
+                block_tables,
+                seq_lens,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
+                window_left=window_left,
+                sinks=sinks,
+                q_len_per_req=q_len_per_req,
+                kv_cache_sf=kv_cache_sf,
+                out=out,
+                out_dtype=out_dtype,
+                mask=mask,
+                **kwargs,
+            )
         if (
             getattr(self, "_bw_sm120_nvfp4_attn_ok", False)
             and getattr(self, "is_xqa_impl", False)
@@ -184,10 +218,13 @@ def register_attn_hooks() -> None:
                     head_dim = int(query.shape[2])
                     num_q = int(query.shape[1])
                     num_kv = int(k_c.shape[1])
+                    use_nvfp4_qk = resolve_nvfp4_qk_enabled(
+                        q_len_per_req, head_dim=head_dim, device=query.device
+                    )
                     _log_once(
                         f"sglang_nvfp4_attn_dispatch_{head_dim}_{num_q}_{num_kv}_{q_len_per_req}",
                         "Dispatched torch.ops.blackwell_nvfp4.nvfp4_nope_attn in SGLang "
-                        "(D=%d, H_q=%d, H_kv=%d, GQA=%d, q_len=%d, bs=%d, fp8_tc=%s).",
+                        "(D=%d, H_q=%d, H_kv=%d, GQA=%d, q_len=%d, bs=%d, fp8_tc=%s, nvfp4_qk=%s).",
                         head_dim,
                         num_q,
                         num_kv,
@@ -195,6 +232,7 @@ def register_attn_hooks() -> None:
                         q_len_per_req,
                         bs,
                         use_fp8_tc,
+                        use_nvfp4_qk,
                     )
                     return nvfp4_nope_attn(
                         query,
@@ -211,6 +249,7 @@ def register_attn_hooks() -> None:
                         out=out,
                         max_seq_len_hint=0,
                         use_fp8_tc=use_fp8_tc,
+                        use_nvfp4_qk=use_nvfp4_qk,
                     )
 
                 if (
@@ -266,6 +305,7 @@ def register_attn_hooks() -> None:
             out=out,
             out_dtype=out_dtype,
             mask=mask,
+            **kwargs,
         )
 
     def _around_forward_extend(
@@ -279,6 +319,17 @@ def register_attn_hooks() -> None:
         save_kv_cache: bool = True,
         **kwargs,
     ):
+        if _overlay_handles_sm120_attn(self):
+            return original_fn(
+                self,
+                q,
+                k,
+                v,
+                layer,
+                forward_batch,
+                save_kv_cache=save_kv_cache,
+                **kwargs,
+            )
         # Stock SGLang's TRTLLMHAAttnBackend._forward_extend_uses_native_fp4 disables
         # native FP4 KV during TARGET_VERIFY / DRAFT_EXTEND_V2 on SM120 (is_xqa_impl=True).
         # Intercept eligible SM120 NVFP4 verify steps BEFORE storing KV so we never
@@ -374,10 +425,13 @@ def register_attn_hooks() -> None:
                         head_dim = int(q_3d.shape[2])
                         num_q = int(q_3d.shape[1])
                         num_kv = int(kv_cache[0].shape[1])
+                        use_nvfp4_qk = resolve_nvfp4_qk_enabled(
+                            q_len, head_dim=head_dim, device=q_3d.device
+                        )
                         _log_once(
                             f"sglang_nvfp4_verify_dispatch_{head_dim}_{num_q}_{num_kv}_{q_len}",
                             "Dispatched torch.ops.blackwell_nvfp4.nvfp4_nope_attn in SGLang verify "
-                            "(D=%d, H_q=%d, H_kv=%d, GQA=%d, q_len=%d, bs=%d, fp8_tc=%s).",
+                            "(D=%d, H_q=%d, H_kv=%d, GQA=%d, q_len=%d, bs=%d, fp8_tc=%s, nvfp4_qk=%s).",
                             head_dim,
                             num_q,
                             num_kv,
@@ -385,6 +439,7 @@ def register_attn_hooks() -> None:
                             q_len,
                             bs,
                             use_fp8_tc,
+                            use_nvfp4_qk,
                         )
                         o = nvfp4_nope_attn(
                             q_3d,
@@ -400,6 +455,7 @@ def register_attn_hooks() -> None:
                             custom_mask=mask_slice,
                             max_seq_len_hint=0,
                             use_fp8_tc=use_fp8_tc,
+                            use_nvfp4_qk=use_nvfp4_qk,
                         )
                         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 

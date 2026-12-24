@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 from typing import Optional
 
 import torch
@@ -34,10 +35,153 @@ logger = _get_vllm_logger("vllm.plugins.blackwell_nvfp4.linear_kernel")
 _LOGGED_EVENTS: set[str] = set()
 _VLLM_CUSTOM_OP_REGISTERED = False
 _VLLM_W4A16_CUSTOM_OP_REGISTERED = False
+_VLLM_CUBLASLT_PREWARM_LOCK = threading.Lock()
+_PREWARMED_VLLM_CUBLASLT_SHAPES: set[tuple[int, int, int, int]] = set()
+_DEFAULT_VLLM_PREWARM_MS: tuple[int, ...] = (512, 4096, 8192)
+
+
+def _prewarm_vllm_cublaslt_shapes(
+    device: torch.device,
+    n_out: int,
+    k_in: int,
+    clt_mod,
+    *,
+    m_buckets: tuple[int, ...] = _DEFAULT_VLLM_PREWARM_MS,
+) -> int:
+    """Deduplicated zero-alloc cuBLASLt heuristic boot pre-warm per unique (dev, M, N, K)."""
+    if not _env_flag("BLACKWELL_NVFP4_CUBLASLT_PREWARM", "1"):
+        return 0
+    if (n_out % 16) != 0 or (k_in % 64) != 0 or n_out < 16 or k_in < 64:
+        return 0
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return 0
+    prewarm_fn = getattr(clt_mod, "cublaslt_nvfp4_prewarm_shapes", None)
+    if not callable(prewarm_fn):
+        return 0
+    dev_idx = 0 if device.index is None else int(device.index)
+    with _VLLM_CUBLASLT_PREWARM_LOCK:
+        missing = [
+            int(m)
+            for m in m_buckets
+            if (dev_idx, int(m), int(n_out), int(k_in)) not in _PREWARMED_VLLM_CUBLASLT_SHAPES
+        ]
+        if not missing:
+            return 0
+        for m_val in missing:
+            _PREWARMED_VLLM_CUBLASLT_SHAPES.add((dev_idx, m_val, int(n_out), int(k_in)))
+    shapes = [(m_val, int(n_out), int(k_in)) for m_val in missing]
+    try:
+        ret = prewarm_fn(device, shapes)
+        if ret is not None and int(ret) < 0:
+            raise RuntimeError(f"cublaslt_nvfp4_prewarm_shapes returned {ret}")
+        return len(missing)
+    except Exception:
+        with _VLLM_CUBLASLT_PREWARM_LOCK:
+            for m_val in missing:
+                _PREWARMED_VLLM_CUBLASLT_SHAPES.discard((dev_idx, m_val, int(n_out), int(k_in)))
+        return 0
 
 
 def _env_flag(name: str, default: str = "1") -> bool:
     return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _try_import_v03_op(mod_name: str):
+    try:
+        import importlib
+
+        return importlib.import_module(f"blackwell_nvfp4.ops.{mod_name}")
+    except Exception:
+        return None
+
+
+def _has_native_op(op_name: str) -> bool:
+    ns = getattr(getattr(torch, "ops", None), "blackwell_nvfp4", None)
+    return ns is not None and hasattr(ns, op_name)
+
+
+def _select_cublaslt_min_m() -> int:
+    raw = os.environ.get("BLACKWELL_NVFP4_CUBLASLT_MIN_M", "129")
+    try:
+        return max(129, int(raw))
+    except ValueError:
+        return 129
+
+
+def apply_vllm_vocab_topk_or_screened(
+    hidden_or_logits: torch.Tensor,
+    *,
+    lm_head_module: Optional[torch.nn.Module] = None,
+    softcap: float = 0.0,
+    logit_scale: float = 1.0,
+    seed_reordered_ids: Optional[torch.Tensor] = None,
+):
+    """Drop-in vLLM helper dispatching certified EC-Screen/CSV-Decode or logit_softcap_topk64.
+
+    When `lm_head_module` is passed, `hidden_or_logits` are hidden states `[M, H]` and this
+    helper NEVER falls through to `logit_softcap_topk64` (returns `None` when disabled or
+    unprepared). Only when `lm_head_module is None` (pre-computed `[M, V]` logits) is
+    `logit_softcap_topk64` dispatched.
+    """
+    if lm_head_module is not None:
+        mode = os.environ.get("BLACKWELL_NVFP4_SCREENED_LMHEAD", "off").strip().lower()
+        if mode in ("ec_screen", "csv_decode"):
+            scr_mod = _try_import_v03_op("screened_lmhead")
+            if (
+                scr_mod is not None
+                and hidden_or_logits.ndim == 2
+                and hidden_or_logits.dtype == torch.bfloat16
+            ):
+                if (
+                    mode == "ec_screen"
+                    and _has_native_op("ec_screen_lmhead")
+                    and hasattr(lm_head_module, "_bw_ec_w_fp4")
+                ):
+                    m, h = int(hidden_or_logits.shape[0]), int(hidden_or_logits.shape[1])
+                    v = int(lm_head_module.weight.shape[0])
+                    if scr_mod.is_ec_screen_eligible(m, v, h):
+                        return scr_mod.ec_screen_lmhead(
+                            hidden_or_logits,
+                            lm_head_module.weight.data,
+                            lm_head_module._bw_ec_w_fp4,
+                            lm_head_module._bw_ec_w_sf,
+                            lm_head_module._bw_ec_w_global_scale,
+                            lm_head_module._bw_ec_e_norms,
+                            lm_head_module._bw_ec_w_norms,
+                        )
+                if (
+                    mode == "csv_decode"
+                    and _has_native_op("csv_decode_lmhead")
+                    and hasattr(lm_head_module, "_bw_csv_centroids")
+                ):
+                    m, h = int(hidden_or_logits.shape[0]), int(hidden_or_logits.shape[1])
+                    v = int(lm_head_module._bw_csv_w_reordered.shape[0])
+                    c = int(lm_head_module._bw_csv_centroids.shape[0])
+                    if scr_mod.is_csv_decode_eligible(m, v, h, c):
+                        return scr_mod.csv_decode_lmhead(
+                            hidden_or_logits,
+                            lm_head_module._bw_csv_w_reordered,
+                            lm_head_module._bw_csv_centroids,
+                            lm_head_module._bw_csv_radii,
+                            lm_head_module._bw_csv_offsets,
+                            lm_head_module._bw_csv_orig_ids,
+                            is_nvfp4=bool(getattr(lm_head_module, "_bw_csv_is_nvfp4", False)),
+                            w_sf_reordered=getattr(lm_head_module, "_bw_csv_w_sf_reordered", None),
+                            w_global_scale=getattr(lm_head_module, "_bw_csv_w_global_scale", None),
+                            seed_reordered_ids=seed_reordered_ids,
+                        )
+        # Never run logit_softcap_topk64 on hidden states when lm_head_module was passed.
+        return None
+
+    if _env_flag("BLACKWELL_NVFP4_VOCAB_TOPK", "1"):
+        vtopk_mod = _try_import_v03_op("vocab_topk")
+        if vtopk_mod is not None and vtopk_mod.can_run_logit_softcap_topk64(
+            hidden_or_logits, softcap=softcap, logit_scale=logit_scale
+        ):
+            return vtopk_mod.logit_softcap_topk64(
+                hidden_or_logits, softcap=softcap, logit_scale=logit_scale
+            )
+    return None
 
 
 def _log_once(tag: str, msg: str, *args) -> None:
@@ -230,6 +374,26 @@ def _ensure_vllm_dispatch_op() -> None:
             is_sf_swizzled_layout=True,
             padded_n=int(weight.shape[1]) * 2,
         )
+        cublaslt_min_m = _select_cublaslt_min_m()
+        if (
+            _env_flag("BLACKWELL_NVFP4_CUBLASLT", "1")
+            and m_val >= cublaslt_min_m
+            and bias is None
+            and int(weight.shape[0]) == int(output_size)
+            and _has_native_op("cublaslt_nvfp4_gemm")
+        ):
+            clt_mod = _try_import_v03_op("cublaslt_nvfp4")
+            if clt_mod is not None and clt_mod.can_run_cublaslt_nvfp4_gemm(
+                data, scale, weight, weight_scale, min_m=cublaslt_min_m
+            ):
+                _log_once(
+                    "vllm_cublaslt_nvfp4_dispatch",
+                    "Dispatched CUDA 13.4+ cuBLASLt NVFP4 in vLLM (M=%d, K=%d, N=%d).",
+                    m_val,
+                    int(x_2d.shape[1]),
+                    int(weight.shape[0]),
+                )
+                return clt_mod.cublaslt_nvfp4_gemm(data, scale, weight, weight_scale, alpha)
         return _fallback_fp4_mm(
             data,
             weight,
@@ -293,6 +457,29 @@ def _ensure_vllm_dispatch_op() -> None:
             out = torch.empty((m_val, n_val), dtype=torch.bfloat16, device=act_fp4.device)
             torch.ops.blackwell_nvfp4.w4a4_gemm(act_fp4, act_sf, weight, weight_scale, alpha, partials, out)
             return out
+
+        cublaslt_min_m = _select_cublaslt_min_m()
+        if (
+            _env_flag("BLACKWELL_NVFP4_CUBLASLT", "1")
+            and m_val >= cublaslt_min_m
+            and bias is None
+            and int(weight.shape[0]) == int(output_size)
+            and _has_native_op("cublaslt_nvfp4_gemm")
+        ):
+            clt_mod = _try_import_v03_op("cublaslt_nvfp4")
+            act_fp4 = x_fp4 if x_fp4.is_contiguous() else x_fp4.contiguous()
+            act_sf = x_sf if x_sf.is_contiguous() else x_sf.contiguous()
+            if clt_mod is not None and clt_mod.can_run_cublaslt_nvfp4_gemm(
+                act_fp4, act_sf, weight, weight_scale, min_m=cublaslt_min_m
+            ):
+                _log_once(
+                    "vllm_cublaslt_nvfp4_prequant",
+                    "Dispatched CUDA 13.4+ cuBLASLt NVFP4 prequant in vLLM (M=%d, K=%d, N=%d).",
+                    m_val,
+                    int(act_fp4.shape[1]) * 2,
+                    int(weight.shape[0]),
+                )
+                return clt_mod.cublaslt_nvfp4_gemm(act_fp4, act_sf, weight, weight_scale, alpha)
 
         return _fallback_fp4_mm(
             x_fp4,
@@ -502,6 +689,23 @@ def _build_kernel_classes():
             super().process_weights_after_loading(layer)
             if layer.weight.is_cuda:
                 warmup(layer.weight.device, include_w4a4=True, include_w4a16=False)
+                if _env_flag("BLACKWELL_NVFP4_CUBLASLT", "1"):
+                    clt_mod = _try_import_v03_op("cublaslt_nvfp4")
+                    if clt_mod is not None:
+                        clt_mod.cublaslt_nvfp4_warmup(layer.weight.device)
+                        _prewarm_vllm_cublaslt_shapes(
+                            layer.weight.device,
+                            int(layer.weight.shape[0]),
+                            int(layer.weight.shape[1]) * 2,
+                            clt_mod,
+                        )
+                if _env_flag("BLACKWELL_NVFP4_VOCAB_TOPK", "1") and _has_native_op("vocab_topk_warmup"):
+                    vtopk_mod = _try_import_v03_op("vocab_topk")
+                    if vtopk_mod is not None and hasattr(vtopk_mod, "vocab_topk_warmup"):
+                        try:
+                            vtopk_mod.vocab_topk_warmup()
+                        except Exception:
+                            pass
                 _log_once(
                     "vllm_w4a4_ready",
                     "vLLM BlackwellNvFp4W4A4LinearKernel armed on %s (shape=%s, fallback=%s).",
@@ -745,3 +949,62 @@ def register_sm120_linear_kernels() -> None:
                 setattr(mod, "init_nvfp4_linear_kernel", _wrapped_init_nvfp4_linear_kernel)
 
         logger.info("[blackwell-nvfp4] Hooked vLLM init_nvfp4_linear_kernel for SM120a W4A16_NVFP4.")
+
+
+class BlackwellFp8LinearAdapter:
+    """Drop-in vLLM adapter for SM120a 2x mxf8f6f4 FP8 Swap-AB linear projections (1 <= M <= 64)."""
+
+    @staticmethod
+    def can_apply(x_2d: torch.Tensor, w_fp8: torch.Tensor, w_scale: torch.Tensor) -> bool:
+        if not _env_flag("BLACKWELL_NVFP4_FP8", "1") or not _has_native_op("fp8_swapab_gemm"):
+            return False
+        fp8_mod = _try_import_v03_op("fp8")
+        if fp8_mod is None or not (x_2d.is_cuda and w_fp8.is_cuda and w_scale.is_cuda):
+            return False
+        m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
+        n = int(w_fp8.shape[0])
+        return fp8_mod.is_fp8_swapab_eligible(m, n, k) and int(w_fp8.shape[1]) == k
+
+    @staticmethod
+    def apply(
+        act_fp8: torch.Tensor,
+        act_scale: torch.Tensor,
+        w_fp8: torch.Tensor,
+        w_scale: torch.Tensor,
+        scale_mode: int = 0,
+        residual: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        fp8_mod = _try_import_v03_op("fp8")
+        if fp8_mod is None:
+            raise RuntimeError("blackwell_nvfp4.ops.fp8 unavailable")
+        return fp8_mod.fp8_swapab_gemm(
+            act_fp8, act_scale, w_fp8, w_scale, scale_mode=scale_mode, residual=residual
+        )
+
+
+class BlackwellInt8LinearAdapter:
+    """Drop-in vLLM adapter for SM120a SmoothQuant INT8 (dp4a M=1 / s8 MMA 2 <= M <= 64)."""
+
+    @staticmethod
+    def can_apply(x_i8: torch.Tensor, w_i8: torch.Tensor, w_scale: torch.Tensor) -> bool:
+        if not _env_flag("BLACKWELL_NVFP4_INT8", "1") or not _has_native_op("int8_swapab_gemm"):
+            return False
+        int8_mod = _try_import_v03_op("int8")
+        if int8_mod is None or not (x_i8.is_cuda and w_i8.is_cuda and w_scale.is_cuda):
+            return False
+        m, k = int(x_i8.shape[0]), int(x_i8.shape[1])
+        n = int(w_i8.shape[0])
+        return int8_mod.is_int8_swapab_eligible(m, n, k) and int(w_i8.shape[1]) == k
+
+    @staticmethod
+    def apply(
+        act_i8: torch.Tensor,
+        act_scale: torch.Tensor,
+        w_i8: torch.Tensor,
+        w_scale: torch.Tensor,
+        residual: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        int8_mod = _try_import_v03_op("int8")
+        if int8_mod is None:
+            raise RuntimeError("blackwell_nvfp4.ops.int8 unavailable")
+        return int8_mod.int8_swapab_gemm(act_i8, act_scale, w_i8, w_scale, residual=residual)

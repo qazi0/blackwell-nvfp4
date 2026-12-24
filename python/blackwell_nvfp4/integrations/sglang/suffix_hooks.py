@@ -25,6 +25,7 @@ Controlled via environment variables:
   - `BLACKWELL_NVFP4_SUFFIX_MIN_MATCH_HOT=3` (active-streak min match tokens)
   - `BLACKWELL_NVFP4_SUFFIX_MIN_CONT=4` (min continuation tokens to draft)
   - `BLACKWELL_NVFP4_SUFFIX_DECODE_BYPASS=1` (1-token CUDA graph miss bypass)
+  - `BLACKWELL_NVFP4_TOKEN_RECYCLING=1` (Layer 8 < 2 MB GPU Token Recycling on miss)
 """
 
 from __future__ import annotations
@@ -189,6 +190,8 @@ class _SglangSuffixLifecycleTracker:
         self.last_was_verify = _TypedRidOrderedDict()
         self._prompt_sigs = _TypedRidOrderedDict()
         self._chunked_rids = _TypedRidSet()
+        self._req_session_keys = _TypedRidOrderedDict()
+        self._req_last_out_ids = _TypedRidOrderedDict()
         self.step_counter: int = 0
 
     def get_req_key(self, rid: Any) -> Optional[int]:
@@ -197,7 +200,53 @@ class _SglangSuffixLifecycleTracker:
             return None
         return self.suffix.get_req_key(rid)
 
+    def _maybe_bind_req_arenas(self, req: Any) -> None:
+        """Bind optional AgSpec Session and Workspace arenas on the underlying SuffixMatcher."""
+        rid = req.rid
+        sp = getattr(req, "sampling_params", None)
+        custom = getattr(sp, "custom_params", None) if sp is not None else None
+        sess_raw = getattr(req, "session_id", None)
+        if sess_raw is None and isinstance(custom, dict):
+            sess_raw = custom.get("session_id")
+        if sess_raw is not None and hasattr(self.suffix, "bind_session"):
+            try:
+                sess_key = (
+                    int(sess_raw)
+                    if isinstance(sess_raw, int)
+                    else (abs(hash(str(sess_raw))) & 0x7FFFFFFFFFFFFFFF)
+                )
+                if sess_key > 0:
+                    self.suffix.bind_session(rid, sess_key)
+                    self._req_session_keys[rid] = sess_key
+            except Exception:
+                pass
+        ws_raw = getattr(req, "workspace_id", None)
+        if ws_raw is None and isinstance(custom, dict):
+            ws_raw = custom.get("workspace_id")
+        if ws_raw is not None and hasattr(self.suffix, "bind_workspace"):
+            try:
+                ws_key = (
+                    int(ws_raw)
+                    if isinstance(ws_raw, int)
+                    else (abs(hash(str(ws_raw))) & 0x7FFFFFFFFFFFFFFF)
+                )
+                if ws_key > 0:
+                    self.suffix.bind_workspace(rid, ws_key)
+            except Exception:
+                pass
+
+    def record_output_ref(self, rid: Any, output_ids: Any) -> None:
+        if output_ids is not None:
+            self._req_last_out_ids[rid] = output_ids
+
     def evict(self, rid: Any) -> None:
+        sess_key = self._req_session_keys.pop(rid, None)
+        last_out = self._req_last_out_ids.pop(rid, None)
+        if sess_key is not None and last_out and hasattr(self.suffix, "session_append"):
+            try:
+                self.suffix.session_append(int(sess_key), last_out)
+            except Exception:
+                pass
         if self.shadow_seeder is not None:
             self.shadow_seeder.cancel(rid)
         self.suffix.erase(rid)
@@ -308,6 +357,7 @@ class _SglangSuffixLifecycleTracker:
         self._evict_lru_to_capacity(keep)
 
         self.suffix.seed(rid, prompt_ids)
+        self._maybe_bind_req_arenas(req)
         req_key = self.suffix.get_req_key(rid)
         if self.shadow_seeder is not None and req_key is not None:
             suffix_ref = self.suffix
@@ -418,6 +468,8 @@ class _SglangSuffixLifecycleTracker:
         self.last_was_verify.clear()
         self._prompt_sigs.clear()
         self._chunked_rids.clear()
+        self._req_session_keys.clear()
+        self._req_last_out_ids.clear()
 
 
 def _build_single_token_decode_graph_runner(model_runner):
@@ -533,8 +585,24 @@ def register_suffix_hooks() -> None:
         return
 
     try:
+        from sglang.kernels.ops.speculative.cache_locs import (
+            assign_extend_cache_locs_func,
+        )
+        from sglang.srt.managers.utils import GenerationBatchResult
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.observability.req_time_stats import set_time_batch
+        from sglang.srt.sampling.host_verify_tree import HostVerifyTree
+        from sglang.srt.sampling.verify_rows import VerifyRows
         from sglang.srt.speculative import ngram_worker as nw_mod
+        from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
+        from sglang.srt.speculative.ngram_info import NgramVerifyInput
         from sglang.srt.speculative.ngram_worker import NGRAMWorker
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang.srt.speculative.spec_utils import (
+            commit_mamba_states_after_verify,
+            prepare_mamba_track_for_verify,
+            record_stream_for_v2_verify,
+        )
     except Exception as exc:
         logger.debug("[blackwell-nvfp4] Skipping SGLang suffix hook: %s", exc)
         return
@@ -545,22 +613,7 @@ def register_suffix_hooks() -> None:
         load_shadow_profile,
         shadow_enabled,
     )
-    from sglang.kernels.ops.speculative.cache_locs import (
-        assign_extend_cache_locs_func,
-    )
-    from sglang.srt.managers.utils import GenerationBatchResult
-    from sglang.srt.model_executor.forward_mode import ForwardMode
-    from sglang.srt.observability.req_time_stats import set_time_batch
-    from sglang.srt.sampling.host_verify_tree import HostVerifyTree
-    from sglang.srt.sampling.verify_rows import VerifyRows
-    from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
-    from sglang.srt.speculative.ngram_info import NgramVerifyInput
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-    from sglang.srt.speculative.spec_utils import (
-        commit_mamba_states_after_verify,
-        prepare_mamba_track_for_verify,
-        record_stream_for_v2_verify,
-    )
+    from blackwell_nvfp4.ops.tree import TokenRecyclingTable
 
     orig_init = NGRAMWorker.__init__
     orig_alloc = NGRAMWorker.alloc_memory_pool
@@ -583,6 +636,21 @@ def register_suffix_hooks() -> None:
         self._bw_min_cont = _env_int("BLACKWELL_NVFP4_SUFFIX_MIN_CONT", 1)
         self._bw_miss_cooldown = _env_int("BLACKWELL_NVFP4_SUFFIX_MISS_COOLDOWN", 0)
         self._bw_enable_bypass = _env_flag("BLACKWELL_NVFP4_SUFFIX_DECODE_BYPASS", "1")
+        self._bw_enable_token_recycling = _env_flag(
+            "BLACKWELL_NVFP4_TOKEN_RECYCLING", "1"
+        )
+        self._bw_token_recycling_min_len = _env_int(
+            "BLACKWELL_NVFP4_TOKEN_RECYCLING_MIN_LEN", 2
+        )
+        self._bw_token_recycling_max_len = _env_int(
+            "BLACKWELL_NVFP4_TOKEN_RECYCLING_MAX_LEN", 8
+        )
+        self._bw_recycle_table: Optional[TokenRecyclingTable] = None
+        # Bounded CPU transition mirror updated exclusively from already-CPU
+        # accepted tokens so miss gating executes with zero GPU->CPU syncs.
+        self._bw_tr_cpu_next: OrderedDict[int, int] = OrderedDict()
+        self._bw_tr_cpu_max_entries = 8192
+        self._bw_tr_cpu_last_tok = _TypedRidOrderedDict()
         self._bw_enable_shadow = shadow_enabled()
         self._bw_decode_graph_runner = None
         self._bw_decode_cg_attempted = False
@@ -630,11 +698,15 @@ def register_suffix_hooks() -> None:
         self._bw_draft_host: Optional[torch.Tensor] = None
         self._bw_anchor_host: Optional[torch.Tensor] = None
         self._bw_anchor_gpu: Optional[torch.Tensor] = None
+        self._bw_tr_top64_vals: Optional[torch.Tensor] = None
+        self._bw_tr_top64_ids_i32: Optional[torch.Tensor] = None
+        self._bw_tr_top64_argmax: Optional[torch.Tensor] = None
 
         self._bw_stats = {
             "seed_reqs": 0,
             "verify_steps": 0,
             "decode_bypass_steps": 0,
+            "token_recycling_steps": 0,
             "verify_hits": 0,
             "verify_misses": 0,
             "total_accepted_tokens": 0,
@@ -642,7 +714,7 @@ def register_suffix_hooks() -> None:
         logger.info(
             "[blackwell-nvfp4] Activated 256K C++20 SuffixMatcher on SGLang "
             "NGRAMWorker (native=%s, max_prompt=%d, draft_k=%d, min_match=%d/%d, "
-            "decode_bypass=%s, shadow=%s).",
+            "decode_bypass=%s, shadow=%s, token_recycling=%s).",
             self._bw_suffix.is_native,
             max_prompt,
             self.draft_token_num,
@@ -650,6 +722,7 @@ def register_suffix_hooks() -> None:
             self._bw_min_match_hot,
             self._bw_enable_bypass,
             self._bw_shadow_seeder is not None,
+            self._bw_enable_token_recycling,
         )
 
     def _bw_alloc_memory_pool(self, **kwargs):
@@ -680,6 +753,11 @@ def register_suffix_hooks() -> None:
         )
         self._bw_anchor_host = torch.zeros((max_bs,), dtype=torch.int64, pin_memory=True)
         self._bw_anchor_gpu = torch.zeros((max_bs,), dtype=torch.int64, device=dev)
+        if self._bw_enable_token_recycling:
+            # 49152 x 8 int32 adj + 49152 int32 keys = 1.69 MB (< 2 MB GPU budget).
+            self._bw_recycle_table = TokenRecyclingTable(
+                num_rows=49152, tagged=True, device=dev
+            )
 
     def _bw_init_cuda_graphs(self):
         if orig_init_cg is not None:
@@ -693,6 +771,143 @@ def register_suffix_hooks() -> None:
     def _bw_clear_cache_pool(self):
         orig_clear(self)
         self._bw_tracker.clear()
+        self._bw_tr_cpu_next.clear()
+        self._bw_tr_cpu_last_tok.clear()
+        if self._bw_recycle_table is not None:
+            self._bw_recycle_table.reset()
+
+    def _bw_tr_cpu_record_transitions(self, rid: Any, tokens: Sequence[int]) -> None:
+        if not self._bw_enable_token_recycling or not tokens:
+            return
+        prev = self._bw_tr_cpu_last_tok.get(rid)
+        tbl = self._bw_tr_cpu_next
+        cap = self._bw_tr_cpu_max_entries
+        for raw_t in tokens:
+            t = int(raw_t)
+            if t < 0:
+                prev = None
+                continue
+            if prev is not None and prev >= 0 and prev != t:
+                tbl[prev] = t
+                tbl.move_to_end(prev)
+                while len(tbl) > cap:
+                    tbl.popitem(last=False)
+            prev = t
+        if prev is not None:
+            self._bw_tr_cpu_last_tok[rid] = prev
+
+    def _bw_tr_cpu_has_warm_chain(
+        self, anchors: List[int], max_len: int, min_len: int
+    ) -> bool:
+        tbl = self._bw_tr_cpu_next
+        if not tbl:
+            return False
+        for a in anchors:
+            cur = int(a)
+            seen = {cur}
+            length = 0
+            for _ in range(max_len):
+                nxt = tbl.get(cur)
+                if nxt is None or nxt < 0 or nxt in seen:
+                    break
+                seen.add(nxt)
+                cur = nxt
+                length += 1
+                if length >= min_len:
+                    return True
+        return False
+
+    def _bw_observe_token_recycling(
+        self,
+        prev_tokens: torch.Tensor,
+        logits_output: Any,
+        *,
+        pos_indices: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Update the < 2 MB GPU Token Recycling adjacency table from accepted positions only."""
+        table = self._bw_recycle_table
+        if not self._bw_enable_token_recycling or table is None or logits_output is None:
+            return
+        logits = getattr(logits_output, "next_token_logits", None)
+        if logits is None or not isinstance(logits, torch.Tensor) or logits.ndim < 2:
+            return
+        try:
+            flat_prev = prev_tokens.reshape(-1)
+            flat_logits = logits.reshape(-1, logits.shape[-1])
+            if pos_indices is not None:
+                safe_pos = pos_indices.reshape(-1).clamp(min=0, max=max(0, int(flat_logits.shape[0]) - 1))
+                sel_logits = flat_logits.index_select(0, safe_pos)
+            else:
+                sel_logits = flat_logits
+            n = min(int(flat_prev.shape[0]), int(sel_logits.shape[0]))
+            vocab_n = int(sel_logits.shape[-1])
+            if n <= 0 or vocab_n <= 0:
+                return
+            k_top = min(8, vocab_n)
+            bw_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+            if (
+                sel_logits.is_cuda
+                and sel_logits.dtype == torch.bfloat16
+                and vocab_n >= 64
+                and bw_ns is not None
+                and hasattr(bw_ns, "logit_softcap_topk64_out")
+            ):
+                if (
+                    self._bw_tr_top64_vals is None
+                    or int(self._bw_tr_top64_vals.shape[0]) < n
+                ):
+                    cap_n = max(n, 64)
+                    self._bw_tr_top64_vals = torch.empty(
+                        (cap_n, 64), dtype=torch.float32, device=sel_logits.device
+                    )
+                    self._bw_tr_top64_ids_i32 = torch.empty(
+                        (cap_n, 64), dtype=torch.int32, device=sel_logits.device
+                    )
+                    self._bw_tr_top64_argmax = torch.empty(
+                        (cap_n,), dtype=torch.int32, device=sel_logits.device
+                    )
+                logits_n = sel_logits[:n]
+                bw_ns.logit_softcap_topk64_out(
+                    logits_n if logits_n.is_contiguous() else logits_n.contiguous(),
+                    0.0,
+                    1.0,
+                    self._bw_tr_top64_vals[:n],
+                    self._bw_tr_top64_ids_i32[:n],
+                    self._bw_tr_top64_argmax[:n],
+                )
+                topk_ids = self._bw_tr_top64_ids_i32[:n, :k_top].to(torch.int64)
+            else:
+                topk_ids = torch.topk(sel_logits[:n], k=k_top, dim=-1).indices
+            table.update(flat_prev[:n], topk_ids)
+        except Exception:
+            pass
+
+    def _bw_try_token_recycling_draft(
+        self, anchors: List[int], bs: int, k: int
+    ) -> Optional[torch.Tensor]:
+        """Build a linear causal draft block `[bs, k]` from the < 2 MB GPU recycling table.
+
+        Uses the bounded CPU accepted-transition mirror for zero-sync miss gating
+        (eliminating any `.item()` GPU->CPU sync on fresh code generation).
+        """
+        table = self._bw_recycle_table
+        if not self._bw_enable_token_recycling or table is None or k <= 1:
+            return None
+        max_len = min(k - 1, max(1, self._bw_token_recycling_max_len))
+        if max_len < self._bw_token_recycling_min_len:
+            return None
+        if not self._bw_tr_cpu_has_warm_chain(
+            anchors, max_len, self._bw_token_recycling_min_len
+        ):
+            return None
+        for i, a in enumerate(anchors):
+            self._bw_anchor_host[i] = int(a)
+        anchor_gpu = self._bw_anchor_gpu[:bs]
+        anchor_gpu.copy_(self._bw_anchor_host[:bs], non_blocking=True)
+        chain, _ = table.draft_linear_chain(anchor_gpu, max_len=max_len)
+        draft_2d = anchor_gpu.unsqueeze(1).expand(bs, k).clone()
+        draft_2d[:, 1 : 1 + max_len] = chain
+        return draft_2d
 
     def _bw_seed_request(self, req, *, is_extend: bool = False) -> None:
         if self._bw_tracker.seed_request(req, is_extend=is_extend):
@@ -713,6 +928,8 @@ def register_suffix_hooks() -> None:
 
     def _bw_build_linear_custom_mask(self, batch, bs: int, k: int) -> torch.Tensor:
         seq_lens_cpu = batch.seq_lens_cpu
+        if seq_lens_cpu is None:
+            seq_lens_cpu = batch.seq_lens.detach().to("cpu")
         if bs == 1:
             slen = int(seq_lens_cpu[0].item())
             row_w = slen + k
@@ -771,6 +988,7 @@ def register_suffix_hooks() -> None:
                 prev_toks_list[i * k : i * k + plen] if plen > 0 else []
             )
             out_ids = req.output_ids
+            self._bw_tracker.record_output_ref(rid, out_ids)
             total_out = len(out_ids) + len(inflight_toks)
             prev_appended = self._bw_total_appended.get(rid, 0)
             delta = total_out - prev_appended
@@ -783,6 +1001,11 @@ def register_suffix_hooks() -> None:
                     new_toks = list(out_ids[len(out_ids) - from_out :]) + inflight_toks
                 self._bw_suffix.append(rid, new_toks)
                 self._bw_total_appended[rid] = total_out
+                if rid not in self._bw_tr_cpu_last_tok:
+                    prompt_ids = getattr(req, "origin_input_ids_unpadded", None)
+                    if prompt_ids is not None and len(prompt_ids) > 0:
+                        self._bw_tr_cpu_last_tok[rid] = int(prompt_ids[-1])
+                self._bw_tr_cpu_record_transitions(rid, new_toks)
 
                 # Update lightweight standalone cooldown/streak from previous step.
                 if self._bw_last_was_verify.get(rid, False):
@@ -888,7 +1111,9 @@ def register_suffix_hooks() -> None:
             batch.out_cache_loc = one_loc
             batch.spec_info = None
             batch.seq_lens = prefix_lens + 1
-            batch.seq_lens_cpu = prefix_lens_cpu + 1
+            batch.seq_lens_cpu = (
+                None if prefix_lens_cpu is None else (prefix_lens_cpu + 1)
+            )
             batch.seq_lens_sum = (
                 None if prefix_lens_sum is None else int(prefix_lens_sum) + bs
             )
@@ -911,6 +1136,7 @@ def register_suffix_hooks() -> None:
             batch.forward_mode = ForwardMode.DECODE
 
         predict = batch_result.next_token_ids
+        self._bw_observe_token_recycling(anchor_gpu, batch_result.logits_output)
         accept_lens = torch.ones((bs,), dtype=torch.int32, device=dev)
         new_seq_lens = prefix_lens + 1
         accept_tokens_2d = torch.zeros((bs, k), dtype=torch.int32, device=dev)
@@ -944,8 +1170,12 @@ def register_suffix_hooks() -> None:
 
     def _bw_cleanup_departed(self, batch) -> None:
         cur_rids = [req.rid for req in batch.reqs]
+        cur_set = _TypedRidSet(cur_rids)
+        for rid in list(self._bw_tr_cpu_last_tok.keys()):
+            if rid not in cur_set:
+                self._bw_tr_cpu_last_tok.pop(rid, None)
         self._bw_tracker.on_decode_step_done(cur_rids)
-        self._prev_decode_rids = _TypedRidSet(cur_rids)
+        self._prev_decode_rids = cur_set
 
     def _bw_forward_batch_generation(
         self, batch, on_publish=None, pp_proxy_tensors=None
@@ -960,8 +1190,15 @@ def register_suffix_hooks() -> None:
             any_hit, anchors, draft_host = self._bw_sync_and_match(batch)
             set_time_batch(batch.reqs, "set_spec_draft_end_time", trace_only=True)
 
+            recycle_draft_gpu = None
+            if not any_hit:
+                recycle_draft_gpu = self._bw_try_token_recycling_draft(
+                    anchors, bs, k
+                )
+
             can_bypass = (
                 not any_hit
+                and recycle_draft_gpu is None
                 and self._bw_enable_bypass
                 and self._bw_decode_graph_runner is not None
                 and bs <= self._bw_decode_graph_runner.max_bs
@@ -975,7 +1212,11 @@ def register_suffix_hooks() -> None:
 
             # Linear causal TARGET_VERIFY path using constant pre-allocated indices.
             draft_tokens = self.draft_tokens_batch[bs]
-            draft_tokens.copy_(draft_host.reshape(-1), non_blocking=True)
+            if recycle_draft_gpu is not None:
+                draft_tokens.copy_(recycle_draft_gpu.reshape(-1), non_blocking=True)
+                self._bw_stats["token_recycling_steps"] += 1
+            else:
+                draft_tokens.copy_(draft_host.reshape(-1), non_blocking=True)
             positions = self.positions_batch[bs]
             positions.copy_(
                 (batch.seq_lens[:, None] + self._bw_lin_pos_offsets[None, :]).reshape(-1)
@@ -1022,10 +1263,15 @@ def register_suffix_hooks() -> None:
 
             host_tree = None
             if verify.needs_host_tree:
+                host_draft = (
+                    recycle_draft_gpu.detach().to("cpu")
+                    if recycle_draft_gpu is not None
+                    else draft_host.clone()
+                )
                 host_tree = HostVerifyTree.from_host(
                     self._bw_lin_host_next_tok[:bs],
                     self._bw_lin_host_next_sib[:bs],
-                    draft_host.clone(),
+                    host_draft,
                 )
             logits, sampling_info = verify.adjust(
                 logits_output,
@@ -1047,6 +1293,20 @@ def register_suffix_hooks() -> None:
                 accept.accept_lens,
                 accept.accept_index,
             )
+            # Update GPU Token Recycling table ONLY from accepted positions (skipping
+            # rejected/padded slots via prev_tok = -1 sentinel, with zero GPU->CPU syncs).
+            if self._bw_enable_token_recycling and self._bw_recycle_table is not None:
+                flat_acc_idx = accept_index.reshape(-1).to(torch.int64)
+                valid_acc = flat_acc_idx >= 0
+                safe_acc_idx = flat_acc_idx.clamp(min=0)
+                acc_prev = torch.where(
+                    valid_acc,
+                    draft_tokens.index_select(0, safe_acc_idx),
+                    torch.full_like(safe_acc_idx, -1, dtype=draft_tokens.dtype),
+                )
+                self._bw_observe_token_recycling(
+                    acc_prev, logits_output, pos_indices=safe_acc_idx
+                )
             new_seq_lens = batch.seq_lens + accept_lens
             commit_mamba_states_after_verify(
                 self.target_worker,
@@ -1055,7 +1315,7 @@ def register_suffix_hooks() -> None:
                 accept_index,
                 k,
             )
-            accept_tokens = predict[accept_index].flatten()
+            accept_tokens = predict[accept_index.clamp(min=0)].flatten()
             next_token_ids = accept_tokens
 
             # Accepted linear chain slots are already contiguous [0..accept_len-1],
@@ -1099,6 +1359,7 @@ def register_suffix_hooks() -> None:
         elif batch.forward_mode.is_idle():
             self._bw_tracker.on_idle()
             self._prev_decode_rids = set()
+            self._bw_tr_cpu_last_tok.clear()
         accept_lens = torch.ones(bs, dtype=torch.int32, device=self.device)
         batch_result = self.target_worker.forward_batch_generation(
             batch, pp_proxy_tensors=pp_proxy_tensors
@@ -1138,6 +1399,10 @@ def register_suffix_hooks() -> None:
     NGRAMWorker.alloc_memory_pool = _bw_alloc_memory_pool
     NGRAMWorker.init_cuda_graphs = _bw_init_cuda_graphs
     NGRAMWorker.clear_cache_pool = _bw_clear_cache_pool
+    NGRAMWorker._bw_tr_cpu_record_transitions = _bw_tr_cpu_record_transitions
+    NGRAMWorker._bw_tr_cpu_has_warm_chain = _bw_tr_cpu_has_warm_chain
+    NGRAMWorker._bw_observe_token_recycling = _bw_observe_token_recycling
+    NGRAMWorker._bw_try_token_recycling_draft = _bw_try_token_recycling_draft
     NGRAMWorker._bw_seed_request = _bw_seed_request
     NGRAMWorker.insert_prompt_tails = _bw_insert_prompt_tails
     NGRAMWorker._bw_ensure_mask_buf = _bw_ensure_mask_buf

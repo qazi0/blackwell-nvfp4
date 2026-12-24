@@ -3,11 +3,150 @@
 from __future__ import annotations
 
 import os
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 
 from ..workspace import T4A_MAX_K, T4A_MAX_M, get_t4a_scratch
+
+
+def _register_v03_w4a4_fakes() -> None:
+    ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    if ns is None:
+        return
+    if hasattr(ns, "bf16_to_fp4_dynamic_quant"):
+
+        @torch.library.register_fake("blackwell_nvfp4::bf16_to_fp4_dynamic_quant")
+        def _fake_bf16_to_fp4_dynamic_quant(
+            x: torch.Tensor,
+            w_global_scale: torch.Tensor,
+            out_fp4: torch.Tensor,
+            out_sf: torch.Tensor,
+            out_alpha: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(ns, "fused_add_rmsnorm_fp4_quant"):
+
+        @torch.library.register_fake("blackwell_nvfp4::fused_add_rmsnorm_fp4_quant")
+        def _fake_fused_add_rmsnorm_fp4_quant(
+            x: torch.Tensor,
+            residual: torch.Tensor,
+            norm_w: torch.Tensor,
+            scale_inv: torch.Tensor,
+            eps: float,
+            residual_out: torch.Tensor,
+            out_fp4: torch.Tensor,
+            out_sf: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(ns, "w4a4_gemm_postnorm_res_next_prenorm"):
+
+        @torch.library.register_fake("blackwell_nvfp4::w4a4_gemm_postnorm_res_next_prenorm")
+        def _fake_w4a4_gemm_postnorm_res_next_prenorm(
+            act_fp4: torch.Tensor,
+            act_sf: torch.Tensor,
+            w_fp4: torch.Tensor,
+            w_sf: torch.Tensor,
+            alpha: torch.Tensor,
+            post_norm_w: torch.Tensor,
+            residual: torch.Tensor,
+            post_eps: float,
+            next_norm_w: torch.Tensor,
+            next_eps: float,
+            partials: torch.Tensor,
+            residual_out: torch.Tensor,
+            next_norm_out: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(ns, "w4a4_gemm_postnorm_res_next_prenorm_fp4"):
+
+        @torch.library.register_fake("blackwell_nvfp4::w4a4_gemm_postnorm_res_next_prenorm_fp4")
+        def _fake_w4a4_gemm_postnorm_res_next_prenorm_fp4(
+            act_fp4: torch.Tensor,
+            act_sf: torch.Tensor,
+            w_fp4: torch.Tensor,
+            w_sf: torch.Tensor,
+            alpha: torch.Tensor,
+            post_norm_w: torch.Tensor,
+            residual: torch.Tensor,
+            post_eps: float,
+            next_norm_w: torch.Tensor,
+            next_eps: float,
+            next_scale_inv: torch.Tensor,
+            partials: torch.Tensor,
+            residual_out: torch.Tensor,
+            next_fp4: torch.Tensor,
+            next_sf: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(ns, "w4a4_mlp_postnorm_fused_c"):
+
+        @torch.library.register_fake("blackwell_nvfp4::w4a4_mlp_postnorm_fused_c")
+        def _fake_w4a4_mlp_postnorm_fused_c(
+            x: torch.Tensor,
+            pre_norm_w: torch.Tensor,
+            pre_eps: float,
+            gu_w: torch.Tensor,
+            gu_sf: torch.Tensor,
+            gu_alpha: torch.Tensor,
+            gu_in_scale_inv: torch.Tensor,
+            dn_w: torch.Tensor,
+            dn_sf: torch.Tensor,
+            dn_alpha: torch.Tensor,
+            dn_in_scale_inv: torch.Tensor,
+            post_norm_w: torch.Tensor,
+            post_eps: float,
+            next_norm_w: Optional[torch.Tensor] = None,
+            next_eps: float = 0.0,
+            next_norm_out: Optional[torch.Tensor] = None,
+        ) -> torch.Tensor:
+            return torch.empty_like(x)
+
+    if hasattr(ns, "w4a4_mlp_postnorm_from_fp4_fused_c"):
+
+        @torch.library.register_fake("blackwell_nvfp4::w4a4_mlp_postnorm_from_fp4_fused_c")
+        def _fake_w4a4_mlp_postnorm_from_fp4_fused_c(
+            act_fp4: torch.Tensor,
+            act_sf: torch.Tensor,
+            residual: torch.Tensor,
+            gu_w: torch.Tensor,
+            gu_sf: torch.Tensor,
+            gu_alpha: torch.Tensor,
+            dn_w: torch.Tensor,
+            dn_sf: torch.Tensor,
+            dn_alpha: torch.Tensor,
+            dn_in_scale_inv: torch.Tensor,
+            post_norm_w: torch.Tensor,
+            post_eps: float,
+            next_norm_w: Optional[torch.Tensor] = None,
+            next_eps: float = 0.0,
+            next_norm_out: Optional[torch.Tensor] = None,
+        ) -> torch.Tensor:
+            return torch.empty_like(residual)
+
+    if hasattr(ns, "w4a4_mlp_prenorm_fused_c"):
+
+        @torch.library.register_fake("blackwell_nvfp4::w4a4_mlp_prenorm_fused_c")
+        def _fake_w4a4_mlp_prenorm_fused_c(
+            x: torch.Tensor,
+            gu_w: torch.Tensor,
+            gu_sf: torch.Tensor,
+            gu_alpha: torch.Tensor,
+            gu_in_scale_inv: torch.Tensor,
+            dn_w: torch.Tensor,
+            dn_sf: torch.Tensor,
+            dn_alpha: torch.Tensor,
+            dn_in_scale_inv: torch.Tensor,
+            residual: Optional[torch.Tensor] = None,
+        ) -> torch.Tensor:
+            return torch.empty_like(x)
+
+
+_register_v03_w4a4_fakes()
 
 
 def _explicit_max_m() -> Optional[int]:
@@ -294,3 +433,369 @@ def can_run_w4a4_mlp_postnorm(
     if not can_run_w4a4_mlp_prenorm(x, gu_w, dn_w, gu_sf=gu_sf, dn_sf=dn_sf, max_m=max_m):
         return False
     return int(x.shape[1]) <= 8192
+
+
+def w4a4_warmup_cpp_scratch(device: Optional[object] = None) -> None:
+    """Pre-allocate per-(device, stream) C++ composite W4A4 scratch outside CUDA graph capture."""
+    if not torch.cuda.is_available():
+        return
+    op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    fn = getattr(op_ns, "w4a4_warmup_cpp_scratch", None)
+    if fn is None:
+        return
+    if device is None:
+        idx = int(torch.cuda.current_device())
+    elif isinstance(device, int):
+        idx = device
+    else:
+        dev = torch.device(device)
+        idx = int(dev.index) if dev.index is not None else int(torch.cuda.current_device())
+    fn(idx)
+
+
+def w4a4_is_cpp_scratch_warmed(device: Optional[object] = None) -> bool:
+    """Return True iff C++ composite W4A4 scratch is pre-allocated for the active stream (or default during capture)."""
+    if not torch.cuda.is_available():
+        return False
+    op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    fn = getattr(op_ns, "w4a4_is_cpp_scratch_warmed", None)
+    if fn is None:
+        return False
+    if device is None:
+        idx = int(torch.cuda.current_device())
+    elif isinstance(device, int):
+        idx = device
+    else:
+        dev = torch.device(device)
+        idx = int(dev.index) if dev.index is not None else int(torch.cuda.current_device())
+    return bool(fn(idx))
+
+
+def bf16_to_fp4_dynamic_quant(
+    x: torch.Tensor,
+    w_global_scale: torch.Tensor,
+    *,
+    out_fp4: Optional[torch.Tensor] = None,
+    out_sf: Optional[torch.Tensor] = None,
+    out_alpha: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run PDL-chained dynamic-AMAX BF16 -> 128x4 swizzled NVFP4 quantization (zero memset, zero host sync).
+
+    Computes `amax = max(|x|)`, writes `out_alpha = (max(amax, 1e-12) / (448 * 6)) * w_global_scale`,
+    and quantizes `x` into `(out_fp4, out_sf)` with in-kernel zeroing of padded scale rows
+    `[M, M_pad)` whenever `M % 128 != 0`.
+    """
+    x_c = x if x.is_contiguous() else x.contiguous()
+    w_gs = w_global_scale if w_global_scale.is_contiguous() else w_global_scale.contiguous()
+    m, k = int(x_c.shape[0]), int(x_c.shape[1])
+    m_pad = ((m + 127) // 128) * 128
+    if out_fp4 is None:
+        out_fp4 = torch.empty((m, k // 2), dtype=torch.uint8, device=x_c.device)
+    if out_sf is None:
+        out_sf = torch.empty((m_pad, k // 16), dtype=torch.uint8, device=x_c.device)
+    if out_alpha is None:
+        out_alpha = torch.empty((1,), dtype=torch.float32, device=x_c.device)
+    torch.ops.blackwell_nvfp4.bf16_to_fp4_dynamic_quant(x_c, w_gs, out_fp4, out_sf, out_alpha)
+    return out_fp4, out_sf, out_alpha
+
+
+def can_run_bf16_to_fp4_dynamic_quant(
+    x: torch.Tensor,
+    w_global_scale: torch.Tensor,
+) -> bool:
+    """Validate eligibility for PDL dynamic-AMAX BF16 -> NVFP4 quantization (arbitrary M >= 1)."""
+    if not (isinstance(x, torch.Tensor) and isinstance(w_global_scale, torch.Tensor)):
+        return False
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_cuda:
+        return False
+    m, k = int(x.shape[0]), int(x.shape[1])
+    if m < 1 or k < 64 or (k % 64) != 0:
+        return False
+    if not w_global_scale.is_cuda or w_global_scale.dtype != torch.float32 or w_global_scale.numel() != 1:
+        return False
+    op_ns = getattr(getattr(torch, "ops", None), "blackwell_nvfp4", None)
+    return op_ns is not None and hasattr(op_ns, "bf16_to_fp4_dynamic_quant")
+
+
+def fused_rmsnorm_fp4_quant(
+    x: torch.Tensor,
+    norm_w: torch.Tensor,
+    scale_inv: torch.Tensor,
+    eps: float,
+    *,
+    out_fp4: Optional[torch.Tensor] = None,
+    out_sf: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Run fused RMSNorm + 128x4 swizzled NVFP4 Quantize for arbitrary M >= 1 (zero memset)."""
+    x_c = x if x.is_contiguous() else x.contiguous()
+    m, h = int(x_c.shape[0]), int(x_c.shape[1])
+    m_pad = ((m + 127) // 128) * 128
+    if out_fp4 is None:
+        out_fp4 = torch.empty((m, h // 2), dtype=torch.uint8, device=x_c.device)
+    if out_sf is None:
+        out_sf = torch.empty((m_pad, h // 16), dtype=torch.uint8, device=x_c.device)
+    torch.ops.blackwell_nvfp4.fused_rmsnorm_fp4_quant(
+        x_c, norm_w, scale_inv, float(eps), out_fp4, out_sf
+    )
+    return out_fp4, out_sf
+
+
+def can_run_fused_rmsnorm_fp4_quant(
+    x: torch.Tensor,
+    norm_w: torch.Tensor,
+    *,
+    max_m: Optional[int] = None,
+) -> bool:
+    """Validate eligibility for fused RMSNorm + NVFP4 Quantize (arbitrary prefill + decode M >= 1)."""
+    if not (isinstance(x, torch.Tensor) and isinstance(norm_w, torch.Tensor)):
+        return False
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_cuda:
+        return False
+    m, h = int(x.shape[0]), int(x.shape[1])
+    if m < 1 or (max_m is not None and m > int(max_m)) or h > 8192 or (h % 64) != 0:
+        return False
+    return norm_w.is_cuda and norm_w.dtype == torch.bfloat16 and norm_w.shape == (h,)
+
+
+def fused_add_rmsnorm_fp4_quant(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    norm_w: torch.Tensor,
+    scale_inv: torch.Tensor,
+    eps: float,
+    *,
+    residual_out: Optional[torch.Tensor] = None,
+    out_fp4: Optional[torch.Tensor] = None,
+    out_sf: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run fused Residual Add + RMSNorm + 128x4 swizzled NVFP4 Quantize in 1 pass (arbitrary M >= 1, zero memset)."""
+    x_c = x if x.is_contiguous() else x.contiguous()
+    res_c = residual if residual.is_contiguous() else residual.contiguous()
+    m, h = int(x_c.shape[0]), int(x_c.shape[1])
+    m_pad = ((m + 127) // 128) * 128
+    if residual_out is None:
+        residual_out = torch.empty_like(x_c)
+    if out_fp4 is None:
+        out_fp4 = torch.empty((m, h // 2), dtype=torch.uint8, device=x_c.device)
+    if out_sf is None:
+        out_sf = torch.empty((m_pad, h // 16), dtype=torch.uint8, device=x_c.device)
+    torch.ops.blackwell_nvfp4.fused_add_rmsnorm_fp4_quant(
+        x_c, res_c, norm_w, scale_inv, float(eps), residual_out, out_fp4, out_sf
+    )
+    return residual_out, out_fp4, out_sf
+
+
+def w4a4_gemm_postnorm_res_next_prenorm(
+    act_fp4: torch.Tensor,
+    act_sf: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_sf: torch.Tensor,
+    alpha: torch.Tensor,
+    post_norm_w: torch.Tensor,
+    residual: torch.Tensor,
+    post_eps: float,
+    next_norm_w: torch.Tensor,
+    next_eps: float,
+    *,
+    residual_out: Optional[torch.Tensor] = None,
+    next_norm_out: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Run inter-layer fused W4A4 GEMM + Post-FFN Norm + Residual + Next Layer Input RMSNorm."""
+    res_c = residual if residual.is_contiguous() else residual.contiguous()
+    _, _, _, _, partials = get_t4a_scratch(res_c.device)
+    if residual_out is None:
+        residual_out = torch.empty_like(res_c)
+    if next_norm_out is None:
+        next_norm_out = torch.empty_like(res_c)
+    torch.ops.blackwell_nvfp4.w4a4_gemm_postnorm_res_next_prenorm(
+        act_fp4,
+        act_sf,
+        w_fp4,
+        w_sf,
+        alpha,
+        post_norm_w,
+        res_c,
+        float(post_eps),
+        next_norm_w,
+        float(next_eps),
+        partials,
+        residual_out,
+        next_norm_out,
+    )
+    return residual_out, next_norm_out
+
+
+def w4a4_gemm_postnorm_res_next_prenorm_fp4(
+    act_fp4: torch.Tensor,
+    act_sf: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_sf: torch.Tensor,
+    alpha: torch.Tensor,
+    post_norm_w: torch.Tensor,
+    residual: torch.Tensor,
+    post_eps: float,
+    next_norm_w: torch.Tensor,
+    next_eps: float,
+    next_scale_inv: torch.Tensor,
+    *,
+    residual_out: Optional[torch.Tensor] = None,
+    next_fp4: Optional[torch.Tensor] = None,
+    next_sf: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run inter-layer fused W4A4 GEMM + Post-FFN Norm + Residual + Next Layer Input RMSNorm + FP4 Quant."""
+    res_c = residual if residual.is_contiguous() else residual.contiguous()
+    m, h = int(res_c.shape[0]), int(res_c.shape[1])
+    _, _, _, _, partials = get_t4a_scratch(res_c.device)
+    if residual_out is None:
+        residual_out = torch.empty_like(res_c)
+    if next_fp4 is None:
+        next_fp4 = torch.empty((m, h // 2), dtype=torch.uint8, device=res_c.device)
+    if next_sf is None:
+        next_sf = torch.empty((128, h // 16), dtype=torch.uint8, device=res_c.device)
+    torch.ops.blackwell_nvfp4.w4a4_gemm_postnorm_res_next_prenorm_fp4(
+        act_fp4,
+        act_sf,
+        w_fp4,
+        w_sf,
+        alpha,
+        post_norm_w,
+        res_c,
+        float(post_eps),
+        next_norm_w,
+        float(next_eps),
+        next_scale_inv,
+        partials,
+        residual_out,
+        next_fp4,
+        next_sf,
+    )
+    return residual_out, next_fp4, next_sf
+
+
+def w4a4_mlp_postnorm_fused_c(
+    x: torch.Tensor,
+    pre_norm_w: torch.Tensor,
+    pre_eps: float,
+    gu_w: torch.Tensor,
+    gu_sf: torch.Tensor,
+    gu_alpha: torch.Tensor,
+    gu_in_scale_inv: torch.Tensor,
+    dn_w: torch.Tensor,
+    dn_sf: torch.Tensor,
+    dn_alpha: torch.Tensor,
+    dn_in_scale_inv: torch.Tensor,
+    post_norm_w: torch.Tensor,
+    post_eps: float,
+    *,
+    next_norm_w: Optional[torch.Tensor] = None,
+    next_eps: float = 0.0,
+    next_norm_out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Single-op C++ composite post-norm W4A4 FFN bypassing Python workspace dispatch."""
+    return torch.ops.blackwell_nvfp4.w4a4_mlp_postnorm_fused_c(
+        x,
+        pre_norm_w,
+        float(pre_eps),
+        gu_w,
+        gu_sf,
+        gu_alpha,
+        gu_in_scale_inv,
+        dn_w,
+        dn_sf,
+        dn_alpha,
+        dn_in_scale_inv,
+        post_norm_w,
+        float(post_eps),
+        next_norm_w,
+        float(next_eps),
+        next_norm_out,
+    )
+
+
+def w4a4_mlp_postnorm_from_fp4_fused_c(
+    act_fp4: torch.Tensor,
+    act_sf: torch.Tensor,
+    residual: torch.Tensor,
+    gu_w: torch.Tensor,
+    gu_sf: torch.Tensor,
+    gu_alpha: torch.Tensor,
+    dn_w: torch.Tensor,
+    dn_sf: torch.Tensor,
+    dn_alpha: torch.Tensor,
+    dn_in_scale_inv: torch.Tensor,
+    post_norm_w: torch.Tensor,
+    post_eps: float,
+    *,
+    next_norm_w: Optional[torch.Tensor] = None,
+    next_eps: float = 0.0,
+    next_norm_out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Single-op C++ composite post-norm W4A4 FFN consuming pre-quantized FP4 from Attention-Bridge."""
+    return torch.ops.blackwell_nvfp4.w4a4_mlp_postnorm_from_fp4_fused_c(
+        act_fp4,
+        act_sf,
+        residual,
+        gu_w,
+        gu_sf,
+        gu_alpha,
+        dn_w,
+        dn_sf,
+        dn_alpha,
+        dn_in_scale_inv,
+        post_norm_w,
+        float(post_eps),
+        next_norm_w,
+        float(next_eps),
+        next_norm_out,
+    )
+
+
+def w4a4_mlp_prenorm_fused_c(
+    x: torch.Tensor,
+    gu_w: torch.Tensor,
+    gu_sf: torch.Tensor,
+    gu_alpha: torch.Tensor,
+    gu_in_scale_inv: torch.Tensor,
+    dn_w: torch.Tensor,
+    dn_sf: torch.Tensor,
+    dn_alpha: torch.Tensor,
+    dn_in_scale_inv: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Single-op C++ composite pre-norm W4A4 MLP bypassing Python workspace dispatch."""
+    return torch.ops.blackwell_nvfp4.w4a4_mlp_prenorm_fused_c(
+        x,
+        gu_w,
+        gu_sf,
+        gu_alpha,
+        gu_in_scale_inv,
+        dn_w,
+        dn_sf,
+        dn_alpha,
+        dn_in_scale_inv,
+        residual,
+    )
+
+
+def can_run_fused_add_rmsnorm_fp4_quant(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    norm_w: torch.Tensor,
+    *,
+    max_m: Optional[int] = None,
+) -> bool:
+    """Validate eligibility for fused Residual Add + RMSNorm + NVFP4 Quantize (arbitrary M >= 1)."""
+    if not (
+        isinstance(x, torch.Tensor)
+        and isinstance(residual, torch.Tensor)
+        and isinstance(norm_w, torch.Tensor)
+    ):
+        return False
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_cuda:
+        return False
+    if residual.shape != x.shape or residual.dtype != torch.bfloat16 or not residual.is_cuda:
+        return False
+    m, h = int(x.shape[0]), int(x.shape[1])
+    if m < 1 or (max_m is not None and m > int(max_m)) or h > 8192 or (h % 64) != 0:
+        return False
+    return norm_w.is_cuda and norm_w.dtype == torch.bfloat16 and norm_w.shape == (h,)

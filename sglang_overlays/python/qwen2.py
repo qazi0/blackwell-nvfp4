@@ -17,6 +17,7 @@
 """Inference-only Qwen2 model compatible with HuggingFace weights."""
 
 import logging
+import os
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -445,6 +446,7 @@ class Qwen2Model(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        get_embedding: bool = False,
     ) -> Union[torch.Tensor, PPProxyTensors]:
 
         if self.pp_group.is_first_rank:
@@ -460,7 +462,26 @@ class Qwen2Model(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
+        last_global_idx = self.config.num_hidden_layers - 1
+        sparse_last_done = False
         for i in range(self.start_layer, self.end_layer):
+            if (
+                i == last_global_idx
+                and self.pp_group.is_last_rank
+                and os.environ.get("BLACKWELL_NVFP4_SPARSE_LAST_LAYER", "0") == "1"
+            ):
+                sparse_out = self._try_sparse_last_layer(
+                    self.layers[i],
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    last_layer_id=i,
+                    get_embedding=get_embedding,
+                )
+                if sparse_out is not None:
+                    hidden_states = sparse_out
+                    sparse_last_done = True
+                    continue
             hidden_states = self.layers[i](
                 positions,
                 hidden_states,
@@ -472,14 +493,210 @@ class Qwen2Model(nn.Module):
 
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
-        hidden_states = residual_batch.final_norm(
-            hidden_states, forward_batch, self.norm, skip_empty=True
-        )
+        if not sparse_last_done:
+            hidden_states = residual_batch.final_norm(
+                hidden_states, forward_batch, self.norm, skip_empty=True
+            )
 
         if len(aux_hidden_states) == 0:
             return hidden_states
 
         return hidden_states, aux_hidden_states
+
+    def _try_sparse_last_layer(
+        self,
+        layer: Qwen2DecoderLayer,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        last_layer_id: int,
+        get_embedding: bool = False,
+    ) -> Optional[torch.Tensor]:
+        """Lossless Exact Sparse Final Layer (L=last) execution for Qwen2/Qwen3 prefill."""
+        try:
+            from blackwell_nvfp4.ops.nvfp4_attn import (
+                IdentityResidualNorm,
+                build_dense_kv_prefix_reader,
+                is_standard_rotary_emb_safe,
+                project_kv_zero_copy,
+                project_q_and_gate_zero_copy,
+                resolve_sparse_last_layer_indices,
+                sparse_last_layer_single_query_attn,
+                store_kv_only_for_sparse_last_layer,
+            )
+        except Exception:
+            return None
+
+        logit_indices = resolve_sparse_last_layer_indices(
+            forward_batch,
+            int(hidden_states.shape[0]),
+            last_layer_id=last_layer_id,
+            layers_to_capture=self.layers_to_capture,
+            get_embedding=get_embedding,
+            is_last_pp_rank=self.pp_group.is_last_rank,
+            tp_size=get_parallel().tp_size,
+        )
+        if logit_indices is None:
+            return None
+
+        attn = layer.self_attn
+        num_logits = int(logit_indices.numel())
+        if getattr(forward_batch, "out_cache_loc", None) is None:
+            return None
+        # Fail closed BEFORE flushing residual_batch if RMSNorm has fused input quantization
+        # (e.g. FP8/NVFP4 fused norm-quant returning quantized tensors/tuples).
+        for _ln in (
+            getattr(layer, "input_layernorm", None),
+            getattr(layer, "post_attention_layernorm", None),
+        ):
+            if _ln is not None and (
+                getattr(_ln, "_fused_input_quant", None) is not None
+                or getattr(_ln, "fused_input_quant", None) is not None
+                or getattr(_ln, "quant_method", None) is not None
+                or getattr(_ln, "input_scale", None) is not None
+                or bool(getattr(_ln, "is_quant_fused", False))
+            ):
+                return None
+        if not (
+            hasattr(getattr(forward_batch, "attn_backend", None), "kv_layers")
+            or hasattr(getattr(forward_batch, "token_to_kv_pool", None), "set_kv_buffer")
+        ):
+            return None
+        if not is_standard_rotary_emb_safe(getattr(attn, "rotary_emb", None), positions):
+            return None
+        prefix_reader = None
+        if num_logits > 0:
+            prefix_reader = build_dense_kv_prefix_reader(attn.attn, forward_batch)
+            if prefix_reader is None:
+                return None
+
+        pre_res = residual_batch.final_norm(
+            hidden_states, forward_batch, IdentityResidualNorm(), skip_empty=True
+        )
+        normed_all = layer.input_layernorm(pre_res)
+
+        def _plain_rmsnorm(norm_mod: nn.Module, x_in: torch.Tensor) -> torch.Tensor:
+            out_n = norm_mod(x_in)
+            if isinstance(out_n, torch.Tensor):
+                return out_n
+            if (
+                isinstance(out_n, tuple)
+                and len(out_n) >= 1
+                and isinstance(out_n[0], torch.Tensor)
+                and out_n[0].shape == x_in.shape
+                and out_n[0].dtype == x_in.dtype
+            ):
+                return out_n[0]
+            eps = float(getattr(norm_mod, "variance_epsilon", getattr(norm_mod, "eps", 1e-6)))
+            x_f = x_in.float()
+            y = (x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + eps)).to(x_in.dtype)
+            w = getattr(norm_mod, "weight", None)
+            if isinstance(w, torch.Tensor):
+                y = y * w.to(device=y.device, dtype=y.dtype)
+            return y
+
+        def _dense_fallback_from_pre_res() -> torch.Tensor:
+            if isinstance(normed_all, torch.Tensor):
+                attn_in = normed_all
+            else:
+                attn_in = _plain_rmsnorm(layer.input_layernorm, pre_res)
+            attn_out = attn(
+                positions=positions,
+                hidden_states=attn_in,
+                forward_batch=forward_batch,
+            )
+            mid = pre_res + attn_out
+            mlp_in = _plain_rmsnorm(layer.post_attention_layernorm, mid)
+            mlp_all = layer.mlp(mlp_in, forward_batch=forward_batch)
+            return self.norm(mid + mlp_all)
+
+        if not isinstance(normed_all, torch.Tensor):
+            return _dense_fallback_from_pre_res()
+
+        q_sub = None
+        kv_pair = project_kv_zero_copy(
+            attn.qkv_proj,
+            normed_all,
+            q_size=attn.q_size,
+            kv_size=attn.kv_size,
+            has_gate=False,
+        )
+        if kv_pair is not None:
+            k, v = kv_pair
+            if num_logits > 0:
+                qg_pair = project_q_and_gate_zero_copy(
+                    attn.qkv_proj,
+                    normed_all[logit_indices],
+                    q_size=attn.q_size,
+                    kv_size=attn.kv_size,
+                    has_gate=False,
+                )
+                if qg_pair is None:
+                    return _dense_fallback_from_pre_res()
+                q_sub, _ = qg_pair
+        else:
+            qkv, _ = attn.qkv_proj(normed_all)
+            q_all, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
+            if num_logits > 0:
+                q_sub = q_all[logit_indices]
+
+        # Support Qwen3 subclasses with per-head QK-Norm (q_norm / k_norm / qk_norm) before RoPE.
+        k_norm = getattr(attn, "k_norm", None) or getattr(attn, "qk_norm", None)
+        q_norm = getattr(attn, "q_norm", None) or getattr(attn, "qk_norm", None)
+        if k_norm is not None:
+            k = k_norm(k.reshape(-1, attn.head_dim)).reshape_as(k)
+        if num_logits > 0 and q_sub is not None and q_norm is not None:
+            q_sub = q_norm(q_sub.reshape(-1, attn.head_dim)).reshape_as(q_sub)
+
+        if getattr(attn, "rotary_emb", None) is not None:
+            try:
+                q_dummy = k.new_zeros((k.shape[0], attn.head_dim))
+                _, k = attn.rotary_emb(positions, q_dummy, k)
+                if num_logits > 0 and q_sub is not None:
+                    k_dummy = q_sub.new_zeros((q_sub.shape[0], attn.head_dim))
+                    q_sub, _ = attn.rotary_emb(positions[logit_indices], q_sub, k_dummy)
+            except (ValueError, RuntimeError, AssertionError):
+                return _dense_fallback_from_pre_res()
+
+        if not store_kv_only_for_sparse_last_layer(
+            attn.attn,
+            k,
+            v,
+            forward_batch,
+            num_kv_heads=attn.num_kv_heads,
+            head_dim=attn.head_dim,
+        ):
+            return _dense_fallback_from_pre_res()
+
+        if num_logits == 0:
+            return pre_res
+
+        attn_sub = sparse_last_layer_single_query_attn(
+            q_sub,
+            k,
+            v,
+            logit_indices=logit_indices,
+            extend_seq_lens=forward_batch.extend_seq_lens,
+            extend_prefix_lens=getattr(forward_batch, "extend_prefix_lens", None),
+            scaling=attn.scaling,
+            num_heads=attn.num_heads,
+            num_kv_heads=attn.num_kv_heads,
+            head_dim=attn.head_dim,
+            window_left=getattr(attn.attn, "sliding_window_size", -1),
+            logit_cap=float(getattr(attn.attn, "logit_cap", 0.0) or 0.0),
+            kv_prefix_reader=prefix_reader,
+        )
+        if attn_sub is None:
+            return _dense_fallback_from_pre_res()
+
+        o_sub, _ = attn.o_proj(attn_sub)
+        res_mid = pre_res[logit_indices] + o_sub
+        mlp_out = layer.mlp(layer.post_attention_layernorm(res_mid), forward_batch=None)
+        final_sub = self.norm(res_mid + mlp_out)
+        out_hidden = pre_res.clone()
+        out_hidden[logit_indices] = final_sub
+        return out_hidden
 
     # If this function is called, it should always initialize KV cache scale
     # factors (or else raise an exception). Thus, handled exceptions should
@@ -585,6 +802,7 @@ class Qwen2ForCausalLM(nn.Module):
             forward_batch,
             input_embeds,
             pp_proxy_tensors=pp_proxy_tensors,
+            get_embedding=get_embedding,
         )
         aux_hidden_states = None
         if self.capture_aux_hidden_states:

@@ -68,6 +68,17 @@ _CALIBRATED_LENGTH_PRIORS: List[Tuple[int, int]] = [
 
 _MAX_MARKER_PATTERNS = 8
 _MAX_MARKER_LEN = 4
+_TR_NUM_ROWS = 49152
+_TR_DEG = 8
+
+
+def _token_recycling_enabled() -> bool:
+    return os.environ.get("BLACKWELL_NVFP4_TOKEN_RECYCLING", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def _resolve_effective_draft_cap(
@@ -579,6 +590,232 @@ def _build_anchor_cursor_triton_kernel():
     return _bw_anchor_cursor_kernel
 
 
+def _build_token_recycling_triton_kernel():
+    """Zero-sync < 2 MB GPU Token Recycling update + miss fallback kernels for vLLM.
+
+    Split into:
+      1. `_bw_token_recycling_update_kernel[(1,)]`: single-program serialized update
+         eliminating cross-CTA data races on `(keys_ptr[slot], adj_ptr[slot])`.
+      2. `_bw_token_recycling_draft_kernel[(num_reqs,)]`: parallel read-only drafting.
+
+    Both kernels use bit-exact unsigned 64-bit SplitMix64 matching CUDA
+    `spec_tree::hash_tok_slot` so `observe_target_topk` (CUDA) and Triton share
+    identical table rows.
+    """
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _bw_token_recycling_update_kernel(
+        token_ids_ptr,  # *int32 [max_num_reqs, token_ids_stride]
+        token_ids_stride,
+        idx_mapping_ptr,  # *int32 [B]
+        total_len_ptr,  # *int32 [max_num_reqs]
+        num_sampled_ptr,  # *int32 [B]
+        adj_ptr,  # *int32 [TR_ROWS, 8] (in/out)
+        keys_ptr,  # *int32 [TR_ROWS] (in/out)
+        num_reqs,  # runtime int32 B
+        TR_ROWS: tl.constexpr,
+    ):
+        # Single CTA (1,) updates sequentially across batch requests -> zero data races.
+        c_init = tl.full((), 0x243F6A8885A308D3, dtype=tl.uint64)
+        c_inc = tl.full((), 0x9E3779B97F4A7C15, dtype=tl.uint64)
+        c_mul1 = tl.full((), 0xBF58476D1CE4E5B9, dtype=tl.uint64)
+        c_mul2 = tl.full((), 0x94D049BB133111EB, dtype=tl.uint64)
+        c_rows = tl.full((), TR_ROWS, dtype=tl.uint64)
+
+        for b in range(num_reqs):
+            b64 = b.to(tl.int64)
+            req = tl.load(idx_mapping_ptr + b64).to(tl.int64)
+            seq_len = tl.load(total_len_ptr + req).to(tl.int64)
+            nsamp = tl.load(num_sampled_ptr + b64).to(tl.int64)
+            if (nsamp > 0) & (seq_len >= 2):
+                row = token_ids_ptr + req * token_ids_stride
+                up_steps = tl.minimum(nsamp, tl.minimum(seq_len - 1, 8))
+                for off in tl.static_range(8):
+                    if off < up_steps:
+                        # Iterate chronologically (oldest -> newest) so the newest
+                        # observed transition always lands at rank 0 (adj[slot, 0]).
+                        pos = seq_len - up_steps + off
+                        prev_tok = tl.load(row + (pos - 1)).to(tl.int64)
+                        next_tok = tl.load(row + pos).to(tl.int32)
+                        if prev_tok >= 0:
+                            x = prev_tok.to(tl.uint64) + c_init + c_inc
+                            x = (x ^ (x >> 30)) * c_mul1
+                            x = (x ^ (x >> 27)) * c_mul2
+                            x = x ^ (x >> 31)
+                            slot = (x % c_rows).to(tl.int64)
+                            old_key = tl.load(keys_ptr + slot).to(tl.int64)
+                            if old_key != prev_tok:
+                                tl.store(keys_ptr + slot, prev_tok.to(tl.int32))
+                                tl.store(adj_ptr + slot * 8 + 0, next_tok)
+                                tl.store(adj_ptr + slot * 8 + 1, -1)
+                                tl.store(adj_ptr + slot * 8 + 2, -1)
+                                tl.store(adj_ptr + slot * 8 + 3, -1)
+                                tl.store(adj_ptr + slot * 8 + 4, -1)
+                                tl.store(adj_ptr + slot * 8 + 5, -1)
+                                tl.store(adj_ptr + slot * 8 + 6, -1)
+                                tl.store(adj_ptr + slot * 8 + 7, -1)
+                            else:
+                                c0 = tl.load(adj_ptr + slot * 8 + 0).to(tl.int32)
+                                if c0 != next_tok:
+                                    c1 = tl.load(adj_ptr + slot * 8 + 1).to(tl.int32)
+                                    c2 = tl.load(adj_ptr + slot * 8 + 2).to(tl.int32)
+                                    c3 = tl.load(adj_ptr + slot * 8 + 3).to(tl.int32)
+                                    c4 = tl.load(adj_ptr + slot * 8 + 4).to(tl.int32)
+                                    c5 = tl.load(adj_ptr + slot * 8 + 5).to(tl.int32)
+                                    c6 = tl.load(adj_ptr + slot * 8 + 6).to(tl.int32)
+                                    # Deduplicate across all 8 degree slots (MRU move-to-front).
+                                    tl.store(adj_ptr + slot * 8 + 0, next_tok)
+                                    tl.store(adj_ptr + slot * 8 + 1, c0)
+                                    s2 = tl.where(c1 == next_tok, c2, c1)
+                                    s3 = tl.where((c1 == next_tok) | (c2 == next_tok), c3, c2)
+                                    s4 = tl.where(
+                                        (c1 == next_tok) | (c2 == next_tok) | (c3 == next_tok),
+                                        c4,
+                                        c3,
+                                    )
+                                    s5 = tl.where(
+                                        (c1 == next_tok)
+                                        | (c2 == next_tok)
+                                        | (c3 == next_tok)
+                                        | (c4 == next_tok),
+                                        c5,
+                                        c4,
+                                    )
+                                    s6 = tl.where(
+                                        (c1 == next_tok)
+                                        | (c2 == next_tok)
+                                        | (c3 == next_tok)
+                                        | (c4 == next_tok)
+                                        | (c5 == next_tok),
+                                        c6,
+                                        c5,
+                                    )
+                                    c7 = tl.load(adj_ptr + slot * 8 + 7).to(tl.int32)
+                                    s7 = tl.where(
+                                        (c1 == next_tok)
+                                        | (c2 == next_tok)
+                                        | (c3 == next_tok)
+                                        | (c4 == next_tok)
+                                        | (c5 == next_tok)
+                                        | (c6 == next_tok),
+                                        c7,
+                                        c6,
+                                    )
+                                    tl.store(adj_ptr + slot * 8 + 2, s2)
+                                    tl.store(adj_ptr + slot * 8 + 3, s3)
+                                    tl.store(adj_ptr + slot * 8 + 4, s4)
+                                    tl.store(adj_ptr + slot * 8 + 5, s5)
+                                    tl.store(adj_ptr + slot * 8 + 6, s6)
+                                    tl.store(adj_ptr + slot * 8 + 7, s7)
+
+    @triton.jit
+    def _bw_token_recycling_draft_kernel(
+        idx_mapping_ptr,  # *int32 [B]
+        total_len_ptr,  # *int32 [max_num_reqs]
+        num_sampled_ptr,  # *int32 [B]
+        last_sampled_ptr,  # *int64 [max_num_reqs]
+        drafts_ptr,  # *int64 [B, K] (in/out)
+        num_valid_ptr,  # *int32 [B] (in/out)
+        conf_ptr,  # *fp32 [B, K] (in/out)
+        adj_ptr,  # *int32 [TR_ROWS, 8] (read-only)
+        keys_ptr,  # *int32 [TR_ROWS] (read-only)
+        drafts_stride,
+        conf_stride,
+        max_draft_len,
+        ADAPTIVE: tl.constexpr,
+        TR_ROWS: tl.constexpr,
+        K: tl.constexpr,
+        K_PO2: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        req = tl.load(idx_mapping_ptr + b).to(tl.int64)
+        seq_len = tl.load(total_len_ptr + req).to(tl.int64)
+        nsamp = tl.load(num_sampled_ptr + b).to(tl.int64)
+        if (nsamp <= 0) | (seq_len < 2):
+            return
+
+        # On Stage-0 suffix + anchor/cursor miss (num_valid == 0), draft up to min(eff_cap, 8)
+        # greedy recycled transitions with decaying confidence for AdaptiveVerificationManager.
+        cur_valid = tl.load(num_valid_ptr + b).to(tl.int32)
+        eff_cap = tl.minimum(max_draft_len, tl.minimum(K, 8))
+        if (cur_valid > 0) | (eff_cap <= 0):
+            return
+
+        c_init = tl.full((), 0x243F6A8885A308D3, dtype=tl.uint64)
+        c_inc = tl.full((), 0x9E3779B97F4A7C15, dtype=tl.uint64)
+        c_mul1 = tl.full((), 0xBF58476D1CE4E5B9, dtype=tl.uint64)
+        c_mul2 = tl.full((), 0x94D049BB133111EB, dtype=tl.uint64)
+        c_rows = tl.full((), TR_ROWS, dtype=tl.uint64)
+
+        last_tok = tl.load(last_sampled_ptr + req).to(tl.int64)
+        cur = last_tok
+        written = tl.full((), 0, dtype=tl.int32)
+        alive = tl.full((), 1, dtype=tl.int32)
+        conf_val = tl.full((), 0.72, dtype=tl.float32)
+        # Track the full <=8-token seen set in registers to eliminate 2-cycles (B, C, B, C, ...)
+        # and match CUDA token_recycling_draft_linear_chain_kernel cycle termination.
+        seen0 = tl.full((), -1, dtype=tl.int64)
+        seen1 = tl.full((), -1, dtype=tl.int64)
+        seen2 = tl.full((), -1, dtype=tl.int64)
+        seen3 = tl.full((), -1, dtype=tl.int64)
+        seen4 = tl.full((), -1, dtype=tl.int64)
+        seen5 = tl.full((), -1, dtype=tl.int64)
+        seen6 = tl.full((), -1, dtype=tl.int64)
+
+        for step in tl.static_range(8):
+            if (alive == 1) & (step < eff_cap) & (cur >= 0):
+                x = cur.to(tl.uint64) + c_init + c_inc
+                x = (x ^ (x >> 30)) * c_mul1
+                x = (x ^ (x >> 27)) * c_mul2
+                x = x ^ (x >> 31)
+                slot = (x % c_rows).to(tl.int64)
+                k_stored = tl.load(keys_ptr + slot).to(tl.int64)
+                cand = tl.load(adj_ptr + slot * 8 + 0).to(tl.int64)
+                revisited = (
+                    (cand == cur)
+                    | (cand == last_tok)
+                    | (cand == seen0)
+                    | (cand == seen1)
+                    | (cand == seen2)
+                    | (cand == seen3)
+                    | (cand == seen4)
+                    | (cand == seen5)
+                    | (cand == seen6)
+                )
+                if (k_stored == cur) & (cand >= 0) & (~revisited):
+                    tl.store(drafts_ptr + b * drafts_stride + step, cand)
+                    if ADAPTIVE:
+                        tl.store(conf_ptr + b * conf_stride + step, conf_val)
+                    if step == 0:
+                        seen0 = cand
+                    elif step == 1:
+                        seen1 = cand
+                    elif step == 2:
+                        seen2 = cand
+                    elif step == 3:
+                        seen3 = cand
+                    elif step == 4:
+                        seen4 = cand
+                    elif step == 5:
+                        seen5 = cand
+                    elif step == 6:
+                        seen6 = cand
+                    cur = cand
+                    written = written + 1
+                    conf_val = conf_val * 0.78
+                else:
+                    alive = tl.full((), 0, dtype=tl.int32)
+
+        if written >= 2:
+            tl.store(num_valid_ptr + b, written)
+        elif (written == 1) & ADAPTIVE:
+            tl.store(conf_ptr + b * conf_stride + 0, tl.full((), 0.0, dtype=tl.float32))
+
+    return _bw_token_recycling_update_kernel, _bw_token_recycling_draft_kernel
+
+
 def _make_speculator_classes():
     import triton
     from vllm.v1.worker.gpu.spec_decode.suffix.config import SuffixSpeculatorConfig
@@ -598,6 +835,9 @@ def _make_speculator_classes():
     )
 
     anchor_cursor_kernel = _build_anchor_cursor_triton_kernel()
+    token_recycling_update_kernel, token_recycling_draft_kernel = (
+        _build_token_recycling_triton_kernel()
+    )
 
     class BlackwellSuffixSpeculator(SuffixSpeculator):
         """Native GPU Triton suffix speculator with calibrated priors + Phase 6 shadow/anchor/cursor."""
@@ -607,10 +847,19 @@ def _make_speculator_classes():
             _seed_calibrated_priors(self.accept_stats)
 
             self._bw_shadow_on = shadow_enabled()
+            self._bw_token_recycling_on = _token_recycling_enabled()
             self._bw_shadow_seeder: Optional[AsyncShadowSeeder] = None
             self._bw_shadow_queue = _VllmShadowQueue()
             self._bw_reset_slots: List[int] = []
             self._bw_anchor_cursor_on = False
+
+            # Layer 8 < 2 MB GPU Token Recycling table (49152 x 8 + 49152 int32 = 1.69 MB).
+            self._bw_tr_adj = torch.full(
+                (_TR_NUM_ROWS, _TR_DEG), -1, dtype=torch.int32, device=device
+            )
+            self._bw_tr_keys = torch.full(
+                (_TR_NUM_ROWS,), -1, dtype=torch.int32, device=device
+            )
 
             # Per-request GPU state for general anchor jump + cursor re-acquisition.
             n_req = self.max_num_reqs
@@ -671,7 +920,7 @@ def _make_speculator_classes():
             logger.info(
                 "[blackwell-nvfp4] Initialized BlackwellSuffixSpeculator "
                 "(K=%d, max_depth=%d, adaptive=%s, max_model_len=%d, "
-                "corpus_len=%d, shadow=%s, anchor_cursor=%s).",
+                "corpus_len=%d, shadow=%s, anchor_cursor=%s, token_recycling=%s).",
                 self.num_speculative_steps,
                 self.max_depth,
                 self.enable_adaptive_verification,
@@ -679,7 +928,23 @@ def _make_speculator_classes():
                 self.corpus_len,
                 self._bw_shadow_seeder is not None and self.has_corpus,
                 self._bw_anchor_cursor_on,
+                self._bw_token_recycling_on,
             )
+
+        def observe_target_topk(
+            self, prev_tokens: torch.Tensor, topk_next_ids: torch.Tensor
+        ) -> None:
+            """Optional hook to populate the < 2 MB Token Recycling table from target top-8 logits."""
+            if not self._bw_token_recycling_on:
+                return
+            ns = getattr(torch.ops, "blackwell_nvfp4", None)
+            if ns is not None and hasattr(ns, "token_recycling_update"):
+                ns.token_recycling_update(
+                    prev_tokens.reshape(-1).to(dtype=torch.int64, device=self.device).contiguous(),
+                    topk_next_ids.to(dtype=torch.int64, device=self.device).contiguous(),
+                    self._bw_tr_adj,
+                    self._bw_tr_keys,
+                )
 
         def reset_state(self) -> None:
             super().reset_state()
@@ -695,6 +960,8 @@ def _make_speculator_classes():
             self._bw_clast_len.zero_()
             self._bw_cmisses.zero_()
             self._bw_last_was_cur.zero_()
+            self._bw_tr_adj.fill_(-1)
+            self._bw_tr_keys.fill_(-1)
             self._bw_reset_slots.clear()
             self._bw_shadow_queue.reset(self._bw_shadow_seeder)
 
@@ -839,7 +1106,7 @@ def _make_speculator_classes():
                 is_profile=is_profile,
                 num_speculative_tokens=num_speculative_tokens,
             )
-            if dummy_run or not self._bw_anchor_cursor_on:
+            if dummy_run or (not self._bw_anchor_cursor_on and not self._bw_token_recycling_on):
                 return drafts
 
             num_reqs = int(input_batch.num_reqs)
@@ -851,54 +1118,87 @@ def _make_speculator_classes():
                 self.num_speculative_steps, num_speculative_tokens, drafts_width
             )
             k_po2 = max(1, triton.next_power_of_2(self.num_speculative_steps))
-            nb_po2 = max(1, triton.next_power_of_2(self.n_blocks))
             token_ids = self.req_states.all_token_ids.gpu
-            anchor_cursor_kernel[(num_reqs,)](
-                token_ids,
-                token_ids.stride(0),
-                input_batch.idx_mapping,
-                self.req_states.total_len.gpu,
-                self.req_states.prompt_len.gpu,
-                num_sampled,
-                last_sampled.view(-1),
-                self.scratch,
-                self.scratch.stride(0),
-                self.n_blocks,
-                self.max_model_len + 1,
-                self.drafts,
-                self.num_valid,
-                self.draft_token_confidence_probs,
-                self.last_bucket,
-                self._bw_span_start,
-                self._bw_span_len,
-                self._bw_span_miss,
-                self._bw_last_jopen,
-                self._bw_anc_start,
-                self._bw_anc_end,
-                self._bw_anc_consumed,
-                self._bw_cpos,
-                self._bw_clast_len,
-                self._bw_cmisses,
-                self._bw_last_was_cur,
-                self._bw_json_pat,
-                self._bw_json_len,
-                self._bw_num_json_pats,
-                self._bw_div_pat,
-                self._bw_div_len,
-                self._bw_num_div_pats,
-                self._bw_nl_mask,
-                self._bw_nl_mask_len,
-                self._bw_nl_pair0[0],
-                self._bw_nl_pair0[1],
-                int(self.drafts.stride(0)),
-                int(self.draft_token_confidence_probs.stride(0)),
-                eff_k,
-                ADAPTIVE=self.enable_adaptive_verification,
-                K=self.num_speculative_steps,
-                K_PO2=k_po2,
-                NB_PO2=nb_po2,
-                num_warps=4,
-            )
+            if self._bw_anchor_cursor_on:
+                nb_po2 = max(1, triton.next_power_of_2(self.n_blocks))
+                anchor_cursor_kernel[(num_reqs,)](
+                    token_ids,
+                    token_ids.stride(0),
+                    input_batch.idx_mapping,
+                    self.req_states.total_len.gpu,
+                    self.req_states.prompt_len.gpu,
+                    num_sampled,
+                    last_sampled.view(-1),
+                    self.scratch,
+                    self.scratch.stride(0),
+                    self.n_blocks,
+                    self.max_model_len + 1,
+                    self.drafts,
+                    self.num_valid,
+                    self.draft_token_confidence_probs,
+                    self.last_bucket,
+                    self._bw_span_start,
+                    self._bw_span_len,
+                    self._bw_span_miss,
+                    self._bw_last_jopen,
+                    self._bw_anc_start,
+                    self._bw_anc_end,
+                    self._bw_anc_consumed,
+                    self._bw_cpos,
+                    self._bw_clast_len,
+                    self._bw_cmisses,
+                    self._bw_last_was_cur,
+                    self._bw_json_pat,
+                    self._bw_json_len,
+                    self._bw_num_json_pats,
+                    self._bw_div_pat,
+                    self._bw_div_len,
+                    self._bw_num_div_pats,
+                    self._bw_nl_mask,
+                    self._bw_nl_mask_len,
+                    self._bw_nl_pair0[0],
+                    self._bw_nl_pair0[1],
+                    int(self.drafts.stride(0)),
+                    int(self.draft_token_confidence_probs.stride(0)),
+                    eff_k,
+                    ADAPTIVE=self.enable_adaptive_verification,
+                    K=self.num_speculative_steps,
+                    K_PO2=k_po2,
+                    NB_PO2=nb_po2,
+                    num_warps=4,
+                )
+            if self._bw_token_recycling_on:
+                token_recycling_update_kernel[(1,)](
+                    token_ids,
+                    token_ids.stride(0),
+                    input_batch.idx_mapping,
+                    self.req_states.total_len.gpu,
+                    num_sampled,
+                    self._bw_tr_adj,
+                    self._bw_tr_keys,
+                    num_reqs,
+                    TR_ROWS=_TR_NUM_ROWS,
+                    num_warps=1,
+                )
+                token_recycling_draft_kernel[(num_reqs,)](
+                    input_batch.idx_mapping,
+                    self.req_states.total_len.gpu,
+                    num_sampled,
+                    last_sampled.view(-1),
+                    self.drafts,
+                    self.num_valid,
+                    self.draft_token_confidence_probs,
+                    self._bw_tr_adj,
+                    self._bw_tr_keys,
+                    int(self.drafts.stride(0)),
+                    int(self.draft_token_confidence_probs.stride(0)),
+                    eff_k,
+                    ADAPTIVE=self.enable_adaptive_verification,
+                    TR_ROWS=_TR_NUM_ROWS,
+                    K=self.num_speculative_steps,
+                    K_PO2=k_po2,
+                    num_warps=2,
+                )
             return drafts
 
     class BlackwellSuffixSpeculatorConfig(SuffixSpeculatorConfig):

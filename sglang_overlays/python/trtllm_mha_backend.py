@@ -562,24 +562,144 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 self._get_xqa_causal_mask(_stage0_q)
         self._prims_ts = self._init_prims_ts(model_runner)
         self._sm120_nvfp4_attn_mod = None
+        self._sm120_overlay_nvfp4_attn = False
         self._sm120_nvfp4_attn_fp8_tc = (
             os.environ.get("MUSE_TURBO_SM120_NVFP4_ATTN_FP8_TC", "0") == "1"
         )
+        _nvfp4_qk_raw = os.environ.get(
+            "BLACKWELL_NVFP4_USE_NVFP4_QK",
+            os.environ.get("BLACKWELL_NVFP4_NVFP4_QK"),
+        )
+        if _nvfp4_qk_raw is None or _nvfp4_qk_raw.strip() == "":
+            self._sm120_nvfp4_attn_nvfp4_qk_override: Optional[bool] = None
+            self._sm120_nvfp4_attn_nvfp4_qk = True
+        else:
+            self._sm120_nvfp4_attn_nvfp4_qk_override = (
+                _nvfp4_qk_raw.strip().lower() not in ("0", "false", "no", "off")
+            )
+            self._sm120_nvfp4_attn_nvfp4_qk = self._sm120_nvfp4_attn_nvfp4_qk_override
         self._sm120_bf16_swa_attn = (
             os.environ.get("MUSE_TURBO_SM120_BF16_SWA_ATTN", "1") != "0"
         )
+        self._sm120_sparse_kv_enabled = (
+            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV", "0") == "1"
+        )
+        self._sm120_sparse_kv_budget_pages = int(
+            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_BUDGET_PAGES", "128")
+        )
+        self._sm120_sparse_kv_dense_first_layers = int(
+            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_DENSE_FIRST_LAYERS", "2")
+        )
+        self._sm120_sparse_kv_sink_pages = int(
+            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_SINK_PAGES", "2")
+        )
+        self._sm120_sparse_kv_recent_pages = int(
+            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_RECENT_PAGES", "16")
+        )
+        self._sm120_sparse_kv_mass_threshold = float(
+            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_MASS_THRESHOLD", "0.98")
+        )
+        self._sm120_sparse_kv_sub_page_size = int(
+            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_SUB_PAGE_SIZE", str(self.page_size))
+        )
+        self._sm120_fp8_prefill_enabled = (
+            os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "0") == "1"
+        )
+        self._sm120_fp8_prefill_min_len = int(
+            os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL_MIN_LEN", "512")
+        )
+        self._sm120_k_bounds_by_layer: dict[int, torch.Tensor] = {}
+        self._sm120_sparse_bt_buf: Optional[torch.Tensor] = None
+        self._sm120_sparse_eff_sl_buf: Optional[torch.Tensor] = None
+        self._sm120_sparse_fb_buf: Optional[torch.Tensor] = None
+        self._sm120_sparse_score_buf: Optional[torch.Tensor] = None
         if (
             self.is_xqa_impl
-            and self.is_nvfp4_kvcache
+            and (self.is_nvfp4_kvcache or self._sm120_fp8_prefill_enabled)
             and os.environ.get("MUSE_TURBO_SM120_NVFP4_ATTN", "1") != "0"
         ):
             mod = _load_sm120_nvfp4_nope_attn()
             if mod is not None and mod.warmup_nvfp4_attn(self.device):
                 self._sm120_nvfp4_attn_mod = mod
+                self._sm120_overlay_nvfp4_attn = True
+                if (
+                    self._sm120_sparse_kv_enabled
+                    and self.is_nvfp4_kvcache
+                    and config.head_dim in (128, 256)
+                ):
+                    self._init_sm120_sparse_kv_buffers(model_runner)
                 print_info_once(
                     f"TRTLLM MHA SM120 NVFP4 Global NoPE Split-KV kernel enabled "
-                    f"(fp8_tc={self._sm120_nvfp4_attn_fp8_tc}, bf16_swa={self._sm120_bf16_swa_attn})."
+                    f"(fp8_tc={self._sm120_nvfp4_attn_fp8_tc}, "
+                    f"nvfp4_qk={self._sm120_nvfp4_attn_nvfp4_qk}, "
+                    f"sparse_kv={self._sm120_sparse_kv_enabled}, "
+                    f"fp8_prefill={self._sm120_fp8_prefill_enabled}, "
+                    f"bf16_swa={self._sm120_bf16_swa_attn})."
                 )
+
+    def _init_sm120_sparse_kv_buffers(self, model_runner: ModelRunner) -> None:
+        """Pre-allocate reusable sparse Stage-1 scratch and per-layer FP8 k_bounds."""
+        mod = self._sm120_nvfp4_attn_mod
+        if mod is None:
+            return
+        config = model_runner.model_config
+        attn_tp_size = get_parallel().attn_tp_size
+        num_kv_heads = int(config.get_num_kv_heads(attn_tp_size))
+        head_dim = int(config.head_dim)
+        if num_kv_heads <= 0 or head_dim not in (128, 256):
+            return
+        max_bs = max(int(getattr(self, "_xqa_spec_dec_max_bs", 1) or 1), 1)
+        req_max_blocks = (
+            (int(self.req_to_token.shape[1]) + self.page_size - 1) // self.page_size
+            if getattr(self, "req_to_token", None) is not None
+            else 0
+        )
+        max_blocks = max(int(self.max_num_pages), req_max_blocks, 1)
+        self._sm120_sparse_bt_buf = torch.empty(
+            (max_bs, num_kv_heads, max_blocks), dtype=torch.int32, device=self.device
+        )
+        self._sm120_sparse_eff_sl_buf = torch.empty(
+            (max_bs,), dtype=torch.int32, device=self.device
+        )
+        self._sm120_sparse_fb_buf = torch.empty(
+            (max_bs,), dtype=torch.int32, device=self.device
+        )
+        self._sm120_sparse_score_buf = torch.empty(
+            (max_bs, num_kv_heads, max_blocks), dtype=torch.float32, device=self.device
+        )
+
+        pool = getattr(self, "token_to_kv_pool", None)
+        if pool is None or not hasattr(pool, "get_raw_kv_buffer"):
+            return
+        full_layer_ids = getattr(pool, "full_attention_layer_ids", None)
+        if full_layer_ids is None:
+            full_layer_ids = range(int(getattr(config, "num_hidden_layers", 0) or 0))
+        sub_page = min(
+            int(getattr(self, "_sm120_sparse_kv_sub_page_size", self.page_size)),
+            int(self.page_size),
+        )
+        if sub_page <= 0 or (self.page_size % sub_page) != 0:
+            sub_page = int(self.page_size)
+        for lid in full_layer_ids:
+            try:
+                k_fp4, _, _, _ = pool.get_raw_kv_buffer(int(lid))
+            except Exception:
+                continue
+            num_pages = (
+                int(k_fp4.shape[0])
+                if k_fp4.ndim == 4
+                else max(
+                    1, (int(k_fp4.shape[0]) + self.page_size - 1) // self.page_size
+                )
+            )
+            self._sm120_k_bounds_by_layer[int(lid)] = mod.allocate_kv_page_bounds_fp8(
+                num_pages,
+                num_kv_heads,
+                head_dim,
+                page_size=self.page_size,
+                sub_page_size=sub_page,
+                device=self.device,
+            )
 
     def _prims_ts_kv_layout_compatible(self, module: RadixAttention) -> bool:
         pool = getattr(self, "token_to_kv_pool", None)
@@ -2118,6 +2238,93 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         assert self.is_nvfp4_kvcache
         return self.kv_cache_quant_method.get_bmm_scales(layer.layer_id)
 
+    def _infer_sm120_layer_num_pages(self, layer: RadixAttention) -> Optional[int]:
+        pool = getattr(self, "token_to_kv_pool", None)
+        if pool is not None and hasattr(pool, "get_raw_kv_buffer"):
+            try:
+                k_fp4, _, _, _ = pool.get_raw_kv_buffer(layer.layer_id)
+                return (
+                    int(k_fp4.shape[0])
+                    if k_fp4.ndim == 4
+                    else max(
+                        1, (int(k_fp4.shape[0]) + self.page_size - 1) // self.page_size
+                    )
+                )
+            except Exception:
+                pass
+        if self.is_nvfp4_kvcache:
+            try:
+                kv_cache, _ = self._get_nvfp4_decode_kv_cache(layer)
+                return int(kv_cache[0].shape[0])
+            except Exception:
+                pass
+        return None
+
+    def _update_sm120_sparse_k_bounds(
+        self,
+        layer: RadixAttention,
+        k: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+        num_pages: Optional[int] = None,
+    ) -> None:
+        """Maintain physical page_id-indexed FP8 (k_min, k_max) bounds when SPARSE_KV=1."""
+        if (
+            not getattr(self, "_sm120_sparse_kv_enabled", False)
+            or self._sm120_nvfp4_attn_mod is None
+            or k is None
+            or layer.sliding_window_size >= 0
+            or layer.head_dim not in (128, 256)
+            or k.dtype != torch.bfloat16
+            or forward_batch.out_cache_loc is None
+        ):
+            return
+        bounds_map = getattr(self, "_sm120_k_bounds_by_layer", None)
+        if bounds_map is None:
+            return
+        sub_page = min(
+            int(getattr(self, "_sm120_sparse_kv_sub_page_size", self.page_size)),
+            int(self.page_size),
+        )
+        if sub_page <= 0 or (self.page_size % sub_page) != 0:
+            sub_page = int(self.page_size)
+        kb = bounds_map.get(layer.layer_id)
+        if num_pages is None:
+            if kb is not None:
+                num_pages = int(kb.shape[0])
+            else:
+                num_pages = self._infer_sm120_layer_num_pages(layer)
+                if num_pages is None:
+                    return
+        if kb is None or kb.shape[0] < num_pages:
+            if (
+                hasattr(torch, "cuda")
+                and callable(getattr(torch.cuda, "is_current_stream_capturing", None))
+                and torch.cuda.is_available()
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                raise RuntimeError(
+                    f"SM120 sparse k_bounds missing or undersized during CUDA graph capture "
+                    f"for layer {layer.layer_id} (need {num_pages} pages)."
+                )
+            kb = self._sm120_nvfp4_attn_mod.allocate_kv_page_bounds_fp8(
+                num_pages,
+                layer.tp_k_head_num,
+                layer.head_dim,
+                page_size=self.page_size,
+                sub_page_size=sub_page,
+                device=k.device,
+            )
+            bounds_map[layer.layer_id] = kb
+        k_3d = k.reshape(-1, layer.tp_k_head_num, layer.head_dim)
+        self._sm120_nvfp4_attn_mod.update_kv_page_bounds_fp8(
+            k_3d,
+            forward_batch.out_cache_loc,
+            kb,
+            page_size=self.page_size,
+            sub_page_size=sub_page,
+            reset_pages=True,
+        )
+
     def _run_fixed_q_len_decode(
         self,
         query: torch.Tensor,
@@ -2134,6 +2341,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         out: Optional[torch.Tensor] = None,
         out_dtype: Optional[torch.dtype] = None,
         mask: Optional[torch.Tensor] = None,
+        layer_id: int = -1,
     ) -> torch.Tensor:
         """Run decode, optionally sorting and splitting requests by KV length."""
 
@@ -2171,6 +2379,124 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         custom_mask_arg = self._resolve_native_custom_mask(
                             mask, group_bs, q_len_per_req
                         )
+                        _nvfp4_qk_override = getattr(
+                            self, "_sm120_nvfp4_attn_nvfp4_qk_override", None
+                        )
+                        if hasattr(
+                            self._sm120_nvfp4_attn_mod, "resolve_nvfp4_qk_enabled"
+                        ):
+                            use_nvfp4_qk = bool(
+                                self._sm120_nvfp4_attn_mod.resolve_nvfp4_qk_enabled(
+                                    int(q_len_per_req),
+                                    head_dim=int(group_query.shape[2]),
+                                    device=group_query.device,
+                                    explicit_override=_nvfp4_qk_override,
+                                )
+                            )
+                        else:
+                            use_nvfp4_qk = (
+                                bool(
+                                    getattr(self, "_sm120_nvfp4_attn_nvfp4_qk", False)
+                                )
+                                and int(q_len_per_req) >= 8
+                                and int(group_query.shape[2]) == 128
+                            )
+                        bounds_map = getattr(self, "_sm120_k_bounds_by_layer", None)
+                        k_bounds = (
+                            bounds_map.get(layer_id)
+                            if (
+                                getattr(self, "_sm120_sparse_kv_enabled", False)
+                                and bounds_map is not None
+                                and layer_id >= 0
+                            )
+                            else None
+                        )
+                        if (
+                            k_bounds is not None
+                            and hasattr(
+                                self._sm120_nvfp4_attn_mod, "nvfp4_sparse_decode_attn"
+                            )
+                        ):
+                            num_kv_heads = int(k_bounds.shape[1])
+                            max_blocks = int(group_block_tables.shape[1])
+                            bt_buf = getattr(self, "_sm120_sparse_bt_buf", None)
+                            eff_sl_buf = getattr(self, "_sm120_sparse_eff_sl_buf", None)
+                            fb_buf = getattr(self, "_sm120_sparse_fb_buf", None)
+                            score_buf = getattr(self, "_sm120_sparse_score_buf", None)
+                            if (
+                                bt_buf is not None
+                                and eff_sl_buf is not None
+                                and fb_buf is not None
+                                and score_buf is not None
+                                and bt_buf.device == group_query.device
+                                and bt_buf.shape[0] >= group_bs
+                                and bt_buf.shape[1] >= num_kv_heads
+                                and bt_buf.shape[2] >= max_blocks
+                            ):
+                                sparse_bt_arg = bt_buf[
+                                    :group_bs, :num_kv_heads, :max_blocks
+                                ]
+                                eff_sl_arg = eff_sl_buf[:group_bs]
+                                fb_arg = fb_buf[:group_bs]
+                                score_arg = score_buf[
+                                    :group_bs, :num_kv_heads, :max_blocks
+                                ]
+                            else:
+                                sparse_bt_arg = None
+                                eff_sl_arg = None
+                                fb_arg = None
+                                score_arg = None
+                            return self._sm120_nvfp4_attn_mod.nvfp4_sparse_decode_attn(
+                                group_query,
+                                kv_cache,
+                                k_bounds,
+                                group_block_tables,
+                                group_seq_lens,
+                                kv_cache_sf=kv_cache_sf,
+                                q_len_per_req=q_len_per_req,
+                                kv_layout="HND",
+                                k_budget_pages=int(
+                                    getattr(self, "_sm120_sparse_kv_budget_pages", 128)
+                                ),
+                                num_sink_pages=int(
+                                    getattr(self, "_sm120_sparse_kv_sink_pages", 2)
+                                ),
+                                num_recent_pages=int(
+                                    getattr(self, "_sm120_sparse_kv_recent_pages", 16)
+                                ),
+                                layer_idx=int(layer_id),
+                                dense_first_n_layers=int(
+                                    getattr(
+                                        self,
+                                        "_sm120_sparse_kv_dense_first_layers",
+                                        2,
+                                    )
+                                ),
+                                bmm1_scale=float(bmm1_scale),
+                                bmm2_scale=float(bmm2_scale),
+                                causal=True,
+                                mass_threshold=float(
+                                    getattr(
+                                        self,
+                                        "_sm120_sparse_kv_mass_threshold",
+                                        0.98,
+                                    )
+                                ),
+                                custom_mask=custom_mask_arg,
+                                workspace_buffer=self.workspace_buffer[
+                                    _XQA_SEMAPHORE_BYTES:
+                                ],
+                                out=group_out,
+                                use_fp8_tc=self._sm120_nvfp4_attn_fp8_tc,
+                                use_nvfp4_qk=use_nvfp4_qk,
+                                sparse_block_tables=sparse_bt_arg,
+                                eff_seq_lens=eff_sl_arg,
+                                fallback_flags=fb_arg,
+                                score_scratch=score_arg,
+                            )
+                        nvfp4_extra = (
+                            {"use_nvfp4_qk": True} if use_nvfp4_qk else {}
+                        )
                         return self._sm120_nvfp4_attn_mod.nvfp4_nope_attn(
                             group_query,
                             kv_cache,
@@ -2186,6 +2512,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                             workspace_buffer=self.workspace_buffer[_XQA_SEMAPHORE_BYTES:],
                             out=group_out,
                             use_fp8_tc=self._sm120_nvfp4_attn_fp8_tc,
+                            **nvfp4_extra,
                         )
                     # Workaround FlashInfer 0.7.7 flashinfer/jit/xqa.py bug:
                     # gen_xqa_module checks kv_cache_dtype == torch.uint8 for CACHE_ELEM_ENUM=3
@@ -2434,6 +2761,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         if layer_is_nvfp4:
             kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)
+            if save_kv_cache and k is not None:
+                self._update_sm120_sparse_k_bounds(
+                    layer, k, forward_batch, int(kv_cache[0].shape[0])
+                )
         else:
             k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
             kv_cache = self._reshape_paged_kv_cache(
@@ -2455,6 +2786,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             if self.decode_uses_native_fp4 and not self.is_xqa_impl
             else None
         )
+        sparse_kw = (
+            {"layer_id": layer.layer_id}
+            if getattr(self, "_sm120_sparse_kv_enabled", False)
+            else {}
+        )
         o = self._run_fixed_q_len_decode(
             q,
             kv_cache,
@@ -2471,6 +2807,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 else self.q_data_type
             ),
             kv_cache_sf=kv_cache_block_scales,
+            **sparse_kw,
         )
         if self.decode_uses_native_fp4 and not self.is_xqa_impl:
             o = self._finalize_nvfp4_output(o, forward_batch)
@@ -2653,7 +2990,20 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if layer_uses_native_fp4:
             kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)
             k_cache, v_cache = kv_cache
+            if save_kv_cache and k is not None:
+                self._update_sm120_sparse_k_bounds(
+                    layer, k, forward_batch, int(k_cache.shape[0])
+                )
         else:
+            if (
+                save_kv_cache
+                and k is not None
+                and self.is_nvfp4_kvcache
+                and getattr(self, "_sm120_sparse_kv_enabled", False)
+            ):
+                # Normal SM120 EXTEND does not run native FP4 prefill, yet prompt KV
+                # tokens still land in the NVFP4 pool and must populate k_bounds.
+                self._update_sm120_sparse_k_bounds(layer, k, forward_batch, None)
             k_cache_raw, v_cache_raw = self.kv_layers.read(layer.layer_id).kv()
             if not self.use_fmha_v2 or uses_decode_kernel:
                 # Decode and SM100 batch_context kernels require HND layout.
@@ -2829,6 +3179,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         if q_len_verify > 1
                         else None
                     )
+                sparse_kw = (
+                    {"layer_id": layer.layer_id}
+                    if getattr(self, "_sm120_sparse_kv_enabled", False)
+                    else {}
+                )
                 o = self._run_fixed_q_len_decode(
                     q,
                     kv_cache,
@@ -2843,39 +3198,123 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     kv_cache_sf=kv_cache_block_scales,
                     q_len_per_req=q_len_verify,
                     mask=mask,
+                    **sparse_kw,
                 )
         elif self.use_fmha_v2 and not cp_active:
-            # CP must go through cp_strategy.run_attention (per-shard
-            # masking); the plain-causal fmha_v2 call below would be wrong.
-            qkv, fmha_v2_block_tables = self._fmha_v2_paged_inputs(
-                q=q, k_cache=k_cache, v_cache=v_cache, page_table=page_table
-            )
             out = forward_batch._attn_output
-            o = flashinfer.prefill.trtllm_fmha_v2_prefill(
-                qkv,
-                input_layout="Q_PAGED_KV_HND" if kv_pool_is_hnd else "Q_PAGED_KV_NHD",
-                workspace_buffer=self.fmha_v2_workspace_buffer,
-                seq_lens=self.forward_metadata.cache_seqlens_int32,
-                max_q_len=self.forward_metadata.max_seq_len_q,
-                max_kv_len=self.max_kv_len,
-                bmm1_scale=bmm1_scale,
-                bmm2_scale=bmm2_scale,
-                batch_size=forward_batch.batch_size,
-                cum_seq_lens_q=self.forward_metadata.cu_seqlens_q,
-                cum_seq_lens_kv=self.forward_metadata.cu_seqlens_k,
-                block_tables=fmha_v2_block_tables,
-                out=None if out is None else out.view_as(q),
-                out_dtype=self.q_data_type,
-                mask_mode=(
-                    "padding"
-                    if layer.attn_type == AttentionType.ENCODER_ONLY
-                    else "causal"
-                ),
-                window_left=layer.sliding_window_size,
-                sinks=attention_sink,
-                skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
-                or 0.0,
-            )
+            k_fp8_in, v_fp8_in = k_cache, v_cache
+            if (
+                not kv_pool_is_hnd
+                and isinstance(k_cache, torch.Tensor)
+                and isinstance(v_cache, torch.Tensor)
+                and k_cache.ndim == 3
+                and v_cache.ndim == 3
+                and (k_cache.shape[0] % self.page_size) == 0
+            ):
+                k_fp8_in = k_cache.view(
+                    -1, self.page_size, layer.tp_k_head_num, layer.head_dim
+                )
+                v_fp8_in = v_cache.view(
+                    -1, self.page_size, layer.tp_v_head_num, layer.head_dim
+                )
+            seq_lens_cpu_fp8 = getattr(forward_batch, "seq_lens_cpu", None)
+            if isinstance(seq_lens_cpu_fp8, torch.Tensor):
+                seq_lens_vals_fp8 = (
+                    seq_lens_cpu_fp8.tolist()
+                    if seq_lens_cpu_fp8.device.type == "cpu"
+                    else ()
+                )
+            else:
+                seq_lens_vals_fp8 = seq_lens_cpu_fp8 if seq_lens_cpu_fp8 is not None else ()
+            max_kv_len_fp8 = max((int(x) for x in seq_lens_vals_fp8), default=0)
+            if max_kv_len_fp8 <= 0:
+                ext_q_cpu_fp8 = getattr(forward_batch, "extend_seq_lens_cpu", None)
+                ext_p_cpu_fp8 = getattr(forward_batch, "extend_prefix_lens_cpu", None)
+                if ext_q_cpu_fp8 is not None and len(ext_q_cpu_fp8) > 0:
+                    if ext_p_cpu_fp8 is not None and len(ext_p_cpu_fp8) == len(ext_q_cpu_fp8):
+                        max_kv_len_fp8 = max(
+                            (int(pre) + int(ext) for pre, ext in zip(ext_p_cpu_fp8, ext_q_cpu_fp8)),
+                            default=0,
+                        )
+                    else:
+                        max_kv_len_fp8 = max((int(ext) for ext in ext_q_cpu_fp8), default=0)
+            if (
+                getattr(self, "_sm120_fp8_prefill_enabled", False)
+                and self._sm120_nvfp4_attn_mod is not None
+                and not layer_uses_native_fp4
+                and not getattr(layer, "is_cross_attention", False)
+                and layer.attn_type != AttentionType.ENCODER_ONLY
+                and attention_sink is None
+                and float(getattr(layer, "logit_cap", 0.0) or 0.0) == 0.0
+                and max_kv_len_fp8 > 0
+                and self._sm120_nvfp4_attn_mod.can_run_fp8_prefill_attn(
+                    q,
+                    k_fp8_in,
+                    v_fp8_in,
+                    max_q_len=int(self.forward_metadata.max_seq_len_q),
+                    min_extend_len=int(
+                        getattr(self, "_sm120_fp8_prefill_min_len", 512)
+                    ),
+                    sinks=attention_sink,
+                    kv_layout="HND" if kv_pool_is_hnd else "NHD",
+                    is_paged=True,
+                )
+            ):
+                max_kv_pages_fp8 = min(
+                    int(page_table.shape[1]),
+                    max(1, (max_kv_len_fp8 + self.page_size - 1) // self.page_size),
+                )
+                bt_fp8 = (
+                    page_table[:, :max_kv_pages_fp8].contiguous()
+                    if max_kv_pages_fp8 < int(page_table.shape[1])
+                    else page_table
+                )
+                o = self._sm120_nvfp4_attn_mod.fp8_prefill_attn(
+                    q,
+                    k_fp8_in,
+                    v_fp8_in,
+                    self.forward_metadata.cu_seqlens_q,
+                    self.forward_metadata.cache_seqlens_int32,
+                    max_q_len=int(self.forward_metadata.max_seq_len_q),
+                    block_tables=bt_fp8,
+                    kv_layout="HND" if kv_pool_is_hnd else "NHD",
+                    window_left=layer.sliding_window_size,
+                    sm_scale=layer.scaling,
+                    causal=True,
+                    use_smooth_k=True,
+                    out=None if out is None else out.view_as(q),
+                )
+            else:
+                # CP must go through cp_strategy.run_attention (per-shard
+                # masking); the plain-causal fmha_v2 call below would be wrong.
+                qkv, fmha_v2_block_tables = self._fmha_v2_paged_inputs(
+                    q=q, k_cache=k_cache, v_cache=v_cache, page_table=page_table
+                )
+                o = flashinfer.prefill.trtllm_fmha_v2_prefill(
+                    qkv,
+                    input_layout="Q_PAGED_KV_HND" if kv_pool_is_hnd else "Q_PAGED_KV_NHD",
+                    workspace_buffer=self.fmha_v2_workspace_buffer,
+                    seq_lens=self.forward_metadata.cache_seqlens_int32,
+                    max_q_len=self.forward_metadata.max_seq_len_q,
+                    max_kv_len=self.max_kv_len,
+                    bmm1_scale=bmm1_scale,
+                    bmm2_scale=bmm2_scale,
+                    batch_size=forward_batch.batch_size,
+                    cum_seq_lens_q=self.forward_metadata.cu_seqlens_q,
+                    cum_seq_lens_kv=self.forward_metadata.cu_seqlens_k,
+                    block_tables=fmha_v2_block_tables,
+                    out=None if out is None else out.view_as(q),
+                    out_dtype=self.q_data_type,
+                    mask_mode=(
+                        "padding"
+                        if layer.attn_type == AttentionType.ENCODER_ONLY
+                        else "causal"
+                    ),
+                    window_left=layer.sliding_window_size,
+                    sinks=attention_sink,
+                    skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
+                    or 0.0,
+                )
         else:
 
             def _trtllm_context_attn(

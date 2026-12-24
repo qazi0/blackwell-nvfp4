@@ -2298,6 +2298,42 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
 
             warmup_t4a(layer.weight.device)
 
+        if (
+            self.quant_mode == "w4a4"
+            and layer.weight.is_cuda
+            and layer.weight.ndim == 2
+            and layer.weight.numel() > 0
+            and os.environ.get("BLACKWELL_NVFP4_CUBLASLT_PREWARM", "1")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        ):
+            ns_bw = getattr(getattr(torch, "ops", None), "blackwell_nvfp4", None)
+            if ns_bw is not None and hasattr(ns_bw, "cublaslt_nvfp4_gemm"):
+                try:
+                    from blackwell_nvfp4.integrations.sglang import (
+                        linear_hooks as _bw_lh,
+                    )
+                    from blackwell_nvfp4.ops import cublaslt_nvfp4 as _bw_clt
+
+                    if _bw_lh.is_sm120_device(layer.weight.device):
+                        w_n = int(layer.weight.shape[0])
+                        w_k = int(layer.weight.shape[1]) * 2
+                        w_sf_p = getattr(layer, "weight_scale_interleaved", None)
+                        alpha_p = getattr(layer, "alpha", None)
+                        _bw_clt.cublaslt_nvfp4_warmup(layer.weight.device)
+                        _bw_lh.prewarm_cublaslt_layer_shapes(
+                            layer.weight.device,
+                            w_n,
+                            w_k,
+                            w_fp4=layer.weight.data,
+                            w_sf_swiz=w_sf_p.data if w_sf_p is not None else None,
+                            alpha_or_wgs=alpha_p.data if alpha_p is not None else None,
+                            clt_mod=_bw_clt,
+                        )
+                except Exception:
+                    pass
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -2586,9 +2622,44 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
             )
         use_t4b = os.environ.get("MUSE_TURBO_SM120_W4A8_T4B", "0") == "1"
         use_t4c = os.environ.get("MUSE_TURBO_SM120_W4A16_T4C", "0") == "1"
-        if use_t4b or use_t4c:
-            n_part = layer.output_size_per_partition
-            k_part = layer.input_size_per_partition
+        use_a16_cublaslt = (
+            os.environ.get("BLACKWELL_NVFP4_A16_CUBLASLT_PREFILL", "1")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        n_part = layer.output_size_per_partition
+        k_part = layer.input_size_per_partition
+        a16_clt_elig = False
+        a16_clt_helpers = None
+        if (
+            use_a16_cublaslt
+            and n_part % 16 == 0
+            and k_part % 64 == 0
+            and layer.weight.is_cuda
+        ):
+            ns_bw = getattr(getattr(torch, "ops", None), "blackwell_nvfp4", None)
+            if (
+                ns_bw is not None
+                and hasattr(ns_bw, "cublaslt_nvfp4_gemm")
+                and (
+                    hasattr(ns_bw, "bf16_to_fp4_dynamic_quant")
+                    or hasattr(ns_bw, "bf16_to_fp4_quant")
+                )
+            ):
+                try:
+                    from blackwell_nvfp4.integrations.sglang import (
+                        linear_hooks as _bw_lh,
+                    )
+                    from blackwell_nvfp4.ops import cublaslt_nvfp4 as _bw_clt
+
+                    if _bw_lh.is_sm120_device(layer.weight.device):
+                        a16_clt_elig = True
+                        a16_clt_helpers = (_bw_lh, _bw_clt)
+                except Exception:
+                    a16_clt_elig = False
+
+        if use_t4b or use_t4c or a16_clt_elig:
             inc_lm = os.environ.get("MUSE_TURBO_W4A8_INCLUDE_LM_HEAD", "0") == "1"
             t4b_elig = use_t4b and n_part % 64 == 0 and k_part % 128 == 0 and (inc_lm or n_part < 100000)
             t4c_elig = use_t4c and (
@@ -2600,7 +2671,7 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                 or (n_part == 6656 and k_part == 33280)
                 or (n_part >= 100000 and k_part == 6656 and inc_lm)
             )
-            if t4b_elig or t4c_elig:
+            if t4b_elig or t4c_elig or a16_clt_elig:
                 layer._t4b_w = layer.weight.data.clone().contiguous()
                 layer._t4b_ws = layer.weight_scale.data.clone().contiguous()
                 layer._t4b_wgs = (
@@ -2608,6 +2679,21 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                     .to(torch.float32)
                     .clone()
                     .contiguous()
+                )
+            if a16_clt_elig and a16_clt_helpers is not None:
+                _bw_lh, _bw_clt = a16_clt_helpers
+                layer._a16_cublaslt_ws = _bw_lh.swizzle_nvfp4_scale_128x4(layer._t4b_ws)
+                layer._a16_cublaslt_min_m = _bw_lh._select_a16_cublaslt_min_m(n_part)
+                layer._a16_cublaslt_runner = _bw_lh.run_a16_dynamic_cublaslt_nvfp4
+                _bw_clt.cublaslt_nvfp4_warmup(layer._t4b_w.device)
+                _bw_lh.prewarm_cublaslt_layer_shapes(
+                    layer._t4b_w.device,
+                    n_part,
+                    k_part,
+                    w_fp4=layer._t4b_w,
+                    w_sf_swiz=layer._a16_cublaslt_ws,
+                    alpha_or_wgs=layer._t4b_wgs,
+                    clt_mod=_bw_clt,
                 )
             if t4b_elig:
                 from sglang.srt.models.muse_sm120_t4b import warmup_t4b
@@ -2675,8 +2761,31 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                 out = out + bias
             return out
         if hasattr(layer, "_t4b_w") and x.dtype == torch.bfloat16:
-            x_2d = x.reshape(-1, x.shape[-1])
-            m = x_2d.shape[0]
+            x_2d = x if x.ndim == 2 else x.reshape(-1, x.shape[-1])
+            m = int(x_2d.shape[0])
+            if hasattr(layer, "_a16_cublaslt_ws") and m >= layer._a16_cublaslt_min_m:
+                runner = getattr(layer, "_a16_cublaslt_runner", None)
+                if runner is None:
+                    from blackwell_nvfp4.integrations.sglang.linear_hooks import (
+                        run_a16_dynamic_cublaslt_nvfp4 as runner,
+                    )
+                    layer._a16_cublaslt_runner = runner
+
+                out = runner(
+                    x_2d,
+                    layer._t4b_w,
+                    layer._a16_cublaslt_ws,
+                    layer._t4b_wgs,
+                    min_m=layer._a16_cublaslt_min_m,
+                )
+                if out is not None:
+                    if bias is not None:
+                        out = out + bias
+                    return (
+                        out
+                        if x.ndim == 2
+                        else out.reshape(x.shape[:-1] + (layer.output_size_per_partition,))
+                    )
             if hasattr(layer, "_t4c_range"):
                 lo, hi = layer._t4c_range
                 if lo <= m <= hi:

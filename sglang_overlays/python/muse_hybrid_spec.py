@@ -58,6 +58,61 @@ from sglang.srt.speculative.muse_tree_graph_runner import (
     install_primary_k16_sync_free_plan,
 )
 
+try:
+    from blackwell_nvfp4.ops.tree import (
+        ACCEPT_MODE_MZE as _BW_ACCEPT_MODE_MZE,
+        ACCEPT_MODE_ZE as _BW_ACCEPT_MODE_ZE,
+        TREE_SCORE_DICE as _BW_TREE_SCORE_DICE,
+        TREE_SCORE_STANDARD as _BW_TREE_SCORE_STANDARD,
+        TREE_SCORE_ZE as _BW_TREE_SCORE_ZE,
+        DFlashTreeBuilder as _BWDFlashTreeBuilder,
+        resolve_adaptive_k_enabled as _bw_resolve_adaptive_k,
+        resolve_spec_mode as _bw_resolve_spec_mode,
+        resolve_ze_beta as _bw_resolve_ze_beta,
+    )
+    from blackwell_nvfp4.ops.suffix import (
+        compute_proportional_graft_cap as _bw_compute_graft_cap,
+    )
+    from blackwell_nvfp4.ops.suffix_shadow import (
+        ForcedTokenExtractor as _BWForcedTokenExtractor,
+    )
+
+    _HAS_BW_V03_SPEC = True
+except Exception:  # pragma: no cover - standalone overlay fallback
+    _HAS_BW_V03_SPEC = False
+    _BW_ACCEPT_MODE_ZE = 0
+    _BW_ACCEPT_MODE_MZE = 1
+    _BW_TREE_SCORE_STANDARD = 0
+    _BW_TREE_SCORE_ZE = 1
+    _BW_TREE_SCORE_DICE = 2
+    _BWDFlashTreeBuilder = None  # type: ignore[assignment]
+    _BWForcedTokenExtractor = None  # type: ignore[assignment]
+
+    def _bw_resolve_spec_mode() -> str:
+        raw = os.environ.get("BLACKWELL_NVFP4_SPEC_MODE", "ze").strip().lower()
+        return raw if raw in ("standard", "ze", "mze", "dice") else "ze"
+
+    def _bw_resolve_ze_beta() -> float:
+        try:
+            return float(os.environ.get("BLACKWELL_NVFP4_ZE_BETA", "0.25"))
+        except Exception:
+            return 0.25
+
+    def _bw_resolve_adaptive_k() -> bool:
+        return os.environ.get("BLACKWELL_NVFP4_ADAPTIVE_K", "1").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+
+    def _bw_compute_graft_cap(
+        match_len: int, max_graft: int = 24, alpha: float = 2.0
+    ) -> int:
+        if match_len <= 0 or max_graft <= 0:
+            return 0
+        return max(1, min(int(max_graft), int(round(float(alpha) * int(match_len)))))
+
 logger = logging.getLogger(__name__)
 
 
@@ -105,6 +160,23 @@ class MuseHybridSpecController:
         self.hybrid_graft_max = int(
             os.environ.get("MUSE_TURBO_GRAFT_MAX", str(min(24, max(12, self.tree_v // 2))))
         )
+        self.spec_mode = _bw_resolve_spec_mode()
+        self.ze_beta = _bw_resolve_ze_beta()
+        self.adaptive_k_enabled = _bw_resolve_adaptive_k()
+        self.proportional_graft = (
+            os.environ.get("MUSE_TURBO_PROPORTIONAL_GRAFT", "1") == "1"
+        )
+        self.enable_ff_grammar = (
+            os.environ.get("MUSE_TURBO_FF_GRAMMAR", "1") == "1"
+        )
+        self._graft_alpha: Dict[str, float] = {}
+        self._req_seeds: Dict[str, int] = {}
+        self._req_session_keys: Dict[str, int] = {}
+        self._req_last_out_ids: Dict[str, Any] = {}
+        self._v3_tree_builder: Optional[Any] = None
+        self._ff_extractor: Optional[Any] = None
+        self._ze_commit_warned: bool = False
+        self._scalar_eos_id, self._has_multi_eos = self._resolve_model_eos_ids(worker)
         self.tier_a_min_match = int(os.environ.get("MUSE_TURBO_TIER_A_MATCH", "4"))
         self.tier_a_min_cont = int(
             os.environ.get(
@@ -154,6 +226,15 @@ class MuseHybridSpecController:
                         self._shadow_seeder = AsyncShadowSeeder(
                             prof, max_prompt_tokens=self.suffix_max_prompt
                         )
+                        if (
+                            self.enable_ff_grammar
+                            and _BWForcedTokenExtractor is not None
+                            and getattr(prof, "tokenizer", None) is not None
+                        ):
+                            self._ff_extractor = _BWForcedTokenExtractor(
+                                tokenizer=prof.tokenizer,
+                                max_ff_tokens=min(16, max(1, self.tree_v - 1)),
+                            )
             except Exception as exc:
                 logger.warning(
                     "MuseHybridSpecController shadow seeder disabled: %s", exc
@@ -221,6 +302,43 @@ class MuseHybridSpecController:
         self._suffix_prev_mls = torch.zeros((self.max_bs,), dtype=torch.int32)
         self._suffix_anchors = torch.zeros((self.max_bs,), dtype=torch.int64)
         self._suffix_empty_prev = torch.empty((self.max_bs, 0), dtype=torch.int64)
+        # Preallocated zero-alloc buffers for draft/verify prep (Phase 0B gap elimination).
+        self._prefix_lens_gpu_i64_buf = torch.zeros(
+            (self.max_bs,), dtype=torch.int64, device=self.device
+        )
+        self._prefix_lens_cpu_i64_buf = torch.zeros(
+            (self.max_bs,), dtype=torch.int64, pin_memory=torch.cuda.is_available()
+        )
+        self._end_offset_buf_i32 = torch.zeros(
+            (self.max_bs,), dtype=torch.int32, device=self.device
+        )
+        self._end_offset_buf_i64 = torch.zeros(
+            (self.max_bs,), dtype=torch.int64, device=self.device
+        )
+        self._num_tok_non_padded_cache: Dict[Tuple[int, int], torch.Tensor] = {}
+        # Preallocated top-64 buffers for SM120a bit-exact logit_softcap_topk64_out (3-6x faster than at::topk).
+        self._ze_top64_vals_buf: Optional[torch.Tensor] = None
+        self._ze_top64_ids_i32_buf: Optional[torch.Tensor] = None
+        self._ze_top64_ids_i64_buf: Optional[torch.Tensor] = None
+        self._ze_top64_argmax_buf: Optional[torch.Tensor] = None
+        # 2-slot double-buffered zero-sync ZE/MZE commit buffers:
+        # +1 dummy sink slot absorbs invalid (-1) indices without at::nonzero syncs.
+        self._ze_predict_slot: int = 0
+        cap_ze = max(1, self.max_bs * self.tree_v)
+        self._ze_predict_pad_bufs: List[torch.Tensor] = [
+            torch.zeros((cap_ze + 1,), dtype=torch.int32, device=self.device)
+            for _ in range(2)
+        ]
+        self._ze_accept_index_i32_bufs: List[torch.Tensor] = [
+            torch.empty((cap_ze,), dtype=torch.int32, device=self.device)
+            for _ in range(2)
+        ]
+        self._ze_safe_idx_buf: torch.Tensor = torch.empty(
+            (cap_ze,), dtype=torch.int64, device=self.device
+        )
+        self._ze_src_i32_buf: torch.Tensor = torch.empty(
+            (cap_ze,), dtype=torch.int32, device=self.device
+        )
         self._step_counters = {
             "tier_e": 0,
             "tier_d": 0,
@@ -228,6 +346,9 @@ class MuseHybridSpecController:
             "tier_a": 0,
             "tier_b": 0,
             "stage1": 0,
+            "ze_accept": 0,
+            "mze_accept": 0,
+            "ff_grammar": 0,
             "fallback": 0,
         }
         self._linear_cg_hits: Dict[int, int] = {}
@@ -263,13 +384,18 @@ class MuseHybridSpecController:
         )
         logger.info(
             "MuseHybridSpecController initialized: stage0=%s suffix_backend=%s "
-            "stage1_tree=%s tier_c_k128=%s V=%d long_k16=%s@%d direct_mask=%s mega_K=%d max_bs=%d tau=%.2f spine=%.2f "
+            "stage1_tree=%s tier_c_k128=%s V=%d spec_mode=%s ze_beta=%.2f prop_graft=%s ff_grammar=%s "
+            "long_k16=%s@%d direct_mask=%s mega_K=%d max_bs=%d tau=%.2f spine=%.2f "
             "sampling_lm_head=%s draft_lm_head=%s profile=%s",
             self.stage0_suffix,
             self.suffix_lookup.backend_name if self.suffix_lookup is not None else "disabled",
             self.stage1_tree,
             self.tier_c_k128,
             self.tree_v,
+            self.spec_mode,
+            self.ze_beta,
+            self.proportional_graft,
+            self._ff_extractor is not None,
             self.long_ctx_linear_k16,
             self.long_ctx_thresh,
             self.direct_tree_mask,
@@ -293,6 +419,16 @@ class MuseHybridSpecController:
             verify_width=self.tree_v,
             device=self.device,
         )
+        if _HAS_BW_V03_SPEC and _BWDFlashTreeBuilder is not None:
+            try:
+                self._v3_tree_builder = _BWDFlashTreeBuilder(
+                    max_bs=self.max_bs,
+                    verify_width=self.tree_v,
+                    device=self.device,
+                )
+            except Exception as exc:
+                logger.warning("v0.3 DFlashTreeBuilder init skipped: %s", exc)
+                self._v3_tree_builder = None
         if not capture_decode_cuda_graph:
             return
         if not (self.stage1_tree or self.stage0_suffix):
@@ -425,13 +561,197 @@ class MuseHybridSpecController:
             self.kv_compactor = TargetKVCompactor(pool)
         return self.kv_compactor
 
+    def _native_suffix_handle(self) -> Tuple[int, Optional[Any]]:
+        if self.suffix_lookup is None or not getattr(self.suffix_lookup, "is_native", False):
+            return 0, None
+        backend = getattr(self.suffix_lookup, "_backend", None)
+        store_id = int(getattr(backend, "store_id", 0) or 0)
+        ns = getattr(torch.ops, "blackwell_nvfp4", None)
+        return store_id, ns
+
+    @staticmethod
+    def _resolve_model_eos_ids(worker) -> Tuple[int, bool]:
+        """Resolve scalar EOS token ID and whether the model defines multiple EOS IDs."""
+        eos_raw = None
+        try:
+            mc = worker.target_worker.model_runner.model_config
+            hf_cfg = getattr(mc, "hf_config", None)
+            eos_raw = getattr(hf_cfg, "eos_token_id", None)
+            if eos_raw is None:
+                eos_raw = getattr(mc, "eos_token_id", None)
+        except Exception:
+            eos_raw = None
+        if isinstance(eos_raw, int):
+            return int(eos_raw), False
+        if isinstance(eos_raw, (list, tuple, set)):
+            uniq = sorted({int(x) for x in eos_raw if isinstance(x, int)})
+            if len(uniq) == 1:
+                return uniq[0], False
+            if len(uniq) > 1:
+                return -1, True
+        return -1, False
+
+    def _sampling_supports_ze_mze(
+        self, batch: ScheduleBatch, sampling_info: Any, *, is_mze: bool
+    ) -> bool:
+        """Check whether active sampling parameters are supported by fused ZE/MZE kernels."""
+        facts = getattr(sampling_info, "facts", None)
+        if facts is not None:
+            if getattr(facts, "need_min_p", False) or getattr(facts, "need_penalties", False):
+                return False
+            if getattr(facts, "watermark", False):
+                return False
+        if is_mze and self._has_multi_eos:
+            return False
+        for req in batch.reqs:
+            sp = getattr(req, "sampling_params", None)
+            if sp is None:
+                continue
+            if float(getattr(sp, "min_p", 0.0) or 0.0) > 0.0:
+                return False
+            if float(getattr(sp, "frequency_penalty", 0.0) or 0.0) != 0.0:
+                return False
+            if float(getattr(sp, "presence_penalty", 0.0) or 0.0) != 0.0:
+                return False
+            if float(getattr(sp, "repetition_penalty", 1.0) or 1.0) != 1.0:
+                return False
+            if is_mze:
+                stop_ids = getattr(sp, "stop_token_ids", None)
+                if stop_ids:
+                    return False
+        return True
+
+    def _get_req_seed(self, req: Any) -> int:
+        rid = req.rid
+        cached = self._req_seeds.get(rid)
+        if cached is not None:
+            return cached
+        sp = getattr(req, "sampling_params", None)
+        sp_seed = getattr(sp, "seed", None) if sp is not None else None
+        if sp_seed is not None:
+            seed = int(sp_seed) & 0x7FFFFFFFFFFFFFFF
+        else:
+            # Stable deterministic seed from request ID string so all rounds of a
+            # request share the exact same Gumbel / exponential-race coupling stream.
+            h = 0x517CC1B727220A95
+            for ch in str(rid):
+                h = ((h ^ ord(ch)) * 0x100000001B3) & 0x7FFFFFFFFFFFFFFF
+            seed = h if h != 0 else 1
+        self._req_seeds[rid] = seed
+        return seed
+
+    def _maybe_bind_req_arenas(self, req: Any) -> None:
+        store_id, ns = self._native_suffix_handle()
+        if store_id <= 0 or ns is None or self.suffix_lookup is None:
+            return
+        req_key = self.suffix_lookup.get_req_key(req.rid)
+        if req_key is None:
+            return
+        sp = getattr(req, "sampling_params", None)
+        custom = getattr(sp, "custom_params", None) if sp is not None else None
+        sess_raw = getattr(req, "session_id", None)
+        if sess_raw is None and isinstance(custom, dict):
+            sess_raw = custom.get("session_id")
+        if sess_raw is not None and hasattr(ns, "suffix_store_bind_session"):
+            sess_key = (
+                int(sess_raw)
+                if isinstance(sess_raw, int)
+                else (abs(hash(str(sess_raw))) & 0x7FFFFFFFFFFFFFFF)
+            )
+            if sess_key > 0:
+                try:
+                    ns.suffix_store_bind_session(store_id, int(req_key), sess_key)
+                    self._req_session_keys[req.rid] = sess_key
+                except Exception:
+                    pass
+        ws_raw = getattr(req, "workspace_id", None)
+        if ws_raw is None and isinstance(custom, dict):
+            ws_raw = custom.get("workspace_id")
+        if ws_raw is not None and hasattr(ns, "suffix_store_bind_workspace"):
+            ws_key = (
+                int(ws_raw)
+                if isinstance(ws_raw, int)
+                else (abs(hash(str(ws_raw))) & 0x7FFFFFFFFFFFFFFF)
+            )
+            if ws_key > 0:
+                try:
+                    ns.suffix_store_bind_workspace(store_id, int(req_key), ws_key)
+                except Exception:
+                    pass
+
+    def _compute_graft_cap(self, rid: str, match_len: int, max_graft: int) -> int:
+        if not self.proportional_graft:
+            return int(max_graft)
+        store_id, ns = self._native_suffix_handle()
+        if (
+            store_id > 0
+            and ns is not None
+            and hasattr(ns, "suffix_store_graft_cap")
+            and self.suffix_lookup is not None
+        ):
+            req_key = self.suffix_lookup.get_req_key(rid)
+            if req_key is not None:
+                try:
+                    return int(
+                        ns.suffix_store_graft_cap(
+                            store_id, int(req_key), int(match_len), int(max_graft)
+                        )
+                    )
+                except Exception:
+                    pass
+        alpha = self._graft_alpha.get(rid, 2.0)
+        return _bw_compute_graft_cap(match_len, max_graft=max_graft, alpha=alpha)
+
+    def _update_fallback_graft_ema(
+        self, rid: str, prev_mode: Optional[str], prev_accept_len: int, prev_match_len: int
+    ) -> None:
+        if prev_mode != "tier_b" or prev_match_len <= 0:
+            return
+        cur = self._graft_alpha.get(rid, 2.0)
+        ratio = max(0.0, float(max(0, int(prev_accept_len) - 1)) / float(prev_match_len))
+        nxt = max(0.5, min(8.0, 0.75 * cur + 0.25 * ratio))
+        self._graft_alpha[rid] = nxt
+
+    def _extract_ff_chains(self, batch: ScheduleBatch, max_ff: int) -> List[List[int]]:
+        bs = len(batch.reqs)
+        if not self.enable_ff_grammar or self._ff_extractor is None or max_ff <= 0:
+            return [[] for _ in range(bs)]
+        chains: List[List[int]] = []
+        for req in batch.reqs:
+            grammar = getattr(req, "grammar", None)
+            if grammar is None:
+                chains.append([])
+                continue
+            try:
+                out_ids = getattr(req, "output_ids", None)
+                tail = out_ids[-4:] if out_ids else None
+                ff = self._ff_extractor.extract(
+                    grammar, prefix_tail=tail, max_ff=max_ff
+                )
+                chains.append(ff[:max_ff] if ff else [])
+            except Exception:
+                chains.append([])
+        return chains
+
     def _evict_request_state(self, rid: str) -> None:
+        sess_key = self._req_session_keys.pop(rid, None)
+        last_out = self._req_last_out_ids.pop(rid, None)
+        if sess_key is not None and last_out:
+            store_id, ns = self._native_suffix_handle()
+            if store_id > 0 and ns is not None and hasattr(ns, "suffix_store_session_append"):
+                try:
+                    t = torch.as_tensor(last_out, dtype=torch.int64, device="cpu").contiguous()
+                    ns.suffix_store_session_append(store_id, int(sess_key), t)
+                except Exception:
+                    pass
         if self._shadow_seeder is not None:
             self._shadow_seeder.cancel(rid)
         if self.suffix_lookup is not None:
             self.suffix_lookup.erase(rid)
         self._prev_staged.pop(rid, None)
         self._prefill_pending.pop(rid, None)
+        self._graft_alpha.pop(rid, None)
+        self._req_seeds.pop(rid, None)
 
     def _reap_prefill_orphans(self, active_rids: set) -> None:
         if not self._prefill_pending:
@@ -491,6 +811,7 @@ class MuseHybridSpecController:
             else:
                 self.suffix_lookup.seed_prompt(req.rid, prompt_ids)
             self._prefill_pending[req.rid] = self._lifecycle_step
+            self._maybe_bind_req_arenas(req)
             self._submit_shadow_seed(req.rid, prompt_ids)
         self._reap_prefill_orphans(cur_batch_rids)
         if bs <= self.max_bs:
@@ -569,6 +890,7 @@ class MuseHybridSpecController:
             for i, req in enumerate(batch.reqs):
                 rid = req.rid
                 rids.append(rid)
+                self._req_last_out_ids[rid] = req.output_ids
                 meta = self.suffix_lookup.ensure_native_meta(rid)
                 if not meta.prompt_seeded:
                     prompt_ids = req.origin_input_ids_unpadded
@@ -576,6 +898,7 @@ class MuseHybridSpecController:
                         self.suffix_lookup.seed_prompt_tensor(rid, prompt_ids)
                     else:
                         self.suffix_lookup.seed_prompt(rid, prompt_ids)
+                    self._maybe_bind_req_arenas(req)
                     self._submit_shadow_seed(rid, prompt_ids)
 
                 cur_out_len = len(req.output_ids)
@@ -715,8 +1038,10 @@ class MuseHybridSpecController:
                 # synchronized on_publish() before this step started.
                 prev_len = int(self._pinned_lens[slot][row_idx].item())
                 anchor_id = int(self._pinned_anchor[slot][row_idx].item())
+                self._update_fallback_graft_ema(req.rid, prev_mode, prev_len, prev_ml)
                 if req.inflight_steps > 1 and prev_len > 0:
                     inflight = self._pinned_tokens[slot][row_idx, :prev_len].tolist()
+            self._req_last_out_ids[req.rid] = req.output_ids
             rids.append(req.rid)
             prompts.append(req.origin_input_ids_unpadded)
             committed_outputs.append(req.output_ids)
@@ -750,15 +1075,45 @@ class MuseHybridSpecController:
             and cont_len >= self.tier_a_min_cont
         ) or (match_len >= 10 and cont_len >= 48)
 
+    def _get_end_offset_buf(
+        self, prefix_lens: torch.Tensor, delta: int
+    ) -> torch.Tensor:
+        bs = int(prefix_lens.shape[0])
+        if prefix_lens.dtype == torch.int32 and bs <= self.max_bs:
+            out = self._end_offset_buf_i32[:bs]
+            torch.add(prefix_lens, delta, out=out)
+            return out
+        if prefix_lens.dtype == torch.int64 and bs <= self.max_bs:
+            out = self._end_offset_buf_i64[:bs]
+            torch.add(prefix_lens, delta, out=out)
+            return out
+        return prefix_lens + delta
+
+    def _get_num_tok_non_padded(self, bs: int, width: int) -> torch.Tensor:
+        key = (int(bs), int(width))
+        cached = self._num_tok_non_padded_cache.get(key)
+        if cached is None:
+            cached = torch.full(
+                (), int(bs) * int(width), dtype=torch.int32, device=self.device
+            )
+            self._num_tok_non_padded_cache[key] = cached
+        return cached
+
     def _resolve_prefix_lens_cpu(
         self, batch: ScheduleBatch, draft_input: DFlashDraftInputV2, prefix_lens: torch.Tensor
     ) -> Tuple[torch.Tensor, int]:
         bs = len(batch.reqs)
         if batch.seq_lens_cpu is not None:
-            p = batch.seq_lens_cpu[:bs].to(torch.int64)
-            return p, int(p.sum().item())
-        p = prefix_lens[:bs].to("cpu", dtype=torch.int64)
-        return p, int(p.sum().item())
+            src = batch.seq_lens_cpu[:bs]
+            if src.dtype == torch.int64:
+                p = src
+            else:
+                p = self._prefix_lens_cpu_i64_buf[:bs]
+                p.copy_(src)
+            return p, int(sum(p.tolist()))
+        p = self._prefix_lens_cpu_i64_buf[:bs]
+        p.copy_(prefix_lens[:bs])
+        return p, int(sum(p.tolist()))
 
     def _materialize_draft_kv(
         self,
@@ -883,7 +1238,7 @@ class MuseHybridSpecController:
             req_pool_indices=batch.req_pool_indices,
             req_to_token=worker.model_runner.req_to_token_pool.req_to_token,
             start_offset=prefix_lens,
-            end_offset=prefix_lens + K,
+            end_offset=self._get_end_offset_buf(prefix_lens, K),
             batch_size=bs,
             draft_token_num=K,
             device=device,
@@ -916,7 +1271,7 @@ class MuseHybridSpecController:
         linear_runner = self.linear_graph_runners.get(K)
         verify_host_seq_lens = prefix_lens_cpu + K
         batch.seq_lens_cpu = verify_host_seq_lens
-        batch.seq_lens_sum = int(verify_host_seq_lens.sum().item())
+        batch.seq_lens_sum = int(sum(verify_host_seq_lens.tolist()))
         try:
             if linear_runner is not None:
                 linear_runner.set_replay_prefix_lens_cpu(prefix_lens_cpu)
@@ -1044,6 +1399,7 @@ class MuseHybridSpecController:
         draft_input: DFlashDraftInputV2,
         prefix_lens: torch.Tensor,
         prefix_lens_cpu: torch.Tensor,
+        prefix_lens_sum: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run the stock block_size=16 DFlash-2 draft CUDA graph and return
         (candidate_ids[bs, 15, 16], scores[bs, 15, 16, 16])."""
@@ -1113,7 +1469,7 @@ class MuseHybridSpecController:
                 req_pool_indices=batch.req_pool_indices,
                 req_to_token=worker.model_runner.req_to_token_pool.req_to_token,
                 start_offset=prefix_lens,
-                end_offset=prefix_lens + block_size,
+                end_offset=self._get_end_offset_buf(prefix_lens, block_size),
                 batch_size=bs,
                 draft_token_num=block_size,
                 device=device,
@@ -1164,12 +1520,16 @@ class MuseHybridSpecController:
                 block_size=block_size,
             )
             draft_seq_lens = draft_prefix_lens
-            draft_seq_lens_sum = int(seq_lens_cpu.sum().item())
+            draft_seq_lens_sum = int(sum(seq_lens_cpu.tolist()))
         else:
             draft_seq_lens = prefix_lens
             seq_lens_cpu.copy_(prefix_lens_cpu)
             seq_lens_cpu.add_(block_size)
-            draft_seq_lens_sum = int(seq_lens_cpu.sum().item())
+            draft_seq_lens_sum = (
+                int(prefix_lens_sum)
+                if prefix_lens_sum is not None
+                else int(sum(prefix_lens_cpu.tolist()))
+            ) + bs * block_size
 
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
@@ -1186,7 +1546,7 @@ class MuseHybridSpecController:
             spec_info=worker._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             num_token_non_padded=(
-                torch.full((), bs * block_size, dtype=torch.int32, device=device)
+                self._get_num_tok_non_padded(bs, block_size)
                 if enable_num_token_non_padded()
                 else None
             ),
@@ -1327,6 +1687,57 @@ class MuseHybridSpecController:
         self._prof_ring.clear()
         self._prof_ev_idx = 0
         self._prof_last_t = None
+
+    def _scatter_ze_predict_flat(
+        self,
+        ze_tokens_2d: torch.Tensor,
+        ze_index: torch.Tensor,
+        bs: int,
+        V: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Scatter [bs, D] ZE/MZE accepted tokens into [bs * V] int32 with zero host syncs.
+
+        Avoids boolean-mask indexing on CUDA tensors, which triggered two blocking
+        `at::nonzero` cudaStreamSynchronize calls per decode round.
+        Returns `(predict_flat[bs * V], accept_index_i32[bs, D])` backed by a 2-slot ring.
+        """
+        n_slots = int(bs) * int(V)
+        flat_n = int(ze_index.numel())
+        need_cap = max(n_slots, flat_n)
+        if int(self._ze_predict_pad_bufs[0].numel()) < need_cap + 1:
+            self._ze_predict_pad_bufs = [
+                torch.zeros((need_cap + 1,), dtype=torch.int32, device=self.device)
+                for _ in range(2)
+            ]
+        if int(self._ze_accept_index_i32_bufs[0].numel()) < flat_n:
+            self._ze_accept_index_i32_bufs = [
+                torch.empty((need_cap,), dtype=torch.int32, device=self.device)
+                for _ in range(2)
+            ]
+        if int(self._ze_safe_idx_buf.numel()) < flat_n:
+            self._ze_safe_idx_buf = torch.empty(
+                (need_cap,), dtype=torch.int64, device=self.device
+            )
+            self._ze_src_i32_buf = torch.empty(
+                (need_cap,), dtype=torch.int32, device=self.device
+            )
+
+        slot = self._ze_predict_slot
+        self._ze_predict_slot ^= 1
+        predict_pad = self._ze_predict_pad_bufs[slot][: n_slots + 1]
+        predict_pad.zero_()
+        idx_i32 = self._ze_accept_index_i32_bufs[slot][:flat_n].view_as(ze_index)
+        if flat_n > 0:
+            ze_idx_flat = ze_index.reshape(-1)
+            idx_i32.reshape(-1).copy_(ze_idx_flat)
+            safe_idx = self._ze_safe_idx_buf[:flat_n]
+            safe_idx.copy_(ze_idx_flat)
+            invalid_mask = (safe_idx < 0) | (safe_idx >= n_slots)
+            safe_idx.masked_fill_(invalid_mask, n_slots)
+            src_i32 = self._ze_src_i32_buf[:flat_n]
+            src_i32.copy_(ze_tokens_2d.reshape(-1))
+            predict_pad.scatter_(0, safe_idx, src_i32)
+        return predict_pad[:n_slots], idx_i32
 
     def try_hybrid_decode(
         self,
@@ -1492,7 +1903,7 @@ class MuseHybridSpecController:
             not all_tier_a
             and self.long_ctx_linear_k16
             and bs == 1
-            and int(prefix_lens_cpu[0].item()) >= self.long_ctx_thresh
+            and int(prefix_lens_sum) >= self.long_ctx_thresh
         ):
             self._step_counters["fallback"] += 1
             return None
@@ -1530,6 +1941,7 @@ class MuseHybridSpecController:
                 draft_input=draft_input,
                 prefix_lens=prefix_lens,
                 prefix_lens_cpu=prefix_lens_cpu,
+                prefix_lens_sum=prefix_lens_sum,
             )
             suffix_chains = []
             modes = []
@@ -1541,7 +1953,10 @@ class MuseHybridSpecController:
                     and match_lens[i] >= 3
                     and len(conts[i]) >= 1
                 ):
-                    graft = conts[i][:active_graft_max]
+                    cap_i = self._compute_graft_cap(
+                        batch.reqs[i].rid, match_lens[i], active_graft_max
+                    )
+                    graft = conts[i][:cap_i]
                     if isinstance(graft, torch.Tensor):
                         graft = graft.tolist()
                     suffix_chains.append(graft)
@@ -1566,20 +1981,52 @@ class MuseHybridSpecController:
                 self._linear_eager_hits,
             )
 
-        # Step 4: Per-row calibration temperature and greedy spine threshold.
+        # Step 4: Per-row calibration temperature, grammar forced-token chains, and ZE/MZE params.
         if prof_evs is not None:
             prof_evs[1].record()
         taus: List[float] = []
         spine_thresholds: List[float] = []
+        row_temps: List[float] = []
+        row_top_ks: List[int] = []
+        row_top_ps: List[float] = []
+        row_seeds: List[int] = []
         all_greedy = bool(batch.sampling_info.facts.all_greedy)
         for req in batch.reqs:
-            temp = float(req.sampling_params.temperature)
+            sp = req.sampling_params
+            temp = float(sp.temperature)
+            row_temps.append(0.0 if all_greedy else temp)
+            row_top_ks.append(int(getattr(sp, "top_k", 0) or 0))
+            row_top_ps.append(float(getattr(sp, "top_p", 1.0) or 1.0))
+            row_seeds.append(self._get_req_seed(req))
             if all_greedy or temp <= 1e-5:
                 taus.append(self.greedy_tau)
                 spine_thresholds.append(self.spine_thresh)
             else:
                 taus.append(max(0.75, temp))
                 spine_thresholds.append(0.0)
+
+        ff_chains = (
+            self._extract_ff_chains(batch, max_ff=min(16, max(1, V - 1)))
+            if not all_tier_a
+            else [[] for _ in range(bs)]
+        )
+        any_ff = any(len(c) > 0 for c in ff_chains)
+        if any_ff:
+            self._step_counters["ff_grammar"] += 1
+            max_ff_len = max(len(c) for c in ff_chains)
+            max_tree_depth = min(V, max(max_tree_depth, max_ff_len + 1))
+
+        use_ze_mode = (
+            not all_greedy
+            and self.spec_mode in ("ze", "mze", "dice")
+            and self._v3_tree_builder is not None
+            and self._sampling_supports_ze_mze(
+                batch, batch.sampling_info, is_mze=(self.spec_mode == "mze")
+            )
+        )
+        use_v3_tree = (
+            self._v3_tree_builder is not None and (use_ze_mode or any_ff)
+        )
 
         use_direct_mask = (
             self.direct_tree_mask
@@ -1591,24 +2038,61 @@ class MuseHybridSpecController:
         prefix_lens_cpu_list = prefix_lens_cpu.tolist()
 
         # Step 5: Build V-node prefix tree on GPU in ~20 us (skip flat bool mask when direct-packing).
-        (
-            verify_input_ids,
-            verify_positions,
-            retrieve_index,
-            retrieve_next_token,
-            retrieve_next_sibling,
-            custom_mask,
-        ) = active_builder.build(
-            anchor_ids=draft_input.bonus_tokens[:bs],
-            prefix_lens=prefix_lens,
-            prefix_lens_cpu=prefix_lens_cpu_list,
-            candidate_ids=candidate_ids,
-            scores=scores,
-            suffix_chains=suffix_chains,
-            taus=taus,
-            spine_thresholds=spine_thresholds,
-            expand_mask=not use_direct_mask,
-        )
+        if use_v3_tree:
+            step_builder = self._v3_tree_builder
+            if not use_ze_mode or self.spec_mode == "mze":
+                tree_score_mode = _BW_TREE_SCORE_STANDARD
+            elif self.spec_mode == "dice":
+                tree_score_mode = _BW_TREE_SCORE_DICE
+            else:
+                tree_score_mode = _BW_TREE_SCORE_ZE
+            (
+                verify_input_ids,
+                verify_positions,
+                retrieve_index,
+                retrieve_next_token,
+                retrieve_next_sibling,
+                custom_mask,
+            ) = step_builder.build_v3(
+                anchor_ids=draft_input.bonus_tokens[:bs],
+                prefix_lens=prefix_lens,
+                prefix_lens_cpu=prefix_lens_cpu_list,
+                candidate_ids=candidate_ids,
+                scores=scores,
+                suffix_chains=suffix_chains,
+                taus=taus,
+                spine_thresholds=spine_thresholds,
+                ff_chains=ff_chains if any_ff else None,
+                seeds=row_seeds if use_ze_mode else None,
+                temperatures=row_temps if use_ze_mode else None,
+                ze_betas=(
+                    ([1.0] * bs if self.spec_mode == "dice" else [self.ze_beta] * bs)
+                    if use_ze_mode
+                    else None
+                ),
+                score_mode=tree_score_mode,
+                expand_mask=not use_direct_mask,
+            )
+            active_builder = step_builder
+        else:
+            (
+                verify_input_ids,
+                verify_positions,
+                retrieve_index,
+                retrieve_next_token,
+                retrieve_next_sibling,
+                custom_mask,
+            ) = active_builder.build(
+                anchor_ids=draft_input.bonus_tokens[:bs],
+                prefix_lens=prefix_lens,
+                prefix_lens_cpu=prefix_lens_cpu_list,
+                candidate_ids=candidate_ids,
+                scores=scores,
+                suffix_chains=suffix_chains,
+                taus=taus,
+                spine_thresholds=spine_thresholds,
+                expand_mask=not use_direct_mask,
+            )
 
         # Step 6: Allocate V verify KV slots and run unified V CUDA graph!
         if prof_evs is not None:
@@ -1617,7 +2101,7 @@ class MuseHybridSpecController:
             req_pool_indices=batch.req_pool_indices,
             req_to_token=worker.model_runner.req_to_token_pool.req_to_token,
             start_offset=prefix_lens,
-            end_offset=prefix_lens + V,
+            end_offset=self._get_end_offset_buf(prefix_lens, V),
             batch_size=bs,
             draft_token_num=V,
             device=self.device,
@@ -1649,7 +2133,8 @@ class MuseHybridSpecController:
         )
         direct_ctx = None
         if use_direct_mask:
-            p_gpu_i64 = prefix_lens[:bs].to(torch.int64)
+            p_gpu_i64 = self._prefix_lens_gpu_i64_buf[:bs]
+            p_gpu_i64.copy_(prefix_lens[:bs])
             eagle_verify_input.attach_direct_mask(
                 runner=active_runner,
                 builder=active_builder,
@@ -1723,16 +2208,128 @@ class MuseHybridSpecController:
             host_tree=None,
             barrier=worker.target_worker.sampling_barrier,
         )
-        accept = accept_draft_tree(
-            batch,
-            logits,
-            sampling_info,
-            watermark=False,
-            verify_input=eagle_verify_input,
-            logits_output=logits_output,
-            speculative_runtime_hooks=STOCK_SPECULATIVE_RUNTIME_HOOKS,
-        )
-        accept = verify.commit(accept, logits_output=logits_output)
+        ze_accepted = False
+        if (
+            use_ze_mode
+            and self._v3_tree_builder is not None
+            and self._sampling_supports_ze_mze(
+                batch, sampling_info, is_mze=(self.spec_mode == "mze")
+            )
+        ):
+            try:
+                from sglang.srt.sampling.verify_accept import TreeAccept
+
+                accept_mode = (
+                    _BW_ACCEPT_MODE_MZE
+                    if self.spec_mode == "mze"
+                    else _BW_ACCEPT_MODE_ZE
+                )
+                ze_topk_vals = None
+                ze_topk_ids = None
+                ze_logits_arg = logits
+                logits_2d = logits.view(bs * V, -1)
+                vocab_n = int(logits_2d.shape[-1])
+                bw_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+                if (
+                    logits_2d.is_cuda
+                    and logits_2d.dtype == torch.bfloat16
+                    and vocab_n >= 64
+                    and all(1 <= k <= 64 for k in row_top_ks)
+                    and bw_ns is not None
+                    and hasattr(bw_ns, "logit_softcap_topk64_out")
+                ):
+                    m_rows = bs * V
+                    if (
+                        self._ze_top64_vals_buf is None
+                        or int(self._ze_top64_vals_buf.shape[0]) < m_rows
+                    ):
+                        cap_rows = max(m_rows, self.max_bs * V)
+                        self._ze_top64_vals_buf = torch.empty(
+                            (cap_rows, 64), dtype=torch.float32, device=self.device
+                        )
+                        self._ze_top64_ids_i32_buf = torch.empty(
+                            (cap_rows, 64), dtype=torch.int32, device=self.device
+                        )
+                        self._ze_top64_ids_i64_buf = torch.empty(
+                            (cap_rows, 64), dtype=torch.int64, device=self.device
+                        )
+                        self._ze_top64_argmax_buf = torch.empty(
+                            (cap_rows,), dtype=torch.int32, device=self.device
+                        )
+                    tv = self._ze_top64_vals_buf[:m_rows]
+                    ti32 = self._ze_top64_ids_i32_buf[:m_rows]
+                    ti64 = self._ze_top64_ids_i64_buf[:m_rows]
+                    am = self._ze_top64_argmax_buf[:m_rows]
+                    bw_ns.logit_softcap_topk64_out(
+                        logits_2d if logits_2d.is_contiguous() else logits_2d.contiguous(),
+                        0.0,
+                        1.0,
+                        tv,
+                        ti32,
+                        am,
+                    )
+                    ti64.copy_(ti32)
+                    ze_topk_vals = tv.view(bs, V, 64)
+                    ze_topk_ids = ti64.view(bs, V, 64)
+                    ze_logits_arg = None
+                ze_tokens_2d, ze_index, ze_lens, _ = (
+                    self._v3_tree_builder.accept_tree_ze_mze(
+                        bs=bs,
+                        seeds=row_seeds,
+                        temperatures=row_temps,
+                        top_ks=row_top_ks,
+                        top_ps=row_top_ps,
+                        logits=ze_logits_arg,
+                        topk_vals=ze_topk_vals,
+                        topk_ids=ze_topk_ids,
+                        max_depth=max_tree_depth,
+                        eos_token_id=self._scalar_eos_id,
+                        accept_mode=accept_mode,
+                    )
+                )
+                predict_flat, ze_index_i32 = self._scatter_ze_predict_flat(
+                    ze_tokens_2d=ze_tokens_2d,
+                    ze_index=ze_index,
+                    bs=bs,
+                    V=V,
+                )
+                accept = verify.commit(
+                    TreeAccept(
+                        tokens=predict_flat,
+                        accept_lens=(
+                            ze_lens
+                            if ze_lens.dtype == torch.int32
+                            else ze_lens.to(torch.int32)
+                        ),
+                        accept_index=ze_index_i32,
+                    ),
+                    logits_output=logits_output,
+                )
+                ze_accepted = True
+                if accept_mode == _BW_ACCEPT_MODE_MZE:
+                    self._step_counters["mze_accept"] += 1
+                else:
+                    self._step_counters["ze_accept"] += 1
+            except Exception as exc:
+                if not self._ze_commit_warned:
+                    logger.warning(
+                        "ZE/MZE tree accept fell back to stock accept_draft_tree: %s",
+                        exc,
+                    )
+                    self._ze_commit_warned = True
+                ze_accepted = False
+
+        if not ze_accepted:
+            accept = accept_draft_tree(
+                batch,
+                logits,
+                sampling_info,
+                watermark=False,
+                verify_input=eagle_verify_input,
+                logits_output=logits_output,
+                speculative_runtime_hooks=STOCK_SPECULATIVE_RUNTIME_HOOKS,
+            )
+            accept = verify.commit(accept, logits_output=logits_output)
         predict, accept_lens, accept_index = (
             accept.tokens,
             accept.accept_lens,
@@ -1788,7 +2385,7 @@ class MuseHybridSpecController:
             self._prof_ring.append(
                 (
                     modes[0] if modes else "unknown",
-                    int(prefix_lens_cpu[0].item()),
+                    int(prefix_lens_cpu.tolist()[0]),
                     wall_round_ms,
                     wall_in_ms,
                     suf_ms,

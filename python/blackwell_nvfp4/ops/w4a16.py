@@ -110,6 +110,27 @@ def _register_v3_raw_fakes() -> None:
         ) -> None:
             return None
 
+    if hasattr(ns, "w4a16_gemm_postnorm_res_rmsnorm_fp4_quant"):
+
+        @torch.library.register_fake("blackwell_nvfp4::w4a16_gemm_postnorm_res_rmsnorm_fp4_quant")
+        def _fake_w4a16_gemm_postnorm_res_rmsnorm_fp4_quant(
+            x: torch.Tensor,
+            w_fp4: torch.Tensor,
+            w_sf: torch.Tensor,
+            w_global_scale: torch.Tensor,
+            post_attn_norm_w: torch.Tensor,
+            residual: torch.Tensor,
+            post_attn_eps: float,
+            ffn_pre_norm_w: torch.Tensor,
+            ffn_pre_eps: float,
+            ffn_scale_inv: torch.Tensor,
+            partials: torch.Tensor,
+            residual_out: torch.Tensor,
+            out_fp4: torch.Tensor,
+            out_sf: torch.Tensor,
+        ) -> None:
+            return None
+
 
 _register_v3_raw_fakes()
 
@@ -406,3 +427,120 @@ def can_run_w4a16_gate_up_swiglu(
     k = int(x.shape[1])
     n = int(w_fp4.shape[0])
     return (k % 256) == 0 and (n % 128) == 0
+
+
+@torch.library.custom_op(
+    "blackwell_nvfp4::w4a16_linear_postnorm_res_rmsnorm_fp4_quant",
+    mutates_args=(),
+)
+def _w4a16_linear_postnorm_res_rmsnorm_fp4_quant_op(
+    x: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_sf: torch.Tensor,
+    w_global_scale: torch.Tensor,
+    post_attn_norm_w: torch.Tensor,
+    residual: torch.Tensor,
+    post_attn_eps: float,
+    ffn_pre_norm_w: torch.Tensor,
+    ffn_pre_eps: float,
+    ffn_scale_inv: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m = int(x.shape[0])
+    n = int(w_fp4.shape[0])
+    x_c = x if x.is_contiguous() else x.contiguous()
+    res_c = residual if residual.is_contiguous() else residual.contiguous()
+    partials = _get_w4a16_partials(x_c.device, m, n)
+    residual_out = torch.empty_like(res_c)
+    out_fp4 = torch.empty((m, n // 2), dtype=torch.uint8, device=x_c.device)
+    out_sf = torch.zeros((128, n // 16), dtype=torch.uint8, device=x_c.device)
+    torch.ops.blackwell_nvfp4.w4a16_gemm_postnorm_res_rmsnorm_fp4_quant(
+        x_c,
+        w_fp4,
+        w_sf,
+        w_global_scale,
+        post_attn_norm_w,
+        res_c,
+        float(post_attn_eps),
+        ffn_pre_norm_w,
+        float(ffn_pre_eps),
+        ffn_scale_inv,
+        partials,
+        residual_out,
+        out_fp4,
+        out_sf,
+    )
+    return residual_out, out_fp4, out_sf
+
+
+@_w4a16_linear_postnorm_res_rmsnorm_fp4_quant_op.register_fake
+def _fake_w4a16_linear_postnorm_res_rmsnorm_fp4_quant(
+    x: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_sf: torch.Tensor,
+    w_global_scale: torch.Tensor,
+    post_attn_norm_w: torch.Tensor,
+    residual: torch.Tensor,
+    post_attn_eps: float,
+    ffn_pre_norm_w: torch.Tensor,
+    ffn_pre_eps: float,
+    ffn_scale_inv: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m = x.shape[0]
+    n = w_fp4.shape[0]
+    return (
+        residual.new_empty((m, n), dtype=torch.bfloat16),
+        x.new_empty((m, n // 2), dtype=torch.uint8),
+        x.new_empty((128, n // 16), dtype=torch.uint8),
+    )
+
+
+def w4a16_linear_postnorm_res_rmsnorm_fp4_quant(
+    x: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_sf: torch.Tensor,
+    w_global_scale: torch.Tensor,
+    post_attn_norm_w: torch.Tensor,
+    residual: torch.Tensor,
+    post_attn_eps: float,
+    ffn_pre_norm_w: torch.Tensor,
+    ffn_pre_eps: float,
+    ffn_scale_inv: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run Attention-Bridge fused W4A16 GEMM + Post-Attn RMSNorm + Residual + FFN Pre-RMSNorm + NVFP4 Quant.
+
+    Returns `(residual_out, out_fp4, out_sf)` where `(out_fp4, out_sf)` is
+    128x4 swizzled NVFP4 ready for `fused_gate_up_swiglu_fp4` / `w4a4_mlp_postnorm_from_fp4_fused_c`.
+    """
+    return torch.ops.blackwell_nvfp4.w4a16_linear_postnorm_res_rmsnorm_fp4_quant(
+        x,
+        w_fp4,
+        w_sf,
+        w_global_scale,
+        post_attn_norm_w,
+        residual,
+        float(post_attn_eps),
+        ffn_pre_norm_w,
+        float(ffn_pre_eps),
+        ffn_scale_inv,
+    )
+
+
+def can_run_w4a16_postnorm_res_rmsnorm_fp4_quant(
+    x: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_sf: torch.Tensor,
+    residual: torch.Tensor,
+    ffn_pre_norm_w: torch.Tensor,
+    *,
+    max_m: Optional[int] = None,
+) -> bool:
+    """Validate eligibility for Attention-Bridge fused o_proj + Post-Attn Norm + Res + FFN Pre-Norm + FP4 Quant."""
+    if not can_run_w4a16_postnorm_res(x, w_fp4, w_sf, residual, max_m=max_m):
+        return False
+    n = int(w_fp4.shape[0])
+    return (
+        isinstance(ffn_pre_norm_w, torch.Tensor)
+        and ffn_pre_norm_w.is_cuda
+        and ffn_pre_norm_w.dtype == torch.bfloat16
+        and ffn_pre_norm_w.shape == (n,)
+    )
