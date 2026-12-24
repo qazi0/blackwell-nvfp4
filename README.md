@@ -11,16 +11,19 @@ MoE layers delegate to FlashInfer `b12x` / `sm12x_nvfp4`, which already reach `7
 Requires an `sm_120a` Blackwell GPU (`TP=1`), PyTorch `>= 2.10`, and CUDA `>= 12.8` (`>= 13.1` enables native PTX 9.1 `cvt.rn.bf16x2.e2m1x2`; earlier CUDA builds fall back to FP16 automatically).
 
 ```bash
-# Option A: Pull the prebuilt v0.2.0 Docker image (SGLang + wheel + Muse-Glimmer-1.5 stack)
-docker pull ghcr.io/qazi0/blackwell-nvfp4:0.2.0
-
-# Option B: Install the prebuilt cp311-abi3 wheel from GitHub Releases (zero SGLang/TVM-FFI build deps)
-pip install --no-deps https://github.com/qazi0/blackwell-nvfp4/releases/download/v0.2.0/blackwell_nvfp4-0.2.0-cp311-abi3-linux_x86_64.whl
-blackwell-nvfp4 check
-
-# Option C: Build the wheel from source
+# Option A: Build and install the standalone cp311-abi3 wheel from source (sm_120a, zero runtime JIT)
 pip wheel --no-build-isolation --no-deps -w dist .
 pip install --no-deps dist/blackwell_nvfp4-*.whl
+blackwell-nvfp4 check
+
+# Option B: Launch the full Muse-Glimmer-1.5 stack using the base SGLang container + built wheel
+docker pull ghcr.io/qazi0/blackwell-nvfp4:0.2.0
+./scripts/serve.sh start \
+  --preset muse-turbo \
+  --wheel dist/blackwell_nvfp4-*.whl \
+  --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --draft-model meta-models/Muse-Glimmer-1.5-30B-NVFP4-Assistant \
+  --gpu 0 --port 8000
 ```
 
 Run directly with Stock SGLang, Stock vLLM, or the full `Muse-Glimmer-1.5` stack:
@@ -81,15 +84,29 @@ python3 scripts/render_hero_chart.py
 | `Qwen3-32B-NVFP4` `124K` NVFP4 KV & SGLang/vLLM (Zero Overlays) | `124K`: `26.6` (BF16) / `35.9` (FP8) / `42.9` (XQA); vLLM `60.03` / SGLang `64.00` | **`47.41`** (`124K`, `2.90x` KV); vLLM **`66.11`** (`-29.4%` TTFT); SGLang **`66.93`** (`88.08` `NGRAM`) | **`+78.0%`** BF16, **`+10.5%`** XQA, **`+10.1%`** vLLM, **`+37.8%`** `NGRAM` edits |
 | `cascade3-fp8-shardio` + `dflash2` (FP8 MoE, zero overlays) | `189.71` `t0` / `203.97` `diffs` / `861.64` `batch_c16` (Stock) | **`197.47`** / **`216.24`** / **`878.27`** (`4/4` beat Stock) | **`+4.1%`** `t0`, **`+6.0%`** `diffs`, **`+1.9%`** `batch_c16` (`0` warnings) |
 
-## Speedup Breakdown
+## How It Works And Fused Kernel Architecture
 
-![blackwell-nvfp4 Decode Step Dataflow](assets/architecture_pipeline.png)
+![blackwell-nvfp4 Fused Kernel And Speculative Architecture](assets/architecture_pipeline.png)
 
-Three independent layers accelerate different bottlenecks on single-GPU Blackwell serving:
+Five independent optimization layers eliminate memory-bandwidth, prefill-launch, KV-capacity, and host-scheduling bottlenecks on single-GPU Blackwell (`sm_120a`) serving:
 
-1. **Custom Blackwell NVFP4 Matrix Kernels (`W4A4 / W4A8 / W4A16`):** Single-stream and small-batch decoding (`M = 1` to `128`) is memory-bandwidth bound. Hand-tuned SM120a PTX kernels fuse RMSNorm, SwiGLU, and residual adds to reach `93%` to `98.6%` of physical GDDR7 peak bandwidth (`1.18x` to `1.80x` faster than CuTe-DSL and CUTLASS). This speeds up every token: fresh generation, speculative verification, and batched serving.
-2. **NVFP4 Compressed KV Attention (`PTX 9.1`):** Long coding sessions run out of VRAM and stall reading BF16 KV cache. Compressing global KV layers to 4-bit NVFP4 with exact on-the-fly BF16 dequantization (`head_dim = 128` or `256`, `GQA 1` to `16`) fits `3.2x` to `3.56x` more context in VRAM (fitting full `1M` context on 96 GB) and accelerates `124K` to `128K` decode by `+31.6%` to `+74.4%` over BF16 (`+5.8%` to `+8.3%` over FlashInfer XQA).
-3. **Prompt-Copy + DFlash-2 Speculation (Up To 256K-Token Prompts):** Coding agents spend most output tokens editing or rewriting code already present in the prompt. Lifting Stock SGLang's 1,024-token matching window to 256K prompt tokens and fusing exact prompt copying with DFlash-2 draft proposals yields `2.0x` to `3.3x` faster code edits and full-file rewrites on `Muse-Glimmer-1.5`, or runs standalone with zero draft model on dense Qwen and Gemma models (`10x` to `21x` vs autoregressive, `+33%` to `+51%` vs stock vLLM suffix).
+1. **Cold Prefill Fusion (`99.86%` GPU Busy On `29K` Cold Prefill):**
+   - **Zero-Alloc NVFP4 Embedding (`nvfp4_embedding_gather`):** PTX 9.1 on-the-fly E2M1 gather runs in `0.229 ms` instead of dequantizing the full `4.4 GB` vocabulary table (`300 ms`).
+   - **Deterministic FP8 Prefill Attention (`sm120_fp8_prefill_attn`):** 3-CTA/SM FP8 tensor-core prefill attention dispatches across all `52/52` SWA and Global layers (`243.96 ms` at `29K`, `0` FlashInfer calls) with zero-atomic 2-stage KV quantization statistics.
+   - **Native `cuBLASLt` NVFP4 Prefill + Inter-Layer Fusion:** `cublaslt_nvfp4_gemm` reaches `1,448.0 TFLOPS` with `74` boot-time autotuned entries (`0` live stalls). Arbitrary-`M` `fused_add_rmsnorm_fp4_quant` (`7.57x`), `fused_postnorm_add_rmsnorm_dyn_fp4_quant`, `fused_sigmoid_mul_dyn_fp4_quant`, and `swiglu_to_nvfp4_swizzled` eliminate intermediate BF16 activation round-trips between every transformer layer, cutting `29K` cold TTFT by `-46.7%` (`2.8845 s -> 1.5370 s`).
+2. **GDDR7-Saturated Decode And Multi-Format Matrix Kernels (`W4A4 / W4A8 / W4A16 / FP8 / INT8`):**
+   - Small-batch decode (`M = 1..128`) is memory-bandwidth bound. Hand-tuned SM120a Swap-AB PTX kernels fuse `RMSNorm -> FP4 quant`, `gate_up + SwiGLU + FP4 quant` (`T4A`), `down_proj + PostNorm + Residual`, and `o_proj + PostNorm + Residual` (`T4C`) with `128 MB` L2 persistence and PTX 9.1 PDL (`griddepcontrol`), reaching `93%` to `98.6%` of physical GDDR7 peak bandwidth (`1,422 - 1,484 GB/s`, `1.18x` to `1.80x` faster than CuTe-DSL and CUTLASS).
+   - Wave-exact Split-K FP8 and INT8 Swap-AB kernels extend decode acceleration to FP8/INT8 models (`4/4` wins vs Stock SGLang on `cascade3-fp8` including `batch_c16`).
+   - Bit-exact zero-`tanhf` `logit_softcap_topk64` (`7.40x`, `223 us` vs `1.65 ms`) extracts top-64 logits before applying softcap, and `cascade_shared_prefix_attn` (`2.59x` at `B=45`) fuses shared system-prompt KV reads.
+3. **Long-Context NVFP4 Split-KV Attention (`Kernel 3B` + `PTX 9.1`):**
+   - Compresses global KV cache layers to 4-bit NVFP4 with exact on-the-fly BF16 register dequantization (`head_dim in {128, 256}`, `GQA 1..16`, RoPE and NoPE) while keeping sliding-window layers in BF16.
+   - `Kernel 3B` NVFP4 QK scoring cuts live `233K` attention time by `-33.6%`, fits `3.2x` to `3.56x` more context in VRAM (`1M` context on `96 GB`), and accelerates `124K` to `128K` decode by `+25.8%` to `+78.0%` over BF16 (`3/3` NIAH across Muse, Qwen3-32B, and Qwen3.8-27B).
+4. **Zero-Bubble Tree Verification And Speculative Sampling (`ZE` / `MZE` / `GDN`):**
+   - Direct GPU tree-mask verification (`direct_tree_mask=True`) cuts per-round host prep by `10.8x` (`0.864 -> 0.080 ms`, `host_bubble = 0.208 ms`).
+   - CUDA 13.4+ `cudaGraphConditionalNode` (`While` / `Switch`, `17.04 us/round`) and the C++20 `step_controller` remove Python loop stalls.
+   - Lossless Zero Entropy (`ZE`, `beta=0.25`) and opt-in Monotone Zero Entropy (`MZE`, `arXiv:2612.25280`) lift stochastic (`T=1.0`) decode by `+28.5%` to `+49.3%` (`4/4` EOS), while snapshot-free `gdn_tree_verify` supports hybrid linear-attention models inside CUDA graphs.
+5. **3-Tier `AgSpec` Escaped-View 256K Suffix Arenas + GPU `TokenRecyclingTable`:**
+   - Lifts Stock SGLang's 1,024-token matching window to 256K prompt tokens, pre-indexes raw + JSON-escaped + diff views (`0.85 us/step`), pairs with a `< 2 MB` GPU `TokenRecyclingTable` and `DFlash-2` tree proposals (`3,588 tok/s` rewrites, `1,633 tok/s` strict `7/7` diffs), or runs standalone with zero draft model on dense Qwen and Gemma models (`10x` to `25x` vs autoregressive).
 
 ## Escaped-View Suffix Matching
 
@@ -233,20 +250,18 @@ All GPU microbenchmarks flush L2 with a `256 MiB` read-only reduction against me
 | Upstream SGLang Bug Fix (`PR #60269`) | External upstream PR `sgl-project/sglang#60269` | Fixes SWA custom-mask buffer aliasing (`5.715 -> 0.000` max abs error) | Verified in external upstream PR CI / SWA test runs (not stored as a local JSON receipt) | External PR `sgl-project/sglang#60269` |
 
 <details>
-<summary>Operator Reference (38 Registered PyTorch Operators) And Constraints</summary>
+<summary>Operator Reference (114 Native C++/CUDA Ops + 10 Python Composites = 124 Schemas)</summary>
 
-`31` core operators (plus `3` vLLM plugin operators when `blackwell_nvfp4.integrations.vllm` is loaded) carry `@torch.library.register_fake` implementations; the remaining `7` core operators (`has_cuda_kernels`, `init_carveouts`, `init_nvfp4_attn_carveouts`, and `suffix_store_{create,destroy,erase,record_outcome}`) use `CompositeImplicitAutograd` (`38` core operators total, with `17` distinct operators exercised by `tests/test_opcheck.py`).
+`v0.3.0` registers `114` native `blackwell_nvfp4::*` schemas across `15` C++/CUDA translation units (`69` CUDA, `33` CompositeImplicitAutograd, `12` CPU) plus `10` Python `@torch.library.custom_op` composites (`124` total dispatch schemas, `0` nvcc warnings on `sm_120a`, verified across `py3.12+cu134` `442 passed` and `py3.14+cu130` `445 passed` with `csrc/` unmounted). For the historical `v0.2.0` Phase 6 receipt (`phase6_clean_wheel_aot_receipt.json`), `31` core operators carried `@torch.library.register_fake` and `7` core operators used `CompositeImplicitAutograd` (`38` core operators total).
 
-| Operator Group (Count) | Registered Op Names | Source Files | Precision And Shape Constraints |
+| Operator Group | Key Registered Ops | Source Files | Precision And Shape Constraints |
 | --- | --- | --- | --- |
-| Lifecycle (3) | `has_cuda_kernels`, `init_carveouts`, `init_nvfp4_attn_carveouts` | `csrc/bindings/register_ops.cpp`, `csrc/bindings/nvfp4_attn_ops.cu` | Call `blackwell_nvfp4.warmup()` once before CUDA graph capture (`sm_120a`); uses `CompositeImplicitAutograd`. |
-| `W4A4` Low-Level (6) | `fused_rmsnorm_fp4_quant`, `bf16_to_fp4_quant`, `fused_gate_up_swiglu_fp4`, `w4a4_gemm`, `w4a4_gemm_res`, `w4a4_gemm_postnorm_res` | `csrc/kernels/sm120_nvfp4_swapab.cuh`, `csrc/bindings/w4a4_ops.cu` | `1 <= M <= 128` (`max_m = 128` default on fused MLP & narrow `N <= 8192`, `64` on wide `N > 8192`), `N % 64 == 0`, `K % 256 == 0`, `H <= 8192`; ModelOpt 128x4 swizzled scales (`padded_N = ((N + 127) // 128) * 128`). |
-| `W4A8` Low-Level (2) | `quant_bf16_to_fp8_1x128`, `w4a8_gemm_1x128` | `csrc/kernels/sm120_w4a8_gemm.cuh`, `csrc/bindings/w4a8_ops.cu` | `K % 128 == 0`, `N % 64 == 0`; raw row-major NVFP4 weights; `use_mxf8=False` default. |
-| `W4A16` Low-Level (5) | `w4a16_gemm`, `w4a16_gemm_postnorm_res`, `w4a16_rmsnorm_gemm`, `w4a16_gemm_rmsnorm`, `w4a16_gate_up_swiglu` | `csrc/kernels/sm120_w4a16_swapab.cuh`, `csrc/bindings/w4a16_ops.cu` | `1 <= M <= 64`, `N % 64 == 0`, `K % 128 == 0`, `N <= 8192` for postnorm; raw row-major NVFP4 weights. |
-| Attention (2) | `nvfp4_nope_attn`, `bf16_swa_attn` | `csrc/kernels/sm120_nvfp4_nope_attn.cuh`, `csrc/bindings/nvfp4_attn_ops.cu` | Exact BF16 dequant Split-KV attention (`D in {128, 256}`, `GQA in 1..16`, RoPE and NoPE); stream-keyed workspace pool. |
-| Speculative Tree (1) | `extract_dflash_tree` | `csrc/kernels/sm120_dflash_tree.cuh`, `csrc/bindings/spec_tree_ops.cu` | 1-CTA GPU best-first tree extraction (`float`, `bf16`, `fp16`), zero runtime `load_inline`. |
-| Suffix Store (10) | `suffix_store_{create,destroy,erase,seed,seed_shadow,configure_markers,append,record_outcome,match_batch,sync_and_match_batch}` | `csrc/cpu/suffix_matcher.{hpp,cpp}`, `python/blackwell_nvfp4/ops/suffix_shadow.py` | CPU pinned int64/int32 tensors; 21-bit packed 3-grams (`vocab <= 2,097,151`); generation-isolated `-1`-delimited shadow arenas + general anchor/cursor jumps (`4` lifecycle/control ops use `CompositeImplicitAutograd`). |
-| Functional Composites (9 + 3 vLLM) | `w4a4_{linear,mlp_prenorm,mlp_postnorm}`, `w4a8_linear`, `w4a16_{linear,rmsnorm_linear,linear_postnorm_res,linear_rmsnorm,gate_up_swiglu_linear}`, `vllm_w4a4_{linear,prequant_linear}`, `vllm_w4a16_linear` | `python/blackwell_nvfp4/ops/*.py`, `integrations/vllm/linear_kernel.py` | Stream-keyed pre-allocated workspace pools (`workspace.py`); `torch.compile(dynamic=True)` safe. |
+| Prefill & `cuBLASLt` NVFP4 | `cublaslt_nvfp4_gemm`, `cublaslt_nvfp4_prewarm_shapes`, `nvfp4_embedding_gather`, `swiglu_to_nvfp4_swizzled`, `fused_postnorm_add_rmsnorm_dyn_fp4_quant`, `fused_sigmoid_mul_dyn_fp4_quant`, `fused_add_rmsnorm_fp4_quant` | `csrc/bindings/cublaslt_nvfp4.cu`, `csrc/kernels/sm120_prefill_fusion.cuh` | Arbitrary `M >= 1`, `K % 64 == 0`, 128x4 swizzled UE4M3 scales, 16B/8B alignment enforced, FakeTensor-safe wrappers. |
+| FP8 Prefill & NVFP4 Split-KV Attention | `fp8_prefill_attn`, `nvfp4_nope_attn`, `nvfp4_qk_attn`, `bf16_swa_attn`, `cascade_shared_prefix_attn`, `bf16_cascade_shared_prefix_attn` | `csrc/kernels/sm120_fp8_prefill_attn.cuh`, `csrc/kernels/sm120_nvfp4_nope_attn.cuh`, `csrc/bindings/nvfp4_attn_ops.cu` | 3-CTA/SM deterministic FP8 prefill (`52/52` SWA + Global); exact BF16 dequant Split-KV & `Kernel 3B` NVFP4 QK (`D in {128, 256}`, `GQA 1..16`, RoPE/NoPE). |
+| `W4A4` / `W4A8` / `W4A16` / `FP8` / `INT8` Swap-AB | `w4a4_gemm*`, `fused_gate_up_swiglu_fp4`, `w4a8_gemm_1x128`, `w4a16_gemm*`, `fp8_swapab_gemm`, `int8_swapab_gemm`, `teal_sparse_w4a4_gemm` | `csrc/kernels/sm120_{nvfp4,w4a16,fp8,int8}_swapab.cuh`, `csrc/bindings/{w4a4,w4a8,w4a16,fp8,int8}_ops.cu` | `1 <= M <= 128` (`W4A4`), `1 <= M <= 64` (`W4A16`), wave-exact Split-K FP8/INT8, stream-isolated capture scratch pools. |
+| Logits & Speculative Tree / Sampling | `logit_softcap_topk64`, `extract_dflash_tree`, `ze_tree_verify`, `mze_tree_verify`, `gdn_tree_verify`, `gdn_tree_commit`, `ec_screen_lmhead` | `csrc/kernels/sm120_{vocab_topk,dflash_tree,ze_verify,gdn_tree,screened_lmhead}.cuh` | Bit-exact zero-`tanhf` softcap top-64; lossless `ZE` (`beta=0.25`) & opt-in `MZE`; snapshot-free `GDN` tree verify; opt-in `CSV-Decode`. |
+| Conditional Graphs, Suffix & Recycling | `CondWhileRunner`, `step_controller_*`, `suffix_store_*`, `token_recycling_*` | `csrc/bindings/cond_graph_ops.cu`, `csrc/cpu/{step_controller,suffix_matcher}.{hpp,cpp}`, `csrc/bindings/token_recycling_ops.cu` | CUDA 13.4+ `cudaGraphConditionalNode` (`17.04 us/round`); signed `int32`/`__int128`-checked C++20 controller; 256K 3-tier `AgSpec` escaped arenas; `< 2 MB` GPU recycling table. |
+| Runtime Plugins & Composites | `w4a4_{linear,mlp_*}`, `w4a8_linear`, `w4a16_*`, `vllm_w4a4_*`, `vllm_w4a16_linear` | `python/blackwell_nvfp4/ops/*.py`, `python/blackwell_nvfp4/integrations/{sglang,vllm}/` | Zero-overlay auto-discovery via `sglang.srt.plugins` and `vllm.general_plugins` (`vllm-rs` intact); `torch.compile(dynamic=True)` safe. |
 
 </details>
 
@@ -256,14 +271,14 @@ All GPU microbenchmarks flush L2 with a `256 MiB` read-only reduction against me
 blackwell-nvfp4/
 ├── pyproject.toml, CMakeLists.txt, cmake/    # scikit-build-core + CMake/Ninja cp311-abi3 build (sm_120a)
 ├── csrc/
-│   ├── common/, kernels/, bindings/          # Standalone SM120a CUDA/PTX kernels and PyTorch op bindings
-│   └── cpu/suffix_matcher.{hpp,cpp}          # Native suffix matcher
-├── python/blackwell_nvfp4/                   # Package API, FakeTensor impls, CLI, SGLang and vLLM plugins
-├── sglang_overlays/python/                   # Full SGLang hybrid speculative and NVFP4 KV stack
-├── scripts/                                  # serve.sh, verify_tables.py, render_hero_chart.py
-├── benchmarks/                               # Benchmark runners and raw JSON receipts in results/
-├── tests/                                    # opcheck, CUDA graph, parity, attention, suffix, mutation, and contract tests
-└── docs/ARCHITECTURE.md                      # Kernel design, hardware ceilings, and memory layouts
+│   ├── common/, kernels/, bindings/          # 15 C++/CUDA TUs registering 114 native SM120a ops
+│   └── cpu/{suffix_matcher,step_controller}.*# Native 256K escaped suffix matcher & C++20 step controller
+├── python/blackwell_nvfp4/                   # Package API, FakeTensor impls, CLI, SGLang & vLLM plugins
+├── sglang_overlays/python/                   # Full Muse-Glimmer hybrid speculative, FP8 prefill & NVFP4 KV stack
+├── scripts/                                  # serve.sh, verify_tables.py, verify_v03_tables.py, render_hero_chart.py
+├── benchmarks/                               # Benchmark runners and raw JSON receipts in results/ & results/v03/
+├── tests/                                    # opcheck, CUDA graph, FakeTensor, parity, attention, suffix & contract tests
+└── docs/{ARCHITECTURE,V03_FRONTIER_REPORT}.md# Kernel design, hardware ceilings, CUPTI waterfalls & full v0.3 report
 ```
 
 ## License
