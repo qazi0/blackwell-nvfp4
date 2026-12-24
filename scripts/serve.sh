@@ -18,6 +18,9 @@ SERVED_MODEL="${SM120_SERVED_MODEL:-}"
 MEM_FRACTION="${SM120_MEM_FRACTION:-}"
 CONTEXT_LENGTH="${SM120_CONTEXT_LENGTH:-}"
 CUDA_GRAPH_MAX_BS="${SM120_CUDA_GRAPH_MAX_BS:-}"
+CHUNKED_PREFILL_SIZE="${SM120_CHUNKED_PREFILL_SIZE:-}"
+MAX_PREFILL_TOKENS="${SM120_MAX_PREFILL_TOKENS:-}"
+DISABLE_RADIX_CACHE="${SM120_DISABLE_RADIX_CACHE:-0}"
 CACHE_DIR="${SM120_CACHE_DIR:-${HOME}/.cache/blackwell-nvfp4}"
 WHEEL_PATH="${BLACKWELL_NVFP4_WHEEL:-}"
 ENABLE_VISION="${MUSE_ENABLE_VISION:-0}"
@@ -42,8 +45,11 @@ Options:
   --served-model NAME          Served OpenAI model ID
   --gpu ID                     CUDA GPU index (default: 0)
   --port PORT                  Host HTTP port (default: 8000)
-  --mem-fraction FLOAT         Static KV cache fraction (default: 0.78; 0.62 when MUSE_DFLASH_BLOCK_SIZE>=24)
+  --mem-fraction FLOAT         Static KV cache fraction (default: 0.65 muse-turbo/muse-capacity, 0.68 muse-speed/muse-ring/muse-throughput, 0.72 on 32 GB GPU, 0.78 dense; 0.62 when MUSE_DFLASH_BLOCK_SIZE>=24 on 96 GB muse-speed/muse-turbo/muse-ring)
   --context-length INT         Max sequence length
+  --chunked-prefill-size INT   Prefill chunk size (default: 32768 on 96 GB GPU, 8192 on 32 GB GPU)
+  --max-prefill-tokens INT     Max tokens per prefill batch (default: 32768 on 96 GB GPU, 16384 on 32 GB GPU)
+  --disable-radix-cache        Disable RadixAttention prefix caching (for cold benchmarks)
   --cache-dir PATH             Persistent SGLang/FlashInfer/HF cache dir
   --wheel PATH                 Optional prebuilt blackwell_nvfp4 wheel (or BLACKWELL_NVFP4_WHEEL)
   --enable-vision              Keep Muse-Glimmer vision encoder enabled (omit --language-model-only)
@@ -62,6 +68,9 @@ while [ $# -gt 0 ]; do
     --port) PORT="$2"; shift 2 ;;
     --mem-fraction) MEM_FRACTION="$2"; shift 2 ;;
     --context-length) CONTEXT_LENGTH="$2"; shift 2 ;;
+    --chunked-prefill-size) CHUNKED_PREFILL_SIZE="$2"; shift 2 ;;
+    --max-prefill-tokens) MAX_PREFILL_TOKENS="$2"; shift 2 ;;
+    --disable-radix-cache) DISABLE_RADIX_CACHE="1"; shift ;;
     --cache-dir) CACHE_DIR="$2"; shift 2 ;;
     --wheel) WHEEL_PATH="$2"; shift 2 ;;
     --enable-vision) ENABLE_VISION="1"; shift ;;
@@ -108,7 +117,8 @@ if [ "${PRESET}" = "dense" ]; then
   MODEL_PATH="${MODEL_PATH:-nvidia/Qwen3-32B-NVFP4}"
   SERVED_MODEL="${SERVED_MODEL:-qwen3-32b-nvfp4}"
   CONTEXT_LENGTH="${CONTEXT_LENGTH:-32768}"
-  MEM_FRACTION="${MEM_FRACTION:-0.78}"
+  DEFAULT_MEM_FRACTION="0.78"
+  MEM_FRACTION="${MEM_FRACTION:-${DEFAULT_MEM_FRACTION}}"
   CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-64}"
 else
   MODEL_PATH="${MODEL_PATH:-meta-models/Muse-Glimmer-1.5-30B-NVFP4}"
@@ -124,7 +134,11 @@ else
     CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-16}"
   else
     CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
-    DEFAULT_MEM_FRACTION="0.78"
+    if [ "${PRESET}" = "muse-turbo" ]; then
+      DEFAULT_MEM_FRACTION="0.65"
+    else
+      DEFAULT_MEM_FRACTION="0.68"
+    fi
     _B_SIZE="${MUSE_DFLASH_BLOCK_SIZE:-16}"
     if [[ "${_B_SIZE}" =~ ^[0-9]+$ ]] && [ "${_B_SIZE}" -ge 24 ] && [ "${PRESET}" != "muse-throughput" ]; then
       DEFAULT_MEM_FRACTION="0.62"
@@ -132,6 +146,14 @@ else
     MEM_FRACTION="${MEM_FRACTION:-${DEFAULT_MEM_FRACTION}}"
     CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-32}"
   fi
+fi
+
+if [ "${IS_32GB_GPU}" = "1" ]; then
+  CHUNKED_PREFILL_SIZE="${CHUNKED_PREFILL_SIZE:-8192}"
+  MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-16384}"
+else
+  CHUNKED_PREFILL_SIZE="${CHUNKED_PREFILL_SIZE:-32768}"
+  MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-32768}"
 fi
 
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
@@ -181,13 +203,23 @@ DOCKER_ARGS=(
   -e "SM120_NVFP4_MAX_M=${SM120_NVFP4_MAX_M:-128}"
   -e "SM120_NVFP4_WIDE_MAX_M=${SM120_NVFP4_WIDE_MAX_M:-64}"
   -e "BLACKWELL_NVFP4_CUBLASLT_PREFILL=${BLACKWELL_NVFP4_CUBLASLT_PREFILL:-1}"
+  -e "BLACKWELL_NVFP4_CUBLASLT_AUTOTUNE=${BLACKWELL_NVFP4_CUBLASLT_AUTOTUNE:-1}"
   -e "BLACKWELL_NVFP4_A16_CUBLASLT_PREFILL=${BLACKWELL_NVFP4_A16_CUBLASLT_PREFILL:-1}"
+  -e "BLACKWELL_NVFP4_FUSED_PREFILL_NORM=${BLACKWELL_NVFP4_FUSED_PREFILL_NORM:-1}"
+  -e "BLACKWELL_NVFP4_INTERLAYER_NORM_FUSION=${BLACKWELL_NVFP4_INTERLAYER_NORM_FUSION:-1}"
   -e "BLACKWELL_NVFP4_SPARSE_LAST_LAYER=${BLACKWELL_NVFP4_SPARSE_LAST_LAYER:-1}"
   -e "BLACKWELL_NVFP4_W4A8_MXF8=${BLACKWELL_NVFP4_W4A8_MXF8:-0}"
-  -e "BLACKWELL_NVFP4_FP8_PREFILL=${BLACKWELL_NVFP4_FP8_PREFILL:-0}"
-  -e "BLACKWELL_NVFP4_QUEST_SPARSE_KV=${BLACKWELL_NVFP4_QUEST_SPARSE_KV:-0}"
+  -e "BLACKWELL_NVFP4_FP8_PREFILL=${BLACKWELL_NVFP4_FP8_PREFILL:-1}"
+  -e "BLACKWELL_NVFP4_SPARSE_KV=${BLACKWELL_NVFP4_SPARSE_KV:-${BLACKWELL_NVFP4_QUEST_SPARSE_KV:-0}}"
+  -e "BLACKWELL_NVFP4_QUEST_SPARSE_KV=${BLACKWELL_NVFP4_QUEST_SPARSE_KV:-${BLACKWELL_NVFP4_SPARSE_KV:-0}}"
   -e "BLACKWELL_NVFP4_SCREENED_LMHEAD=${BLACKWELL_NVFP4_SCREENED_LMHEAD:-0}"
 )
+
+if [ -n "${PYTORCH_CUDA_ALLOC_CONF:-}" ]; then
+  DOCKER_ARGS+=(-e "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF}")
+elif [ "${IS_32GB_GPU}" = "1" ]; then
+  DOCKER_ARGS+=(-e "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True")
+fi
 
 if [ -n "${CONTAINER_WHEEL}" ]; then
   echo "[blackwell-nvfp4] Using wheel: ${ABS_WHEEL}"
@@ -227,10 +259,17 @@ SGLANG_ARGS=(
   --host 0.0.0.0
   --port 8000
   --enable-metrics
+  --enable-cache-report
   --mem-fraction-static "${MEM_FRACTION}"
   --context-length "${CONTEXT_LENGTH}"
+  --chunked-prefill-size "${CHUNKED_PREFILL_SIZE}"
+  --max-prefill-tokens "${MAX_PREFILL_TOKENS}"
   --fp4-gemm-backend flashinfer_cutedsl
 )
+
+if [ "${DISABLE_RADIX_CACHE}" = "1" ]; then
+  SGLANG_ARGS+=(--disable-radix-cache)
+fi
 
 case "${PRESET}" in
   dense)

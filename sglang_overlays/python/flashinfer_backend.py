@@ -75,6 +75,13 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils import is_flashinfer_available, next_power_of_2
 
+try:
+    from sglang.srt.utils import print_info_once
+except ImportError:
+
+    def print_info_once(msg: str) -> None:
+        logger.info(msg)
+
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
@@ -178,6 +185,7 @@ class PrefillMetadata:
     swa_out_cache_loc: Optional[torch.Tensor] = None
     cp_wrapper: Optional[BatchPrefillWithPagedKVCacheWrapper] = None
     ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None
+    cascade_extend_plan: Optional[tuple] = None
 
 
 # Reuse this workspace buffer across all flashinfer wrappers
@@ -662,27 +670,124 @@ class FlashInferAttnBackend(AttentionBackend):
             List[BatchPrefillWithPagedKVCacheWrapper]
         ] = None
         self.full_cg_prefill_swa_out_cache_loc: Optional[torch.Tensor] = None
+        self.device = model_runner.device
 
-        # Opt-in SM120a native FP8 E4M3 causal prefill (1:1 FP32-accum TC on PRO 6000)
-        # and L2-resident sparse KV page bounds synchronization across hybrid backends.
+        # Opt-in SM120a native FP8 E4M3 causal prefill (1:1 FP32-accum TC on PRO 6000),
+        # 2-level shared-prefix Cascade attention, and L2-resident sparse KV bounds sync.
         self._sm120_sparse_kv_enabled = (
             os.environ.get("BLACKWELL_NVFP4_SPARSE_KV", "0") == "1"
         )
         self._sm120_fp8_prefill_enabled = (
-            os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "0") == "1"
+            os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "1").strip().lower()
+            not in ("0", "false", "no", "off")
         )
         self._sm120_fp8_prefill_min_len = int(
             os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL_MIN_LEN", "512")
         )
+        self._sm120_cascade_enabled = (
+            os.environ.get("BLACKWELL_NVFP4_CASCADE_ATTN", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+        self._sm120_cascade_min_bs = int(
+            os.environ.get("BLACKWELL_NVFP4_CASCADE_MIN_BS", "4")
+        )
+        self._sm120_cascade_min_shared_pages = int(
+            os.environ.get("BLACKWELL_NVFP4_CASCADE_MIN_SHARED_PAGES", "4")
+        )
+        self._sm120_fp8_prefill_hits = 0
+        self._sm120_fp8_prefill_misses = 0
+        self._sm120_fp8_prefill_miss_reasons: dict[str, int] = {}
+        self._sm120_fp8_prefill_logged_reasons: set[str] = set()
+        self._sm120_fp8_prefill_logged_hits: set[tuple[str, bool]] = set()
+        self._sm120_cascade_hits = 0
+        self._sm120_cascade_logged_hit = False
         self._sm120_nvfp4_attn_mod = None
-        if self._sm120_fp8_prefill_enabled:
+        if self._sm120_fp8_prefill_enabled or self._sm120_cascade_enabled:
             try:
                 from blackwell_nvfp4.ops import nvfp4_attn as _sm120_mod
 
                 if _sm120_mod.warmup_nvfp4_attn(self.device):
                     self._sm120_nvfp4_attn_mod = _sm120_mod
-            except Exception:
+                    if self._sm120_fp8_prefill_enabled:
+                        print_info_once(
+                            f"FlashInferAttnBackend SM120 FP8 prefill enabled "
+                            f"(device={self.device}, min_len={self._sm120_fp8_prefill_min_len}, "
+                            f"page_size={self.page_size}, swa_pool={self.use_sliding_window_kv_pool}, "
+                            f"cascade={self._sm120_cascade_enabled})."
+                        )
+                elif self._sm120_fp8_prefill_enabled:
+                    logger.warning(
+                        "FlashInferAttnBackend SM120 FP8 prefill requested "
+                        "(BLACKWELL_NVFP4_FP8_PREFILL=1) but warmup_nvfp4_attn(%s) returned False.",
+                        self.device,
+                    )
+            except Exception as exc:
                 self._sm120_nvfp4_attn_mod = None
+                if self._sm120_fp8_prefill_enabled:
+                    logger.warning(
+                        "FlashInferAttnBackend SM120 FP8 prefill failed to initialize on %s: %s",
+                        self.device,
+                        exc,
+                    )
+
+    def _record_sm120_fp8_prefill_hit(
+        self, path: str, layer: RadixAttention, max_q_len: int, max_kv_len: int
+    ) -> None:
+        self._sm120_fp8_prefill_hits = getattr(self, "_sm120_fp8_prefill_hits", 0) + 1
+        logged = getattr(self, "_sm120_fp8_prefill_logged_hits", None)
+        if logged is None:
+            logged = set()
+            self._sm120_fp8_prefill_logged_hits = logged
+        is_swa = getattr(layer, "sliding_window_size", -1) >= 0
+        key = (path, is_swa)
+        if key not in logged:
+            logged.add(key)
+            print_info_once(
+                f"FlashInfer SM120 FP8 prefill active: path={path}, "
+                f"layer_id={getattr(layer, 'layer_id', -1)}, "
+                f"window_left={getattr(layer, 'sliding_window_size', -1)}, "
+                f"max_q_len={max_q_len}, max_kv_len={max_kv_len}, "
+                f"page_size={getattr(self, 'page_size', -1)}"
+            )
+
+    def _record_sm120_fp8_prefill_miss(
+        self,
+        reason: str,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        max_q_len: int = 0,
+        path: str = "paged",
+    ) -> None:
+        self._sm120_fp8_prefill_misses = getattr(self, "_sm120_fp8_prefill_misses", 0) + 1
+        reasons = getattr(self, "_sm120_fp8_prefill_miss_reasons", None)
+        if reasons is None:
+            reasons = {}
+            self._sm120_fp8_prefill_miss_reasons = reasons
+        reasons[reason] = reasons.get(reason, 0) + 1
+        min_len = int(getattr(self, "_sm120_fp8_prefill_min_len", 512))
+        if max_q_len > 0 and max_q_len < min_len:
+            return
+        logged = getattr(self, "_sm120_fp8_prefill_logged_reasons", None)
+        if logged is None:
+            logged = set()
+            self._sm120_fp8_prefill_logged_reasons = logged
+        key = f"{path}:{reason}"
+        if key not in logged:
+            logged.add(key)
+            print_info_once(
+                f"FlashInfer SM120 FP8 prefill fallback ({key}): "
+                f"layer_id={getattr(layer, 'layer_id', -1)}, "
+                f"window_left={getattr(layer, 'sliding_window_size', -1)}, "
+                f"head_dim={getattr(layer, 'head_dim', -1)}, "
+                f"sinks={getattr(layer, 'sinks', None) is not None}, "
+                f"logit_cap={getattr(layer, 'logit_cap', 0.0)}, "
+                f"max_q_len={max_q_len}, "
+                f"use_ragged={getattr(getattr(self, 'forward_metadata', None), 'use_ragged', None)}, "
+                f"extend_no_prefix={getattr(getattr(self, 'forward_metadata', None), 'extend_no_prefix', None)}, "
+                f"dq_ws={getattr(self, 'prefill_uses_dequant_workspace', None)}, "
+                f"page_size={getattr(self, 'page_size', -1)}"
+            )
 
     def _maybe_update_sm120_sparse_k_bounds(
         self,
@@ -1328,12 +1433,79 @@ class FlashInferAttnBackend(AttentionBackend):
                 custom_kv_indices=self.dq_page_table,
                 plan=forward_batch.iteration_ids,
             )
+            cascade_extend_plan = None
+            if (
+                use_ragged
+                and not extend_no_prefix
+                and getattr(self, "_sm120_cascade_enabled", False)
+                and getattr(self, "_sm120_nvfp4_attn_mod", None) is not None
+                and not self.prefill_uses_dequant_workspace
+                and not (multi_item_params and multi_item_params.is_enabled())
+                and forward_batch.extend_prefix_lens_cpu is not None
+                and forward_batch.extend_seq_lens_cpu is not None
+                and len(forward_batch.extend_prefix_lens_cpu)
+                >= int(getattr(self, "_sm120_cascade_min_bs", 4))
+                and not getattr(
+                    getattr(self, "runner_ids", None), "is_translating", False
+                )
+                and not (
+                    torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+                )
+            ):
+                ext_pre_cpu = [int(x) for x in forward_batch.extend_prefix_lens_cpu]
+                min_shared_toks = (
+                    int(getattr(self, "_sm120_cascade_min_shared_pages", 4))
+                    * int(self.page_size)
+                )
+                # Exact shared-prefix extend: all requests share the exact same cached
+                # prefix length (>= min_shared_pages full pages), so paged prefix pass
+                # collapses B redundant reads into 1 batched shared-prefix pass!
+                req_pool_c = (
+                    getattr(self, "req_to_token_pool", None)
+                    or getattr(forward_batch, "req_to_token_pool", None)
+                )
+                if (
+                    min(ext_pre_cpu) == max(ext_pre_cpu)
+                    and ext_pre_cpu[0] >= min_shared_toks
+                    and (ext_pre_cpu[0] % int(self.page_size)) == 0
+                    and sum(int(x) for x in forward_batch.extend_seq_lens_cpu) <= 2048
+                    and req_pool_c is not None
+                    and getattr(forward_batch, "req_pool_indices", None) is not None
+                ):
+                    pre_pages = ext_pre_cpu[0] // int(self.page_size)
+                    bs_c = len(ext_pre_cpu)
+                    req_tok_c = req_pool_c.req_to_token[
+                        forward_batch.req_pool_indices[:bs_c],
+                        : ext_pre_cpu[0],
+                    ]
+                    if self.page_size == 1:
+                        bt_pre = req_tok_c.to(torch.int32)
+                    else:
+                        bt_pre = torch.div(
+                            req_tok_c[:, :: self.page_size],
+                            self.page_size,
+                            rounding_mode="floor",
+                        ).to(torch.int32)
+                    if bool(
+                        ((bt_pre == bt_pre[0:1]).all() and (bt_pre[0] >= 0).all()).item()
+                    ):
+                        cascade_extend_plan = (
+                            pre_pages,
+                            bt_pre[0:1].contiguous(),
+                            torch.tensor(
+                                [ext_pre_cpu[0]],
+                                dtype=torch.int32,
+                                device=forward_batch.req_pool_indices.device,
+                            ),
+                        )
+
             self.forward_metadata = PrefillMetadata(
                 self.prefill_wrappers_paged,
                 use_ragged,
                 extend_no_prefix,
                 multi_item_params,
                 swa_out_cache_loc=swa_out_cache_loc,
+                cascade_extend_plan=cascade_extend_plan,
             )
 
     def init_cuda_graph_state(
@@ -1678,35 +1850,101 @@ class FlashInferAttnBackend(AttentionBackend):
     ):
         """Validate eligibility and build sliced paged inputs for SM120a FP8 prefill.
 
-        Handles global BF16 KV layers (`sliding_window_size < 0`, no dequant workspace)
-        in one single causal paged pass over `[0 .. prefix_len + extend_len)` with zero
-        host syncs. Returns `None` when any safety gate fails so callers fall back cleanly.
+        Handles BOTH global (`sliding_window_size < 0`) and sliding-window
+        (`sliding_window_size >= 0`) BF16 KV layers in one single causal paged pass
+        over `[0 .. prefix_len + extend_len)` with zero host syncs. For SWA layers
+        backed by a separate SWAKVPool, translates full-pool token slots through
+        `full_to_swa_index_mapping` (or unified `runner_ids.read_table(SLIDING_WINDOW)`);
+        the CUDA kernel skips all out-of-window tiles before `[prefix_len - window_left]`
+        so evicted SWA prefix slots are never accessed.
         """
-        if not (
-            getattr(self, "_sm120_fp8_prefill_enabled", False)
-            and getattr(self, "_sm120_nvfp4_attn_mod", None) is not None
-            and causal
-            and layer.sliding_window_size < 0
-            and attention_sink is None
-            and not forward_batch.forward_mode.is_target_verify()
-            and not self.prefill_uses_dequant_workspace
-            and not hybrid_bf16_swa
-            and float(logits_soft_cap or 0.0) == 0.0
-            and not (
-                self.forward_metadata.multi_item_params
-                and self.forward_metadata.multi_item_params.is_enabled()
-            )
-            and isinstance(kv_cache, tuple)
-            and len(kv_cache) == 2
-            and getattr(forward_batch, "seq_lens", None) is not None
-            and getattr(forward_batch, "req_to_token_pool", None) is not None
-            and getattr(forward_batch, "req_pool_indices", None) is not None
-        ):
+        if not getattr(self, "_sm120_fp8_prefill_enabled", False):
             return None
+
+        ext_lens_cpu_p = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        max_q_len_p = (
+            max((int(x) for x in ext_lens_cpu_p), default=0)
+            if ext_lens_cpu_p is not None and len(ext_lens_cpu_p) > 0
+            else int(q_3d.shape[0])
+        )
+        miss_fn = getattr(self, "_record_sm120_fp8_prefill_miss", None)
+
+        def _reject(reason: str):
+            if callable(miss_fn):
+                miss_fn(reason, layer, forward_batch, max_q_len=max_q_len_p, path="paged")
+            return None
+
+        mod = getattr(self, "_sm120_nvfp4_attn_mod", None)
+        if mod is None:
+            return _reject("attn_mod_unavailable")
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return _reject("cuda_graph_capture")
+        if not causal:
+            return _reject("non_causal")
+        if attention_sink is not None:
+            return _reject("attention_sinks")
+        fm = getattr(forward_batch, "forward_mode", None)
+        if fm is not None:
+            if callable(getattr(fm, "is_target_verify", None)) and fm.is_target_verify():
+                return None
+            if callable(getattr(fm, "is_dllm_extend", None)) and fm.is_dllm_extend():
+                return _reject("dllm_extend")
+        if self.prefill_uses_dequant_workspace and not hybrid_bf16_swa:
+            return _reject("dequant_workspace")
+        if float(logits_soft_cap or 0.0) != 0.0:
+            return _reject("logits_soft_cap")
+        if (
+            self.forward_metadata.multi_item_params
+            and self.forward_metadata.multi_item_params.is_enabled()
+        ):
+            return _reject("multi_item_scoring")
+        if not (isinstance(kv_cache, tuple) and len(kv_cache) == 2):
+            return _reject("invalid_kv_cache_tuple")
+        runner_ids_chk = getattr(self, "runner_ids", None)
+        is_translating_chk = bool(
+            runner_ids_chk is not None
+            and getattr(runner_ids_chk, "is_translating", False)
+        )
+        req_pool = (
+            getattr(self, "req_to_token_pool", None)
+            or getattr(forward_batch, "req_to_token_pool", None)
+        )
+        if (
+            getattr(forward_batch, "seq_lens", None) is None
+            or (
+                not is_translating_chk
+                and (
+                    req_pool is None
+                    or getattr(forward_batch, "req_pool_indices", None) is None
+                )
+            )
+        ):
+            return _reject("missing_paged_metadata")
 
         pool = self.token_to_kv_pool
         k_p, v_p = kv_cache
-        kv_is_hnd = str(getattr(pool, "kv_layout", "NHD")).upper() == "HND"
+        kv_layout_attr = str(getattr(pool, "kv_layout", "") or "").upper()
+        if kv_layout_attr == "HND" or getattr(pool, "use_hnd", False):
+            kv_is_hnd = True
+        elif kv_layout_attr == "NHD":
+            kv_is_hnd = False
+        elif isinstance(k_p, torch.Tensor) and k_p.ndim == 4:
+            if (
+                int(k_p.shape[1]) == int(layer.tp_k_head_num)
+                and int(k_p.shape[2]) == int(self.page_size)
+                and int(layer.tp_k_head_num) != int(self.page_size)
+            ):
+                kv_is_hnd = True
+            elif (
+                int(k_p.shape[1]) == int(self.page_size)
+                and int(k_p.shape[2]) == int(layer.tp_k_head_num)
+            ):
+                kv_is_hnd = False
+            else:
+                kv_is_hnd = True
+        else:
+            kv_is_hnd = False
+
         if (
             not kv_is_hnd
             and isinstance(k_p, torch.Tensor)
@@ -1718,12 +1956,6 @@ class FlashInferAttnBackend(AttentionBackend):
             k_p = k_p.view(-1, self.page_size, layer.tp_k_head_num, layer.head_dim)
             v_p = v_p.view(-1, self.page_size, layer.tp_v_head_num, layer.head_dim)
 
-        ext_lens_cpu_p = getattr(forward_batch, "extend_seq_lens_cpu", None)
-        max_q_len_p = (
-            max((int(x) for x in ext_lens_cpu_p), default=0)
-            if ext_lens_cpu_p is not None and len(ext_lens_cpu_p) > 0
-            else int(q_3d.shape[0])
-        )
         seq_lens_cpu_p = getattr(forward_batch, "seq_lens_cpu", None)
         if isinstance(seq_lens_cpu_p, torch.Tensor):
             seq_lens_vals_p = (
@@ -1745,7 +1977,7 @@ class FlashInferAttnBackend(AttentionBackend):
             else:
                 max_kv_len_p = max((int(ext) for ext in ext_lens_cpu_p), default=0)
         if max_kv_len_p <= 0:
-            return None
+            return _reject("zero_max_kv_len")
 
         bs_p = int(forward_batch.seq_lens.shape[0])
         qo_indptr_list_p = getattr(self, "qo_indptr", None)
@@ -1765,9 +1997,23 @@ class FlashInferAttnBackend(AttentionBackend):
             )
             cu_seqlens_q_p[1:] = torch.cumsum(ext_lens, dim=0)
         else:
-            return None
+            return _reject("missing_cu_seqlens_q")
 
-        if not self._sm120_nvfp4_attn_mod.can_run_fp8_prefill_attn(
+        reject_fn = getattr(mod, "fp8_prefill_reject_reason", None)
+        if callable(reject_fn):
+            reason = reject_fn(
+                q_3d,
+                k_p,
+                v_p,
+                max_q_len=max_q_len_p,
+                min_extend_len=int(getattr(self, "_sm120_fp8_prefill_min_len", 512)),
+                sinks=attention_sink,
+                kv_layout="HND" if kv_is_hnd else "NHD",
+                is_paged=True,
+            )
+            if reason is not None:
+                return _reject(reason)
+        elif not mod.can_run_fp8_prefill_attn(
             q_3d,
             k_p,
             v_p,
@@ -1777,20 +2023,63 @@ class FlashInferAttnBackend(AttentionBackend):
             kv_layout="HND" if kv_is_hnd else "NHD",
             is_paged=True,
         ):
-            return None
+            return _reject("can_run_fp8_prefill_false")
 
         max_kv_pages_p = max(1, (max_kv_len_p + self.page_size - 1) // self.page_size)
-        req_to_tok_all = forward_batch.req_to_token_pool.req_to_token
-        max_kv_cols_p = min(
-            int(req_to_tok_all.shape[1]), max_kv_pages_p * self.page_size
+        is_swa_layer = layer.sliding_window_size >= 0
+        use_swa_pool = is_swa_layer and bool(
+            getattr(self, "use_sliding_window_kv_pool", False)
+            or getattr(pool, "full_to_swa_index_mapping", None) is not None
         )
-        req_tok = req_to_tok_all[forward_batch.req_pool_indices, :max_kv_cols_p]
-        if self.page_size == 1:
-            bt_p = req_tok.to(torch.int32).contiguous()
+        runner_ids = getattr(self, "runner_ids", None)
+        if runner_ids is not None and getattr(runner_ids, "is_translating", False):
+            read_kind = IdSpaceKind.SLIDING_WINDOW if use_swa_pool else IdSpaceKind.FULL
+            table = runner_ids.read_table(
+                forward_batch.iteration_ids, kind=read_kind, rows=bs_p
+            ).ids
+            bt_p = table[:, :max_kv_pages_p].to(torch.int32).contiguous()
         else:
-            bt_p = (
-                req_tok[:, :: self.page_size] // self.page_size
-            ).to(torch.int32).contiguous()
+            req_to_tok_all = req_pool.req_to_token
+            max_kv_cols_p = min(
+                int(req_to_tok_all.shape[1]), max_kv_pages_p * self.page_size
+            )
+            req_tok = req_to_tok_all[
+                forward_batch.req_pool_indices[:bs_p], :max_kv_cols_p
+            ]
+            full_slots = req_tok if self.page_size == 1 else req_tok[:, :: self.page_size]
+            if use_swa_pool:
+                full_to_swa = getattr(pool, "full_to_swa_index_mapping", None)
+                if full_to_swa is None:
+                    swa_pool = getattr(self, "_swa_kv_pool", None)
+                    full_to_swa = (
+                        getattr(swa_pool, "full_to_swa_index_mapping", None)
+                        if swa_pool is not None
+                        else None
+                    )
+                if full_to_swa is None:
+                    return _reject("missing_full_to_swa_mapping")
+                map_len = int(full_to_swa.shape[0])
+                full_slots_i64 = full_slots.to(torch.int64)
+                safe_idx = full_slots_i64.clamp(0, max(0, map_len - 1))
+                swa_slots = torch.where(
+                    full_slots_i64 >= 0,
+                    full_to_swa[safe_idx],
+                    torch.full_like(full_slots_i64, -1),
+                )
+                if self.page_size == 1:
+                    bt_p = swa_slots.to(torch.int32).contiguous()
+                else:
+                    bt_p = torch.div(
+                        swa_slots, self.page_size, rounding_mode="floor"
+                    ).to(torch.int32).contiguous()
+            else:
+                if self.page_size == 1:
+                    bt_p = full_slots.to(torch.int32).contiguous()
+                else:
+                    bt_p = torch.div(
+                        full_slots, self.page_size, rounding_mode="floor"
+                    ).to(torch.int32).contiguous()
+
         seq_lens_i32_p = forward_batch.seq_lens.to(torch.int32).contiguous()
         return (
             k_p,
@@ -1860,7 +2149,20 @@ class FlashInferAttnBackend(AttentionBackend):
 
         logits_soft_cap = layer.logit_cap
 
-        q = q.contiguous()
+        # Keep strided `q` zero-copy when SM120a FP8 prefill handles it (eliminates
+        # 52x direct_copy_kernel_cuda = 19.1 ms on 29K qkvg.split views!); materialize
+        # contiguous `q` only on FlashInfer / Cascade fallback paths.
+        if (
+            q.ndim == 3
+            and q.shape[1] == layer.tp_q_head_num
+            and q.shape[2] == layer.head_dim
+            and q.stride(2) == 1
+        ):
+            q_3d_raw = q
+        elif q.ndim == 2 and q.stride(1) == 1:
+            q_3d_raw = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+        else:
+            q_3d_raw = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
 
         assert not (self.prefill_uses_dequant_workspace and layer.is_cross_attention), (
             "FP4 dequant KV cache is not supported for cross-attention"
@@ -1911,112 +2213,71 @@ class FlashInferAttnBackend(AttentionBackend):
                 not layer.is_cross_attention
                 and layer.attn_type != AttentionType.ENCODER_ONLY
             )
-            q_paged_3d = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+            q_paged_3d = q_3d_raw
             attention_sink = getattr(layer, "sinks", None)
             o = None
-            if (
-                getattr(self, "_sm120_fp8_prefill_enabled", False)
-                and getattr(self, "_sm120_nvfp4_attn_mod", None) is not None
-                and causal
-                and layer.sliding_window_size < 0
-                and attention_sink is None
-                and not forward_batch.forward_mode.is_target_verify()
-                and not self.prefill_uses_dequant_workspace
-                and not hybrid_bf16_swa
-                and float(logits_soft_cap or 0.0) == 0.0
-                and not (
-                    self.forward_metadata.multi_item_params
-                    and self.forward_metadata.multi_item_params.is_enabled()
-                )
-                and isinstance(kv_cache, tuple)
-                and len(kv_cache) == 2
-                and getattr(forward_batch, "seq_lens", None) is not None
-                and getattr(forward_batch, "req_to_token_pool", None) is not None
-                and getattr(forward_batch, "req_pool_indices", None) is not None
-            ):
-                k_p, v_p = kv_cache
-                kv_is_hnd = str(getattr(pool, "kv_layout", "NHD")).upper() == "HND"
-                if (
-                    not kv_is_hnd
-                    and isinstance(k_p, torch.Tensor)
-                    and isinstance(v_p, torch.Tensor)
-                    and k_p.ndim == 3
-                    and v_p.ndim == 3
-                    and (k_p.shape[0] % self.page_size) == 0
-                ):
-                    k_p = k_p.view(-1, self.page_size, layer.tp_k_head_num, layer.head_dim)
-                    v_p = v_p.view(-1, self.page_size, layer.tp_v_head_num, layer.head_dim)
-                ext_lens_cpu_p = getattr(forward_batch, "extend_seq_lens_cpu", None)
-                max_q_len_p = (
-                    max((int(x) for x in ext_lens_cpu_p), default=0)
-                    if ext_lens_cpu_p is not None and len(ext_lens_cpu_p) > 0
-                    else int(q_paged_3d.shape[0])
-                )
-                seq_lens_cpu_p = getattr(forward_batch, "seq_lens_cpu", None)
-                if isinstance(seq_lens_cpu_p, torch.Tensor):
-                    seq_lens_vals_p = (
-                        seq_lens_cpu_p.tolist()
-                        if seq_lens_cpu_p.device.type == "cpu"
-                        else ()
+            paged_fp8_plan_nr = self._prepare_sm120_paged_fp8_prefill(
+                q_paged_3d,
+                kv_cache,
+                layer,
+                forward_batch,
+                wrapper_idx=wrapper_idx,
+                causal=causal,
+                attention_sink=attention_sink,
+                hybrid_bf16_swa=hybrid_bf16_swa,
+                logits_soft_cap=logits_soft_cap,
+            )
+            if paged_fp8_plan_nr is not None:
+                (
+                    k_p,
+                    v_p,
+                    cu_seqlens_q_p,
+                    seq_lens_i32_p,
+                    max_q_len_p,
+                    max_kv_len_p,
+                    bt_p,
+                    kv_is_hnd,
+                ) = paged_fp8_plan_nr
+                use_xattn_nr = (
+                    layer.sliding_window_size < 0
+                    and max_kv_len_p >= 4096
+                    and hasattr(
+                        self._sm120_nvfp4_attn_mod, "xattn_fp8_prefill_enabled"
                     )
-                else:
-                    seq_lens_vals_p = seq_lens_cpu_p if seq_lens_cpu_p is not None else ()
-                max_kv_len_p = max((int(x) for x in seq_lens_vals_p), default=0)
-                if max_kv_len_p <= 0 and ext_lens_cpu_p is not None and len(ext_lens_cpu_p) > 0:
-                    ext_pre_cpu_p = getattr(forward_batch, "extend_prefix_lens_cpu", None)
-                    if ext_pre_cpu_p is not None and len(ext_pre_cpu_p) == len(ext_lens_cpu_p):
-                        max_kv_len_p = max(
-                            (int(pre) + int(ext) for pre, ext in zip(ext_pre_cpu_p, ext_lens_cpu_p)),
-                            default=0,
-                        )
-                    else:
-                        max_kv_len_p = max((int(ext) for ext in ext_lens_cpu_p), default=0)
-                bs_p = int(forward_batch.seq_lens.shape[0])
-                qo_indptr_list_p = getattr(self, "qo_indptr", None)
-                has_qo_indptr = (
-                    qo_indptr_list_p is not None
-                    and wrapper_idx < len(qo_indptr_list_p)
-                    and qo_indptr_list_p[wrapper_idx].shape[0] >= bs_p + 1
-                    and qo_indptr_list_p[wrapper_idx].device == q_paged_3d.device
+                    and self._sm120_nvfp4_attn_mod.xattn_fp8_prefill_enabled()
+                    and hasattr(self._sm120_nvfp4_attn_mod, "xattn_fp8_prefill_attn")
                 )
-                if (
-                    max_kv_len_p > 0
-                    and has_qo_indptr
-                    and self._sm120_nvfp4_attn_mod.can_run_fp8_prefill_attn(
+                hit_fn = getattr(self, "_record_sm120_fp8_prefill_hit", None)
+                if callable(hit_fn):
+                    hit_fn(
+                        "paged_xattn" if use_xattn_nr else "paged_nonragged",
+                        layer,
+                        max_q_len_p,
+                        max_kv_len_p,
+                    )
+                if use_xattn_nr:
+                    o = self._sm120_nvfp4_attn_mod.xattn_fp8_prefill_attn(
                         q_paged_3d,
                         k_p,
                         v_p,
+                        cu_seqlens_q_p,
+                        seq_lens_i32_p,
                         max_q_len=max_q_len_p,
-                        min_extend_len=int(
-                            getattr(self, "_sm120_fp8_prefill_min_len", 512)
-                        ),
-                        sinks=attention_sink,
+                        max_kv_len=max_kv_len_p,
+                        block_tables=bt_p,
                         kv_layout="HND" if kv_is_hnd else "NHD",
-                        is_paged=True,
+                        window_left=layer.sliding_window_size,
+                        sm_scale=layer.scaling,
+                        causal=True,
+                        use_smooth_k=True,
                     )
-                ):
-                    max_kv_pages_p = max(
-                        1, (max_kv_len_p + self.page_size - 1) // self.page_size
-                    )
-                    req_to_tok_all = forward_batch.req_to_token_pool.req_to_token
-                    max_kv_cols_p = min(
-                        int(req_to_tok_all.shape[1]), max_kv_pages_p * self.page_size
-                    )
-                    req_tok = req_to_tok_all[
-                        forward_batch.req_pool_indices, :max_kv_cols_p
-                    ]
-                    if self.page_size == 1:
-                        bt_p = req_tok.to(torch.int32).contiguous()
-                    else:
-                        bt_p = (
-                            req_tok[:, :: self.page_size] // self.page_size
-                        ).to(torch.int32).contiguous()
+                else:
                     o = self._sm120_nvfp4_attn_mod.fp8_prefill_attn(
                         q_paged_3d,
                         k_p,
                         v_p,
-                        qo_indptr_list_p[wrapper_idx][: bs_p + 1],
-                        forward_batch.seq_lens.to(torch.int32).contiguous(),
+                        cu_seqlens_q_p,
+                        seq_lens_i32_p,
                         max_q_len=max_q_len_p,
                         block_tables=bt_p,
                         kv_layout="HND" if kv_is_hnd else "NHD",
@@ -2027,7 +2288,7 @@ class FlashInferAttnBackend(AttentionBackend):
                     )
             if o is None:
                 o = prefill_wrapper_paged.forward(
-                    q_paged_3d,
+                    q_paged_3d.contiguous(),
                     kv_cache,
                     causal=causal,
                     sm_scale=layer.scaling,
@@ -2063,7 +2324,7 @@ class FlashInferAttnBackend(AttentionBackend):
             prefill_wrapper_ragged = ragged_wrappers[wrapper_idx]
             kv_stored_early = False
             if self.forward_metadata.extend_no_prefix:
-                q_3d = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+                q_3d = q_3d_raw
                 k_3d = k.view(-1, layer.tp_k_head_num, layer.head_dim)
                 v_3d = v.view(-1, layer.tp_v_head_num, layer.head_dim)
                 ext_lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
@@ -2075,30 +2336,68 @@ class FlashInferAttnBackend(AttentionBackend):
                 attention_sink = getattr(layer, "sinks", None)
                 # Ragged extend_no_prefix consumes BF16 q_3d/k_3d/v_3d directly (never
                 # the FP4 dequant workspace), so FP8 prefill works on NVFP4-KV models too.
-                use_sm120_fp8_prefill = (
-                    getattr(self, "_sm120_fp8_prefill_enabled", False)
-                    and getattr(self, "_sm120_nvfp4_attn_mod", None) is not None
-                    and causal
-                    and attention_sink is None
-                    and not forward_batch.forward_mode.is_target_verify()
-                    and float(logits_soft_cap or 0.0) == 0.0
-                    and not (
+                use_sm120_fp8_prefill = False
+                if getattr(self, "_sm120_fp8_prefill_enabled", False):
+                    ragged_miss_reason = None
+                    if getattr(self, "_sm120_nvfp4_attn_mod", None) is None:
+                        ragged_miss_reason = "attn_mod_unavailable"
+                    elif torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                        ragged_miss_reason = "cuda_graph_capture"
+                    elif not causal:
+                        ragged_miss_reason = "non_causal"
+                    elif attention_sink is not None:
+                        ragged_miss_reason = "attention_sinks"
+                    elif forward_batch.forward_mode.is_target_verify():
+                        ragged_miss_reason = "target_verify"
+                    elif float(logits_soft_cap or 0.0) != 0.0:
+                        ragged_miss_reason = "logits_soft_cap"
+                    elif (
                         self.forward_metadata.multi_item_params
                         and self.forward_metadata.multi_item_params.is_enabled()
-                    )
-                    and getattr(forward_batch, "extend_seq_lens", None) is not None
-                    and self._sm120_nvfp4_attn_mod.can_run_fp8_prefill_attn(
-                        q_3d,
-                        k_3d,
-                        v_3d,
-                        max_q_len=max_q_len_ext,
-                        min_extend_len=int(
-                            getattr(self, "_sm120_fp8_prefill_min_len", 512)
-                        ),
-                        sinks=attention_sink,
-                        is_paged=False,
-                    )
-                )
+                    ):
+                        ragged_miss_reason = "multi_item_scoring"
+                    elif getattr(forward_batch, "extend_seq_lens", None) is None:
+                        ragged_miss_reason = "missing_extend_seq_lens"
+                    else:
+                        reject_fn_r = getattr(
+                            self._sm120_nvfp4_attn_mod, "fp8_prefill_reject_reason", None
+                        )
+                        if callable(reject_fn_r):
+                            ragged_miss_reason = reject_fn_r(
+                                q_3d,
+                                k_3d,
+                                v_3d,
+                                max_q_len=max_q_len_ext,
+                                min_extend_len=int(
+                                    getattr(self, "_sm120_fp8_prefill_min_len", 512)
+                                ),
+                                sinks=attention_sink,
+                                is_paged=False,
+                            )
+                        elif not self._sm120_nvfp4_attn_mod.can_run_fp8_prefill_attn(
+                            q_3d,
+                            k_3d,
+                            v_3d,
+                            max_q_len=max_q_len_ext,
+                            min_extend_len=int(
+                                getattr(self, "_sm120_fp8_prefill_min_len", 512)
+                            ),
+                            sinks=attention_sink,
+                            is_paged=False,
+                        ):
+                            ragged_miss_reason = "can_run_fp8_prefill_false"
+                    if ragged_miss_reason is None:
+                        use_sm120_fp8_prefill = True
+                    else:
+                        miss_fn_r = getattr(self, "_record_sm120_fp8_prefill_miss", None)
+                        if callable(miss_fn_r):
+                            miss_fn_r(
+                                ragged_miss_reason,
+                                layer,
+                                forward_batch,
+                                max_q_len=max_q_len_ext,
+                                path="ragged",
+                            )
                 if use_sm120_fp8_prefill:
                     bs_ext = int(forward_batch.extend_seq_lens.shape[0])
                     qo_indptr_list = getattr(self, "qo_indptr", None)
@@ -2124,6 +2423,14 @@ class FlashInferAttnBackend(AttentionBackend):
                         and self._sm120_nvfp4_attn_mod.xattn_fp8_prefill_enabled()
                         and hasattr(self._sm120_nvfp4_attn_mod, "xattn_fp8_prefill_attn")
                     )
+                    hit_fn_r = getattr(self, "_record_sm120_fp8_prefill_hit", None)
+                    if callable(hit_fn_r):
+                        hit_fn_r(
+                            "ragged_xattn" if use_xattn else "ragged",
+                            layer,
+                            max_q_len_ext,
+                            max_q_len_ext,
+                        )
                     if use_xattn:
                         o = self._sm120_nvfp4_attn_mod.xattn_fp8_prefill_attn(
                             q_3d,
@@ -2156,7 +2463,7 @@ class FlashInferAttnBackend(AttentionBackend):
                     # The FlashInfer head_dim limitation itself is tracked here:
                     # https://github.com/flashinfer-ai/flashinfer/issues/1048
                     o = prefill_wrapper_ragged.forward(
-                        q_3d,
+                        q_3d.contiguous(),
                         k_3d,
                         v_3d,
                         causal=causal,
@@ -2167,7 +2474,7 @@ class FlashInferAttnBackend(AttentionBackend):
 
             else:
                 attention_sink = getattr(layer, "sinks", None)
-                q_3d = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+                q_3d = q_3d_raw
                 paged_fp8_plan = (
                     self._prepare_sm120_paged_fp8_prefill(
                         q_3d,
@@ -2213,7 +2520,8 @@ class FlashInferAttnBackend(AttentionBackend):
                         kv_is_hnd,
                     ) = paged_fp8_plan
                     use_xattn_p = (
-                        max_kv_len_p >= 4096
+                        layer.sliding_window_size < 0
+                        and max_kv_len_p >= 4096
                         and hasattr(
                             self._sm120_nvfp4_attn_mod, "xattn_fp8_prefill_enabled"
                         )
@@ -2222,6 +2530,14 @@ class FlashInferAttnBackend(AttentionBackend):
                             self._sm120_nvfp4_attn_mod, "xattn_fp8_prefill_attn"
                         )
                     )
+                    hit_fn_p = getattr(self, "_record_sm120_fp8_prefill_hit", None)
+                    if callable(hit_fn_p):
+                        hit_fn_p(
+                            "paged_prefix_xattn" if use_xattn_p else "paged_prefix",
+                            layer,
+                            max_q_len_p,
+                            max_kv_len_p,
+                        )
                     if use_xattn_p:
                         o = self._sm120_nvfp4_attn_mod.xattn_fp8_prefill_attn(
                             q_3d,
@@ -2262,8 +2578,9 @@ class FlashInferAttnBackend(AttentionBackend):
                         )
                         else -1
                     )
+                    q_3d_c = q_3d.contiguous()
                     o1, s1 = prefill_wrapper_ragged.forward_return_lse(
-                        q_3d,
+                        q_3d_c,
                         k.view(-1, layer.tp_k_head_num, layer.head_dim),
                         v.view(-1, layer.tp_v_head_num, layer.head_dim),
                         causal=causal,
@@ -2271,19 +2588,98 @@ class FlashInferAttnBackend(AttentionBackend):
                         window_left=swa_window_left,
                         logits_soft_cap=logits_soft_cap,
                     )
-                    o2, s2 = prefill_wrapper_paged.forward_return_lse(
-                        q_3d,
-                        kv_cache,
-                        causal=False,
-                        sm_scale=layer.scaling,
-                        window_left=paged_window_left,
-                        logits_soft_cap=logits_soft_cap,
-                        # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
-                        k_scale=layer.k_scale_float,
-                        v_scale=layer.v_scale_float,
+                    cascade_plan = getattr(
+                        self.forward_metadata, "cascade_extend_plan", None
                     )
+                    o = None
+                    if (
+                        cascade_plan is not None
+                        and getattr(self, "_sm120_nvfp4_attn_mod", None) is not None
+                        and layer.sliding_window_size < 0
+                        and attention_sink is None
+                        and float(logits_soft_cap or 0.0) == 0.0
+                        and not self.prefill_uses_dequant_workspace
+                        and isinstance(kv_cache, tuple)
+                        and len(kv_cache) == 2
+                        and hasattr(self._sm120_nvfp4_attn_mod, "can_run_bf16_cascade_attn")
+                        and hasattr(self._sm120_nvfp4_attn_mod, "nvfp4_cascade_prefix_merge")
+                    ):
+                        k_c, v_c = kv_cache
+                        c_is_hnd = str(getattr(pool, "kv_layout", "") or "").upper() == "HND"
+                        if (
+                            not c_is_hnd
+                            and isinstance(k_c, torch.Tensor)
+                            and isinstance(v_c, torch.Tensor)
+                            and k_c.ndim == 3
+                            and v_c.ndim == 3
+                            and (k_c.shape[0] % self.page_size) == 0
+                        ):
+                            k_c = k_c.view(
+                                -1, self.page_size, layer.tp_k_head_num, layer.head_dim
+                            )
+                            v_c = v_c.view(
+                                -1, self.page_size, layer.tp_v_head_num, layer.head_dim
+                            )
+                        total_q_c = int(q_3d_c.shape[0])
+                        if (
+                            total_q_c > 0
+                            and total_q_c <= 2048
+                            and self._sm120_nvfp4_attn_mod.can_run_bf16_cascade_attn(
+                                q_3d_c,
+                                k_c,
+                                v_c,
+                                q_len_per_req=1,
+                                window_left=-1,
+                                sinks=attention_sink,
+                                kv_layout="HND" if c_is_hnd else "NHD",
+                            )
+                        ):
+                            pre_pages_c, pre_bt_c, pre_len_c = cascade_plan
+                            lse_pre = torch.empty(
+                                (total_q_c, layer.tp_q_head_num),
+                                dtype=torch.float32,
+                                device=q_3d_c.device,
+                            )
+                            o2 = self._sm120_nvfp4_attn_mod.bf16_swa_attn(
+                                q_3d_c,
+                                (k_c, v_c),
+                                pre_bt_c,
+                                pre_len_c,
+                                q_len_per_req=total_q_c,
+                                window_left=-1,
+                                kv_layout="HND" if c_is_hnd else "NHD",
+                                bmm1_scale=float(layer.scaling),
+                                bmm2_scale=1.0,
+                                causal=False,
+                                lse_out=lse_pre,
+                            )
+                            o, _ = self._sm120_nvfp4_attn_mod.nvfp4_cascade_prefix_merge(
+                                o2, lse_pre, o1, s1, lse_is_log2=True
+                            )
+                            self._sm120_cascade_hits = (
+                                getattr(self, "_sm120_cascade_hits", 0) + 1
+                            )
+                            if not getattr(self, "_sm120_cascade_logged_hit", False):
+                                self._sm120_cascade_logged_hit = True
+                                print_info_once(
+                                    f"FlashInfer SM120 Cascade shared-prefix extend active "
+                                    f"(shared_pages={pre_pages_c}, total_q={total_q_c}, "
+                                    f"layer_id={layer.layer_id})"
+                                )
+                    if o is None:
+                        o2, s2 = prefill_wrapper_paged.forward_return_lse(
+                            q_3d_c,
+                            kv_cache,
+                            causal=False,
+                            sm_scale=layer.scaling,
+                            window_left=paged_window_left,
+                            logits_soft_cap=logits_soft_cap,
+                            # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
+                            k_scale=layer.k_scale_float,
+                            v_scale=layer.v_scale_float,
+                        )
 
-                    o, _ = _safe_merge_state(o1, s1, o2, s2)
+                        o, _ = _safe_merge_state(o1, s1, o2, s2)
 
             if save_kv_cache and not kv_stored_early:
                 self.kv_layers.layer(layer.layer_id).store(
@@ -2614,7 +3010,15 @@ class FlashInferIndicesUpdaterDecode:
 
         if use_sliding_window_kv_pool and not use_swa_source and not window_rail:
             assert self._swa_kv_pool is not None
-            kv_last_index = kv_indptr[-1]
+            kv_last_index = (
+                int(paged_kernel_lens_sum)
+                if (
+                    (spec_info is None or getattr(spec_info, "kv_indptr", None) is None)
+                    and paged_kernel_lens_sum is not None
+                    and 0 <= int(paged_kernel_lens_sum) <= int(kv_indices.shape[0])
+                )
+                else kv_indptr[-1]
+            )
             kv_indices[:kv_last_index] = self._swa_space.ids(kv_indices[:kv_last_index])
 
         global global_override_indptr_cpu
@@ -2872,11 +3276,35 @@ class FlashInferIndicesUpdaterPrefill:
                     )
                 else:
                     if prefix_is_full_seq and seq_lens_cpu is not None:
-                        # prefix_lens is seq_lens, so the trim is min(seq_lens, window);
-                        # summing the host mirror avoids draining the stream.
-                        paged_kernel_lens_sum = int(
-                            torch.clamp(seq_lens_cpu, max=sliding_window_size).sum()
-                        )
+                        if (
+                            spec_info is not None
+                            and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+                        ):
+                            # DFLASH_VERIFY expands `seq_lens_cpu = prefix + K` on CPU
+                            # while GPU `seq_lens` holds `prefix`; clamp only the exact
+                            # unpadded prefix mirror `live_seq_lens_cpu` (non-ragged).
+                            live_cpu = getattr(spec_info, "live_seq_lens_cpu", None)
+                            if (
+                                live_cpu is not None
+                                and isinstance(live_cpu, torch.Tensor)
+                                and live_cpu.device.type == "cpu"
+                                and int(live_cpu.numel()) == len(seq_lens)
+                                and getattr(spec_info, "ragged_verify_layout", None)
+                                is None
+                            ):
+                                paged_kernel_lens_sum = int(
+                                    torch.clamp(
+                                        live_cpu, max=sliding_window_size
+                                    ).sum()
+                                )
+                            else:
+                                paged_kernel_lens_sum = paged_kernel_lens.sum().item()
+                        else:
+                            # prefix_lens is seq_lens, so the trim is min(seq_lens, window);
+                            # summing the host mirror avoids draining the stream.
+                            paged_kernel_lens_sum = int(
+                                torch.clamp(seq_lens_cpu, max=sliding_window_size).sum()
+                            )
                     else:
                         paged_kernel_lens_sum = paged_kernel_lens.sum().item()
             elif use_ragged:
@@ -3118,7 +3546,28 @@ class FlashInferIndicesUpdaterPrefill:
 
         if use_sliding_window_kv_pool and not use_swa_source:
             assert self._swa_kv_pool is not None
-            kv_last_index = kv_indptr[-1]
+            # Avoid 2x blocking cudaStreamSynchronize + 4B D2H from slicing with
+            # 0-D CUDA tensor `kv_indptr[-1]` whenever the exact host length is known.
+            # On SWA window reads, BOTH EAGLE_VERIFY and DFLASH_VERIFY pack
+            # `paged_kernel_lens_sum + draft_token_num * bs` entries into `kv_indices`.
+            kv_last_host: Optional[int] = None
+            if paged_kernel_lens_sum is not None:
+                if spec_info is None:
+                    if custom_kv_indices is None:
+                        kv_last_host = int(paged_kernel_lens_sum)
+                elif (
+                    spec_info.spec_input_type
+                    in (SpecInputType.EAGLE_VERIFY, SpecInputType.DFLASH_VERIFY)
+                    and getattr(spec_info, "draft_token_num", None) is not None
+                    and getattr(spec_info, "ragged_verify_layout", None) is None
+                ):
+                    kv_last_host = (
+                        int(paged_kernel_lens_sum) + int(spec_info.draft_token_num) * bs
+                    )
+            if kv_last_host is not None and 0 <= kv_last_host <= int(kv_indices.shape[0]):
+                kv_last_index = kv_last_host
+            else:
+                kv_last_index = kv_indptr[-1]
             kv_indices[:kv_last_index] = self._swa_space.ids(kv_indices[:kv_last_index])
 
         # cached part

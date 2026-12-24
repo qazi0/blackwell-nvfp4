@@ -103,6 +103,7 @@ def _register_fake_if_needed() -> None:
             bmm1_scale: float,
             bmm2_scale: float,
             causal: bool,
+            lse_out: Optional[torch.Tensor] = None,
         ) -> None:
             torch._check(q.ndim == 3 and q.dtype == torch.bfloat16, lambda: "q must be 3D bf16")
             torch._check(out.shape == q.shape and out.dtype == torch.bfloat16, lambda: "out matches q")
@@ -752,6 +753,7 @@ def bf16_swa_attn(
     custom_mask: Optional[torch.Tensor] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    lse_out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run SM120a exact BF16 SWA Split-KV verify attention (zero host syncs, CUDA-graph safe)."""
     if not ensure_nvfp4_attn_loaded():
@@ -780,23 +782,43 @@ def bf16_swa_attn(
     else:
         out_buf = out if out.is_contiguous() else torch.empty_like(q_c)
 
-    torch.ops.blackwell_nvfp4.bf16_swa_attn(
-        q_c,
-        k_cache,
-        v_cache,
-        block_tables,
-        seq_lens.contiguous(),
-        mask_u16,
-        ws,
-        out_buf,
-        int(q_len_per_req),
-        page_size,
-        is_hnd,
-        int(window_left),
-        float(bmm1_scale),
-        float(bmm2_scale),
-        bool(causal),
-    )
+    if lse_out is not None:
+        torch.ops.blackwell_nvfp4.bf16_swa_attn(
+            q_c,
+            k_cache,
+            v_cache,
+            block_tables,
+            seq_lens.contiguous(),
+            mask_u16,
+            ws,
+            out_buf,
+            int(q_len_per_req),
+            page_size,
+            is_hnd,
+            int(window_left),
+            float(bmm1_scale),
+            float(bmm2_scale),
+            bool(causal),
+            lse_out,
+        )
+    else:
+        torch.ops.blackwell_nvfp4.bf16_swa_attn(
+            q_c,
+            k_cache,
+            v_cache,
+            block_tables,
+            seq_lens.contiguous(),
+            mask_u16,
+            ws,
+            out_buf,
+            int(q_len_per_req),
+            page_size,
+            is_hnd,
+            int(window_left),
+            float(bmm1_scale),
+            float(bmm2_scale),
+            bool(causal),
+        )
 
     if out is not None and out_buf.data_ptr() != out.data_ptr():
         out.copy_(out_buf)
@@ -1033,6 +1055,81 @@ def nvfp4_sparse_decode_attn(
     )
 
 
+def _is_aligned_ragged_kv(t: torch.Tensor) -> bool:
+    """Return True if a 3D ragged BF16 K/V view is 16-byte aligned for zero-copy kernel reads."""
+    if t.ndim != 3 or t.stride(2) != 1:
+        return False
+    elem_bytes = int(t.element_size())
+    if (int(t.data_ptr()) % 16) != 0:
+        return False
+    if t.shape[0] > 1 and ((int(t.stride(0)) * elem_bytes) % 16) != 0:
+        return False
+    if t.shape[1] > 1 and ((int(t.stride(1)) * elem_bytes) % 16) != 0:
+        return False
+    return True
+
+
+def _is_aligned_ragged_q(t: torch.Tensor) -> bool:
+    """Return True if a 3D BF16 Q view is 8-byte aligned for zero-copy FP8 prefill reads."""
+    if t.ndim != 3 or t.stride(2) != 1:
+        return False
+    elem_bytes = int(t.element_size())
+    if (int(t.data_ptr()) % 8) != 0:
+        return False
+    if t.shape[0] > 1 and ((int(t.stride(0)) * elem_bytes) % 8) != 0:
+        return False
+    if t.shape[1] > 1 and ((int(t.stride(1)) * elem_bytes) % 8) != 0:
+        return False
+    return True
+
+
+def fp8_prefill_reject_reason(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    max_q_len: int = 0,
+    min_extend_len: int = 512,
+    sinks: Optional[torch.Tensor] = None,
+    kv_layout: str = "HND",
+    is_paged: Optional[bool] = None,
+) -> Optional[str]:
+    """Return None if inputs are eligible for SM120a FP8 prefill, else a concise reason string."""
+    if sinks is not None:
+        return "attention_sinks_unsupported"
+    if max_q_len < min_extend_len:
+        return f"max_q_len({max_q_len})<min_extend_len({min_extend_len})"
+    if not (isinstance(q, torch.Tensor) and q.is_cuda and q.dtype == torch.bfloat16):
+        return f"q_type_or_device({getattr(q, 'dtype', None)},cuda={getattr(q, 'is_cuda', False)})"
+    if q.ndim != 3 or q.shape[2] != 128 or q.shape[0] <= 0:
+        return f"q_shape({tuple(q.shape)})"
+    if k.device != q.device or v.device != q.device:
+        return "kv_device_mismatch"
+    if k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16:
+        return f"kv_dtype({k.dtype},{v.dtype})"
+    if is_paged is True and (k.ndim != 4 or v.ndim != 4):
+        return f"paged_kv_ndim({k.ndim},{v.ndim})"
+    if is_paged is False and (k.ndim != 3 or v.ndim != 3):
+        return f"ragged_kv_ndim({k.ndim},{v.ndim})"
+    if k.ndim == 3 and v.ndim == 3:
+        if k.shape != v.shape or k.shape[2] != 128:
+            return f"ragged_kv_shape({tuple(k.shape)},{tuple(v.shape)})"
+        num_kv_heads = int(k.shape[1])
+    elif k.ndim == 4 and v.ndim == 4:
+        if k.shape != v.shape or k.shape[3] != 128 or k.stride(3) != 1 or v.stride(3) != 1:
+            return f"paged_kv_shape_or_stride({tuple(k.shape)},{tuple(v.shape)})"
+        is_hnd = kv_layout.upper() == "HND"
+        num_kv_heads = int(k.shape[1] if is_hnd else k.shape[2])
+        page_size = int(k.shape[2] if is_hnd else k.shape[1])
+        if page_size < 1 or page_size > 256 or (page_size & (page_size - 1)) != 0:
+            return f"invalid_page_size({page_size},layout={kv_layout})"
+    else:
+        return f"unsupported_kv_ndim({k.ndim},{v.ndim})"
+    if num_kv_heads <= 0 or (int(q.shape[1]) % num_kv_heads) != 0:
+        return f"gqa_mismatch(hq={int(q.shape[1])},hkv={num_kv_heads})"
+    return None
+
+
 def can_run_fp8_prefill_attn(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1045,35 +1142,19 @@ def can_run_fp8_prefill_attn(
     is_paged: Optional[bool] = None,
 ) -> bool:
     """Check whether inputs are eligible for SM120a native FP8 E4M3 causal prefill attention."""
-    if sinks is not None or max_q_len < min_extend_len:
-        return False
-    if not (isinstance(q, torch.Tensor) and q.is_cuda and q.dtype == torch.bfloat16):
-        return False
-    if q.ndim != 3 or q.shape[2] != 128 or q.shape[0] <= 0:
-        return False
-    if k.device != q.device or v.device != q.device:
-        return False
-    if k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16:
-        return False
-    if is_paged is True and (k.ndim != 4 or v.ndim != 4):
-        return False
-    if is_paged is False and (k.ndim != 3 or v.ndim != 3):
-        return False
-    if k.ndim == 3 and v.ndim == 3:
-        if k.shape != v.shape or k.shape[2] != 128:
-            return False
-        num_kv_heads = int(k.shape[1])
-    elif k.ndim == 4 and v.ndim == 4:
-        if k.shape != v.shape or k.shape[3] != 128 or k.stride(3) != 1 or v.stride(3) != 1:
-            return False
-        is_hnd = kv_layout.upper() == "HND"
-        num_kv_heads = int(k.shape[1] if is_hnd else k.shape[2])
-        page_size = int(k.shape[2] if is_hnd else k.shape[1])
-        if page_size < 1 or page_size > 256 or (page_size & (page_size - 1)) != 0:
-            return False
-    else:
-        return False
-    return num_kv_heads > 0 and (int(q.shape[1]) % num_kv_heads) == 0
+    return (
+        fp8_prefill_reject_reason(
+            q,
+            k,
+            v,
+            max_q_len=max_q_len,
+            min_extend_len=min_extend_len,
+            sinks=sinks,
+            kv_layout=kv_layout,
+            is_paged=is_paged,
+        )
+        is None
+    )
 
 
 def _normalize_prefill_k_lens(
@@ -1129,7 +1210,7 @@ def fp8_prefill_attn(
     if not ensure_nvfp4_attn_loaded() or not hasattr(torch.ops.blackwell_nvfp4, "fp8_prefill_attn"):
         raise RuntimeError("blackwell_nvfp4 fp8_prefill_attn CUDA extension is not available.")
 
-    q_c = q if q.is_contiguous() else q.contiguous()
+    q_c = q if (q.is_contiguous() or _is_aligned_ragged_q(q)) else q.contiguous()
     is_paged = block_tables is not None
     is_hnd = kv_layout.upper() == "HND"
     if is_paged:
@@ -1138,8 +1219,8 @@ def fp8_prefill_attn(
         page_size = int(k.shape[2] if is_hnd else k.shape[1])
         num_kv_heads = int(k.shape[1] if is_hnd else k.shape[2])
     else:
-        k_in = k if k.is_contiguous() else k.contiguous()
-        v_in = v if v.is_contiguous() else v.contiguous()
+        k_in = k if (k.is_contiguous() or _is_aligned_ragged_kv(k)) else k.contiguous()
+        v_in = v if (v.is_contiguous() or _is_aligned_ragged_kv(v)) else v.contiguous()
         page_size = 1
         num_kv_heads = int(k_in.shape[1])
 
@@ -1151,9 +1232,9 @@ def fp8_prefill_attn(
     k_lens_i32 = _normalize_prefill_k_lens(cu_seqlens_k, bs=bs, is_paged=is_paged) if bs > 0 else cu_seqlens_k.to(torch.int32).contiguous()
 
     if out is None:
-        out_buf = torch.empty_like(q_c)
+        out_buf = torch.empty(q_c.shape, dtype=q_c.dtype, device=q_c.device)
     else:
-        out_buf = out if out.is_contiguous() else torch.empty_like(q_c)
+        out_buf = out if out.is_contiguous() else torch.empty(q_c.shape, dtype=q_c.dtype, device=q_c.device)
 
     torch.ops.blackwell_nvfp4.fp8_prefill_attn(
         q_c,
@@ -1801,6 +1882,140 @@ def nvfp4_cascade_prefix_merge(
     return merged_o, merged_lse
 
 
+def cascade_attn_enabled() -> bool:
+    """Return True when 2-Level Shared-Prefix Cascade Attention is enabled."""
+    raw = os.environ.get("BLACKWELL_NVFP4_CASCADE_ATTN", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def detect_shared_prefix_pages(
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    page_size: int,
+    q_len_per_req: int = 1,
+    min_shared_pages: int = 4,
+    min_batch_size: int = 4,
+    seq_lens_cpu: Optional[Any] = None,
+) -> Optional[Tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Detect common leading physical KV pages across all requests in an eager batch.
+
+    Returns ``(shared_pages, shared_prefix_bt, shared_prefix_len_t, suffix_bt, suffix_seq_lens)``
+    when ``bs >= min_batch_size`` and all requests share at least ``min_shared_pages`` full
+    leading pages strictly preceding their query tokens, else ``None``. Never runs during
+    CUDA graph capture and returns immediately in O(1) when ``bs < min_batch_size`` (zero
+    c=1 overhead).
+    """
+    if block_tables.ndim != 2 or seq_lens.ndim != 1:
+        return None
+    bs = int(seq_lens.shape[0])
+    if bs < int(min_batch_size) or int(page_size) <= 0:
+        return None
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+    max_cols = int(block_tables.shape[1])
+    if max_cols < int(min_shared_pages):
+        return None
+
+    min_seq_len: Optional[int] = None
+    if seq_lens_cpu is not None:
+        if isinstance(seq_lens_cpu, torch.Tensor):
+            if seq_lens_cpu.device.type == "cpu" and seq_lens_cpu.numel() >= bs:
+                min_seq_len = int(seq_lens_cpu[:bs].min().item())
+        elif len(seq_lens_cpu) >= bs:
+            min_seq_len = min(int(x) for x in seq_lens_cpu[:bs])
+    if min_seq_len is None:
+        min_seq_len = int(seq_lens[:bs].min().item())
+
+    max_prefix_pages = min(max_cols, max(0, (min_seq_len - int(q_len_per_req)) // int(page_size)))
+    if max_prefix_pages < int(min_shared_pages):
+        return None
+
+    bt_prefix = block_tables[:bs, :max_prefix_pages]
+    # All requests must match row 0 and reference a valid non-negative page id.
+    col_match = (bt_prefix == bt_prefix[0:1]).all(dim=0) & (bt_prefix[0] >= 0)
+    mismatches = (~col_match).nonzero(as_tuple=False)
+    shared_pages = int(mismatches[0].item()) if mismatches.numel() > 0 else max_prefix_pages
+    if shared_pages < int(min_shared_pages):
+        return None
+
+    shared_tokens = int(shared_pages) * int(page_size)
+    shared_prefix_bt = block_tables[0:1, :shared_pages].contiguous()
+    shared_prefix_len = torch.tensor(
+        [shared_tokens], dtype=torch.int32, device=seq_lens.device
+    )
+    suffix_bt = block_tables[:bs, shared_pages:].contiguous()
+    suffix_seq_lens = (seq_lens[:bs].to(torch.int32) - shared_tokens).contiguous()
+    return (
+        shared_pages,
+        shared_prefix_bt,
+        shared_prefix_len,
+        suffix_bt,
+        suffix_seq_lens,
+    )
+
+
+def bf16_cascade_max_q_len() -> int:
+    """Maximum per-request query length for BF16 Cascade decode/verify.
+
+    Silicon microbench (`B=45, L_pre=4096`): `K=1` gains `1.30x`, whereas `K=8`
+    (`360` queries) already achieves full L2 reuse of the shared prefix inside a
+    single pass (`0.71x` with 2-pass Cascade). Default `2` captures decode speedups
+    with zero regression on batched speculative verify (`K=8`/`K=16`).
+    """
+    raw = os.environ.get("BLACKWELL_NVFP4_BF16_CASCADE_MAX_Q_LEN", "2").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 2
+
+
+def can_run_bf16_cascade_attn(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    *,
+    q_len_per_req: int = 1,
+    window_left: int = -1,
+    sinks: Optional[torch.Tensor] = None,
+    kv_layout: str = "HND",
+    max_q_len_per_req: Optional[int] = None,
+) -> bool:
+    """Check whether BF16 global KV inputs are eligible for SM120a 2-level Cascade Attention."""
+    if window_left >= 0 or sinks is not None:
+        return False
+    if not (isinstance(q, torch.Tensor) and q.is_cuda and q.dtype == torch.bfloat16):
+        return False
+    if q.ndim != 3 or q.shape[2] != 128:
+        return False
+    ql_cap = bf16_cascade_max_q_len() if max_q_len_per_req is None else int(max_q_len_per_req)
+    if q_len_per_req < 1 or q_len_per_req > min(64, ql_cap) or (q.shape[0] % q_len_per_req) != 0:
+        return False
+    if q.shape[1] <= 0 or (q.shape[1] % 16) != 0:
+        return False
+    if k_cache.device != q.device or v_cache.device != q.device:
+        return False
+    if (
+        k_cache.ndim != 4
+        or v_cache.ndim != 4
+        or k_cache.shape != v_cache.shape
+        or k_cache.dtype != torch.bfloat16
+        or v_cache.dtype != torch.bfloat16
+        or k_cache.shape[3] != 128
+        or k_cache.stride(3) != 1
+        or v_cache.stride(3) != 1
+    ):
+        return False
+    is_hnd = kv_layout.upper() == "HND"
+    num_kv_heads = int(k_cache.shape[1] if is_hnd else k_cache.shape[2])
+    page_size = int(k_cache.shape[2] if is_hnd else k_cache.shape[1])
+    if num_kv_heads * 16 != int(q.shape[1]):
+        return False
+    if page_size < 1 or page_size > 256 or (page_size & (page_size - 1)) != 0:
+        return False
+    return True
+
+
 def nvfp4_cascade_shared_prefix_attn(
     q: torch.Tensor,
     kv_cache: Tuple[torch.Tensor, torch.Tensor],
@@ -1810,40 +2025,58 @@ def nvfp4_cascade_shared_prefix_attn(
     suffix_seq_lens: torch.Tensor,
     *,
     kv_cache_sf: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    q_len_per_req: int = 1,
     kv_layout: str = "HND",
     bmm1_scale: Optional[float] = None,
     bmm2_scale: float = 1.0,
+    custom_mask: Optional[torch.Tensor] = None,
+    workspace_buffer: Optional[torch.Tensor] = None,
     use_fp8_tc: bool = False,
     use_nvfp4_qk: bool = False,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """2-Level Shared-Prefix Cascade Decode across `B` agents sharing one prefix.
+    """2-Level Shared-Prefix Cascade Decode/Verify across `B` agents sharing one prefix.
 
-    Reads the shared prefix KV ONCE across all `B` requests (`batch=1, q_len=B, causal=False`),
-    then reads each request's unique suffix KV (`batch=B, q_len=1, causal=True`), and merges
-    both levels via exact `nvfp4_cascade_prefix_merge` (log2 LSE).
+    Reads the shared prefix KV ONCE across all `B * q_len_per_req` query rows
+    (`batch=1, q_len=B*q_len_per_req, causal=False`), then reads each request's unique
+    suffix KV (`batch=B, q_len=q_len_per_req, causal=True`), and merges both levels via
+    exact `nvfp4_cascade_prefix_merge` (log2 LSE).
     """
-    bs = int(q.shape[0])
+    total_q = int(q.shape[0])
     num_qo_heads = int(q.shape[1])
-    if bs <= 0:
+    ql = int(q_len_per_req)
+    if ql <= 0:
+        raise ValueError(f"q_len_per_req must be positive, got {ql}")
+    if total_q <= 0:
         return q.clone() if out is None else out
-    if bs > 64:
-        # Chunk into 64-agent cascade waves matching kMaxQLen=64.
+    if total_q % ql != 0:
+        raise ValueError(f"q.shape[0] ({total_q}) must be divisible by q_len_per_req ({ql})")
+    bs = total_q // ql
+    max_wave_q = 2048
+    if total_q > max_wave_q:
+        if ql > max_wave_q:
+            raise ValueError(
+                f"q_len_per_req ({ql}) exceeds max_wave_q ({max_wave_q}) for nvfp4_cascade_shared_prefix_attn"
+            )
+        reqs_per_wave = max(1, max_wave_q // ql)
         chunks = []
-        for s in range(0, bs, 64):
-            e = min(bs, s + 64)
+        for s_req in range(0, bs, reqs_per_wave):
+            e_req = min(bs, s_req + reqs_per_wave)
             chunks.append(
                 nvfp4_cascade_shared_prefix_attn(
-                    q[s:e],
+                    q[s_req * ql : e_req * ql],
                     kv_cache,
                     shared_prefix_block_table,
                     shared_prefix_len,
-                    suffix_block_tables[s:e],
-                    suffix_seq_lens[s:e],
+                    suffix_block_tables[s_req:e_req],
+                    suffix_seq_lens[s_req:e_req],
                     kv_cache_sf=kv_cache_sf,
+                    q_len_per_req=ql,
                     kv_layout=kv_layout,
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
+                    custom_mask=None if custom_mask is None else custom_mask[s_req:e_req],
+                    workspace_buffer=workspace_buffer,
                     use_fp8_tc=use_fp8_tc,
                     use_nvfp4_qk=use_nvfp4_qk,
                 )
@@ -1854,34 +2087,141 @@ def nvfp4_cascade_shared_prefix_attn(
             return out
         return merged
 
-    lse_prefix = torch.empty((bs, num_qo_heads), dtype=torch.float32, device=q.device)
+    lse_prefix = torch.empty((total_q, num_qo_heads), dtype=torch.float32, device=q.device)
     o_prefix = nvfp4_nope_attn(
         q,
         kv_cache,
         shared_prefix_block_table,
         shared_prefix_len,
         kv_cache_sf=kv_cache_sf,
-        q_len_per_req=bs,
+        q_len_per_req=total_q,
         kv_layout=kv_layout,
         bmm1_scale=bmm1_scale,
         bmm2_scale=bmm2_scale,
         causal=False,
+        workspace_buffer=workspace_buffer,
         use_fp8_tc=use_fp8_tc,
         use_nvfp4_qk=use_nvfp4_qk,
         lse_out=lse_prefix,
     )
-    lse_suffix = torch.empty((bs, num_qo_heads), dtype=torch.float32, device=q.device)
+    lse_suffix = torch.empty((total_q, num_qo_heads), dtype=torch.float32, device=q.device)
     o_suffix = nvfp4_nope_attn(
         q,
         kv_cache,
         suffix_block_tables,
         suffix_seq_lens,
         kv_cache_sf=kv_cache_sf,
-        q_len_per_req=1,
+        q_len_per_req=ql,
         kv_layout=kv_layout,
         bmm1_scale=bmm1_scale,
         bmm2_scale=bmm2_scale,
         causal=True,
+        custom_mask=custom_mask,
+        workspace_buffer=workspace_buffer,
+        use_fp8_tc=use_fp8_tc if ql >= 5 else False,
+        use_nvfp4_qk=use_nvfp4_qk if ql >= 5 else False,
+        lse_out=lse_suffix,
+    )
+    merged_out, _ = nvfp4_cascade_prefix_merge(
+        o_prefix, lse_prefix, o_suffix, lse_suffix, out=out, lse_is_log2=True
+    )
+    return merged_out
+
+
+def bf16_cascade_shared_prefix_attn(
+    q: torch.Tensor,
+    kv_cache: Tuple[torch.Tensor, torch.Tensor],
+    shared_prefix_block_table: torch.Tensor,
+    shared_prefix_len: torch.Tensor,
+    suffix_block_tables: torch.Tensor,
+    suffix_seq_lens: torch.Tensor,
+    *,
+    q_len_per_req: int = 1,
+    kv_layout: str = "HND",
+    bmm1_scale: Optional[float] = None,
+    bmm2_scale: float = 1.0,
+    custom_mask: Optional[torch.Tensor] = None,
+    workspace_buffer: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """2-Level Shared-Prefix Cascade Decode/Verify for BF16 global KV caches (GQA=16, D=128).
+
+    Reads the shared prefix KV ONCE across all `B * q_len_per_req` query rows via
+    `bf16_swa_attn(..., window_left=-1, causal=False, lse_out=...)`, reads each request's
+    unique suffix KV via `bf16_swa_attn(..., window_left=-1, causal=True, lse_out=...)`,
+    and merges both levels via exact `nvfp4_cascade_prefix_merge(..., lse_is_log2=True)`.
+    """
+    total_q = int(q.shape[0])
+    num_qo_heads = int(q.shape[1])
+    ql = int(q_len_per_req)
+    if ql <= 0:
+        raise ValueError(f"q_len_per_req must be positive, got {ql}")
+    if total_q <= 0:
+        return q.clone() if out is None else out
+    if total_q % ql != 0:
+        raise ValueError(f"q.shape[0] ({total_q}) must be divisible by q_len_per_req ({ql})")
+    bs = total_q // ql
+    max_wave_q = 2048
+    if total_q > max_wave_q:
+        if ql > max_wave_q:
+            raise ValueError(
+                f"q_len_per_req ({ql}) exceeds max_wave_q ({max_wave_q}) for bf16_cascade_shared_prefix_attn"
+            )
+        reqs_per_wave = max(1, max_wave_q // ql)
+        chunks = []
+        for s_req in range(0, bs, reqs_per_wave):
+            e_req = min(bs, s_req + reqs_per_wave)
+            chunks.append(
+                bf16_cascade_shared_prefix_attn(
+                    q[s_req * ql : e_req * ql],
+                    kv_cache,
+                    shared_prefix_block_table,
+                    shared_prefix_len,
+                    suffix_block_tables[s_req:e_req],
+                    suffix_seq_lens[s_req:e_req],
+                    q_len_per_req=ql,
+                    kv_layout=kv_layout,
+                    bmm1_scale=bmm1_scale,
+                    bmm2_scale=bmm2_scale,
+                    custom_mask=None if custom_mask is None else custom_mask[s_req:e_req],
+                    workspace_buffer=workspace_buffer,
+                )
+            )
+        merged = torch.cat(chunks, dim=0)
+        if out is not None:
+            out.copy_(merged)
+            return out
+        return merged
+
+    lse_prefix = torch.empty((total_q, num_qo_heads), dtype=torch.float32, device=q.device)
+    o_prefix = bf16_swa_attn(
+        q,
+        kv_cache,
+        shared_prefix_block_table,
+        shared_prefix_len,
+        q_len_per_req=total_q,
+        window_left=-1,
+        kv_layout=kv_layout,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=bmm2_scale,
+        causal=False,
+        workspace_buffer=workspace_buffer,
+        lse_out=lse_prefix,
+    )
+    lse_suffix = torch.empty((total_q, num_qo_heads), dtype=torch.float32, device=q.device)
+    o_suffix = bf16_swa_attn(
+        q,
+        kv_cache,
+        suffix_block_tables,
+        suffix_seq_lens,
+        q_len_per_req=ql,
+        window_left=-1,
+        kv_layout=kv_layout,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=bmm2_scale,
+        causal=True,
+        custom_mask=custom_mask,
+        workspace_buffer=workspace_buffer,
         lse_out=lse_suffix,
     )
     merged_out, _ = nvfp4_cascade_prefix_merge(
@@ -2014,7 +2354,7 @@ def xattn_fp8_prefill_attn(
     if not ensure_nvfp4_attn_loaded() or not hasattr(torch.ops.blackwell_nvfp4, "xattn_fp8_prefill_attn"):
         raise RuntimeError("blackwell_nvfp4 xattn_fp8_prefill_attn CUDA extension is not available.")
 
-    q_c = q if q.is_contiguous() else q.contiguous()
+    q_c = q if (q.is_contiguous() or _is_aligned_ragged_q(q)) else q.contiguous()
     is_paged = block_tables is not None
     is_hnd = kv_layout.upper() == "HND"
     if is_paged:
@@ -2022,8 +2362,8 @@ def xattn_fp8_prefill_attn(
         page_size = int(k.shape[2] if is_hnd else k.shape[1])
         num_kv_heads = int(k.shape[1] if is_hnd else k.shape[2])
     else:
-        k_in = k if k.is_contiguous() else k.contiguous()
-        v_in = v if v.is_contiguous() else v.contiguous()
+        k_in = k if (k.is_contiguous() or _is_aligned_ragged_kv(k)) else k.contiguous()
+        v_in = v if (v.is_contiguous() or _is_aligned_ragged_kv(v)) else v.contiguous()
         page_size = 1
         num_kv_heads = int(k_in.shape[1])
 
@@ -2043,7 +2383,11 @@ def xattn_fp8_prefill_attn(
     score_scratch = torch.empty(
         (bs, num_qo_heads, max_q_tiles, max_kv_tiles), dtype=torch.float32, device=q_c.device
     )
-    out_buf = torch.empty_like(q_c) if out is None else (out if out.is_contiguous() else torch.empty_like(q_c))
+    out_buf = (
+        torch.empty(q_c.shape, dtype=q_c.dtype, device=q_c.device)
+        if out is None
+        else (out if out.is_contiguous() else torch.empty(q_c.shape, dtype=q_c.dtype, device=q_c.device))
+    )
 
     torch.ops.blackwell_nvfp4.xattn_fp8_prefill_attn(
         q_c,

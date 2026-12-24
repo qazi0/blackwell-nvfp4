@@ -32,7 +32,124 @@ from sglang.srt.speculative.eagle_info import EagleVerifyInput
 from sglang.srt.speculative.muse_tree_extractor import pack_local_tree_mask_into
 from sglang.srt.speculative.spec_info import SpecInputType
 
+try:
+    from blackwell_nvfp4.ops.step_controller import (
+        fused_verify_plan_prepare_out as _bw_fused_verify_plan_prepare_out,
+    )
+except Exception:  # pragma: no cover - standalone overlay fallback
+    _bw_fused_verify_plan_prepare_out = None
+
 logger = logging.getLogger(__name__)
+
+# FlashInferAttnBackend shares self.cuda_graph_qo_indptr[i] across K=16, V=64,
+# and Stage-0 K=64/128 runners. Track (verify_width, bs) per qo_buf data_ptr so
+# steady-state replays do 0 copies while mode switches refresh qo_buf cleanly.
+_LAST_QO_INDPTR_STATE: dict[int, Tuple[int, int]] = {}
+
+
+def _fast_prefill_plan_zero_copy(
+    wrapper,
+    qo_indptr: torch.Tensor,
+    paged_kv_indptr: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    paged_kv_last_page_len: torch.Tensor,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim_qk: int,
+    page_size: int,
+    head_dim_vo: Optional[int] = None,
+    custom_mask: Optional[torch.Tensor] = None,
+    causal: bool = False,
+    window_left: int = -1,
+    q_data_type="float16",
+    kv_data_type=None,
+    o_data_type=None,
+    non_blocking: bool = True,
+    fixed_split_size: Optional[int] = None,
+    prefix_len_ptr: Optional[torch.Tensor] = None,
+    token_pos_in_items_ptr: Optional[torch.Tensor] = None,
+    token_pos_in_items_len: int = 0,
+    max_item_len_ptr: Optional[torch.Tensor] = None,
+    *,
+    qo_indptr_host: torch.Tensor,
+    kv_indptr_host: torch.Tensor,
+    kv_lens_host: torch.Tensor,
+    max_q_len: int,
+    max_kv_len: int,
+    total_num_rows: int,
+    uniform_q_len: int = 0,
+    skip_last_page_copy: bool = False,
+) -> None:
+    """Zero-copy fast_prefill_plan skipping D2D self-copies when direct-packed in place."""
+    if head_dim_vo is None:
+        head_dim_vo = head_dim_qk
+    batch_size = int(paged_kv_last_page_len.shape[0])
+
+    wrapper._qo_indptr_last = total_num_rows
+    wrapper._max_q_len = max_q_len
+    wrapper._max_kv_len = max_kv_len
+    wrapper._window_left = window_left
+
+    if wrapper._max_total_num_rows is None:
+        wrapper._max_total_num_rows = total_num_rows
+
+    wrapper._batch_size = batch_size
+    wrapper._num_qo_heads = num_qo_heads
+    wrapper._num_kv_heads = num_kv_heads
+    wrapper._prefix_len_ptr = prefix_len_ptr
+    wrapper._token_pos_in_items_ptr = token_pos_in_items_ptr
+    wrapper._token_pos_in_items_len = token_pos_in_items_len
+    wrapper._max_item_len_ptr = max_item_len_ptr
+
+    if qo_indptr.data_ptr() != wrapper._qo_indptr_buf.data_ptr():
+        wrapper._qo_indptr_buf.copy_(qo_indptr, non_blocking=non_blocking)
+    if paged_kv_indptr.data_ptr() != wrapper._paged_kv_indptr_buf.data_ptr():
+        wrapper._paged_kv_indptr_buf.copy_(paged_kv_indptr, non_blocking=non_blocking)
+    if (
+        not skip_last_page_copy
+        and paged_kv_last_page_len.data_ptr()
+        != wrapper._paged_kv_last_page_len_buf.data_ptr()
+    ):
+        wrapper._paged_kv_last_page_len_buf.copy_(
+            paged_kv_last_page_len, non_blocking=non_blocking
+        )
+    if paged_kv_indices.data_ptr() != wrapper._paged_kv_indices_buf.data_ptr():
+        wrapper._paged_kv_indices_buf[: len(paged_kv_indices)].copy_(
+            paged_kv_indices,
+            non_blocking=(paged_kv_indices.device == wrapper.device) and non_blocking,
+        )
+
+    wrapper._cached_q_data_type = q_data_type
+    wrapper._cached_kv_data_type = (
+        kv_data_type if kv_data_type is not None else q_data_type
+    )
+    wrapper._cached_o_data_type = o_data_type
+    wrapper._block_tables = None
+    wrapper._eagle_verify_fp8kv_sm90_state = None
+
+    wrapper._plan_info = wrapper._cached_module.plan(
+        wrapper._float_workspace_buffer,
+        wrapper._int_workspace_buffer,
+        wrapper._pin_memory_int_workspace_buffer,
+        qo_indptr_host,
+        kv_indptr_host,
+        kv_lens_host,
+        wrapper._max_total_num_rows or total_num_rows,
+        batch_size,
+        num_qo_heads,
+        num_kv_heads,
+        page_size,
+        wrapper.is_cuda_graph_enabled,
+        head_dim_qk,
+        head_dim_vo,
+        causal,
+        window_left,
+        fixed_split_size if fixed_split_size is not None else -1,
+        False,  # disable_split_kv
+        0,  # num_colocated_ctas
+        uniform_q_len,
+        False,  # fixed_uniform_q_len
+    )
 
 
 def _resolve_flashinfer_prefill_backend(attn, model_runner):
@@ -132,17 +249,25 @@ def _wrap_wrapper_sync_free_plan(
     if getattr(orig_begin_forward, "_muse_sync_free", False):
         return True
 
-    qo_indptr_host = torch.arange(
+    use_pin_cpu = bool(torch.cuda.is_available())
+    qo_indptr_host = torch.empty(
+        bs + 1, dtype=torch.int32, device="cpu", pin_memory=use_pin_cpu
+    )
+    torch.arange(
         0,
         (bs + 1) * verify_width,
         step=verify_width,
         dtype=torch.int32,
-        device="cpu",
+        out=qo_indptr_host,
     )
-    kv_indptr_host = torch.zeros(bs + 1, dtype=torch.int32, device="cpu")
-    kv_lens_host_buf = torch.zeros(bs, dtype=torch.int32, device="cpu")
+    kv_indptr_host = torch.zeros(
+        bs + 1, dtype=torch.int32, device="cpu", pin_memory=use_pin_cpu
+    )
+    kv_lens_host_buf = torch.zeros(
+        bs, dtype=torch.int32, device="cpu", pin_memory=use_pin_cpu
+    )
     packed_indptr_host = (
-        torch.zeros(bs + 1, dtype=torch.int32, device="cpu", pin_memory=True)
+        torch.zeros(bs + 1, dtype=torch.int32, device="cpu", pin_memory=use_pin_cpu)
         if expect_custom_mask
         else None
     )
@@ -151,6 +276,31 @@ def _wrap_wrapper_sync_free_plan(
         if (is_swa and sliding_window_size is not None and sliding_window_size > 0)
         else -1
     )
+    total_q_rows = int(bs) * int(verify_width)
+    # Pre-seed constant qo_indptr_buf and page_size=1 last_page_len_buf once so
+    # direct-mask replay skips constant D2D/H2D buffer copies every round.
+    qo_buf = getattr(wrapper, "_qo_indptr_buf", None)
+    qo_buf_ptr = (
+        int(qo_buf.data_ptr())
+        if (
+            isinstance(qo_buf, torch.Tensor)
+            and int(qo_buf.numel()) == bs + 1
+            and qo_buf.dtype == torch.int32
+        )
+        else 0
+    )
+    if qo_buf_ptr != 0:
+        qo_buf.copy_(qo_indptr_host, non_blocking=True)
+        _LAST_QO_INDPTR_STATE[qo_buf_ptr] = (int(verify_width), int(bs))
+    last_page_buf = getattr(wrapper, "_paged_kv_last_page_len_buf", None)
+    last_page_preseeded = False
+    if (
+        isinstance(last_page_buf, torch.Tensor)
+        and int(last_page_buf.numel()) == bs
+        and last_page_buf.dtype == torch.int32
+    ):
+        last_page_buf.fill_(1)
+        last_page_preseeded = True
 
     def _muse_sync_free_begin_forward(*args, **kwargs):
         p_cpu = get_prefix_lens_cpu()
@@ -162,32 +312,103 @@ def _wrap_wrapper_sync_free_plan(
         if expect_custom_mask and kwargs.get("custom_mask", None) is None:
             return orig_begin_forward(*args, **kwargs)
 
-        p_i32 = (
-            p_cpu
-            if (p_cpu.dtype == torch.int32 and p_cpu.device.type == "cpu")
-            else p_cpu.to(dtype=torch.int32, device="cpu")
-        )
-        if eff_window > 0:
-            torch.clamp(p_i32, max=eff_window, out=kv_lens_host_buf)
-            kv_lens_host_buf.add_(verify_width)
+        if _bw_fused_verify_plan_prepare_out is not None:
+            max_kv_len, _total_kv, packed_total = _bw_fused_verify_plan_prepare_out(
+                p_cpu,
+                bs,
+                verify_width,
+                eff_window,
+                kv_lens_out=kv_lens_host_buf,
+                kv_indptr_out=kv_indptr_host,
+                packed_indptr_out=packed_indptr_host,
+            )
+            if expect_custom_mask and packed_total + 8 > int(
+                wrapper._custom_mask_buf.numel()
+            ):
+                return orig_begin_forward(*args, **kwargs)
         else:
-            kv_lens_host_buf.copy_(p_i32)
-            kv_lens_host_buf.add_(verify_width)
+            p_i32 = (
+                p_cpu
+                if (p_cpu.dtype == torch.int32 and p_cpu.device.type == "cpu")
+                else p_cpu.to(dtype=torch.int32, device="cpu")
+            )
+            if eff_window > 0:
+                torch.clamp(p_i32, max=eff_window, out=kv_lens_host_buf)
+                kv_lens_host_buf.add_(verify_width)
+            else:
+                kv_lens_host_buf.copy_(p_i32)
+                kv_lens_host_buf.add_(verify_width)
 
-        torch.cumsum(kv_lens_host_buf, dim=0, out=kv_indptr_host[1:])
-        max_kv_len = int(kv_lens_host_buf.max().item())
+            torch.cumsum(kv_lens_host_buf, dim=0, out=kv_indptr_host[1:])
+            max_kv_len = int(kv_lens_host_buf.max().item())
+
+            if expect_custom_mask:
+                packed_lengths = (kv_lens_host_buf * verify_width + 7) // 8
+                torch.cumsum(packed_lengths, dim=0, out=packed_indptr_host[1:])
+                packed_total = int(packed_indptr_host[-1].item())
+                if packed_total + 8 > int(wrapper._custom_mask_buf.numel()):
+                    return orig_begin_forward(*args, **kwargs)
 
         direct_ctx = (
             get_direct_mask_ctx()
             if (expect_custom_mask and get_direct_mask_ctx is not None)
             else None
         )
-        if expect_custom_mask:
-            packed_lengths = (kv_lens_host_buf * verify_width + 7) // 8
-            torch.cumsum(packed_lengths, dim=0, out=packed_indptr_host[1:])
-            packed_total = int(packed_indptr_host[-1].item())
-            if packed_total + 8 > int(wrapper._custom_mask_buf.numel()):
-                return orig_begin_forward(*args, **kwargs)
+        if expect_custom_mask and direct_ctx is not None:
+            if qo_buf_ptr != 0:
+                prev_qo = _LAST_QO_INDPTR_STATE.get(qo_buf_ptr)
+                if prev_qo is None or prev_qo[0] != verify_width or prev_qo[1] < bs:
+                    qo_buf.copy_(qo_indptr_host, non_blocking=True)
+                    _LAST_QO_INDPTR_STATE[qo_buf_ptr] = (int(verify_width), int(bs))
+            local_mask, positions_2d, prefix_lens_gpu = direct_ctx
+            wrapper._mask_indptr_buf.copy_(packed_indptr_host, non_blocking=True)
+            pack_local_tree_mask_into(
+                local_mask=local_mask,
+                positions_2d=positions_2d,
+                prefix_lens_gpu=prefix_lens_gpu,
+                kv_indptr=args[1],
+                packed_indptr=wrapper._mask_indptr_buf,
+                output=wrapper._custom_mask_buf,
+                batch_size=bs,
+                verify_width=verify_width,
+                max_kv_len=max_kv_len,
+                window_size=eff_window,
+            )
+            call_kwargs = kwargs.copy()
+            call_kwargs["custom_mask"] = None
+            page_sz = int(args[7]) if len(args) > 7 else int(kwargs.get("page_size", 1))
+            return _fast_prefill_plan_zero_copy(
+                wrapper,
+                *args,
+                qo_indptr_host=qo_indptr_host,
+                kv_indptr_host=kv_indptr_host,
+                kv_lens_host=kv_lens_host_buf,
+                max_q_len=verify_width,
+                max_kv_len=max_kv_len,
+                total_num_rows=total_q_rows,
+                skip_last_page_copy=(last_page_preseeded and page_sz == 1),
+                **call_kwargs,
+            )
+
+        if not expect_custom_mask:
+            if qo_buf_ptr != 0:
+                _LAST_QO_INDPTR_STATE[qo_buf_ptr] = (int(verify_width), int(bs))
+            page_sz = int(args[7]) if len(args) > 7 else int(kwargs.get("page_size", 1))
+            return _fast_prefill_plan_zero_copy(
+                wrapper,
+                *args,
+                qo_indptr_host=qo_indptr_host,
+                kv_indptr_host=kv_indptr_host,
+                kv_lens_host=kv_lens_host_buf,
+                max_q_len=verify_width,
+                max_kv_len=max_kv_len,
+                total_num_rows=total_q_rows,
+                skip_last_page_copy=(last_page_preseeded and page_sz == 1),
+                **kwargs,
+            )
+
+        if qo_buf_ptr != 0:
+            _LAST_QO_INDPTR_STATE[qo_buf_ptr] = (int(verify_width), int(bs))
 
         call_kwargs = dict(kwargs)
         call_kwargs["qo_indptr_host"] = qo_indptr_host
@@ -195,27 +416,7 @@ def _wrap_wrapper_sync_free_plan(
         call_kwargs["kv_lens_host"] = kv_lens_host_buf
         call_kwargs["max_q_len"] = verify_width
         call_kwargs["max_kv_len"] = max_kv_len
-        if expect_custom_mask:
-            if direct_ctx is not None:
-                local_mask, positions_2d, prefix_lens_gpu = direct_ctx
-                wrapper._mask_indptr_buf.copy_(packed_indptr_host, non_blocking=True)
-                pack_local_tree_mask_into(
-                    local_mask=local_mask,
-                    positions_2d=positions_2d,
-                    prefix_lens_gpu=prefix_lens_gpu,
-                    kv_indptr=args[1],
-                    packed_indptr=wrapper._mask_indptr_buf,
-                    output=wrapper._custom_mask_buf,
-                    batch_size=bs,
-                    verify_width=verify_width,
-                    max_kv_len=max_kv_len,
-                    window_size=eff_window,
-                )
-                # Mask buffer and indptr are already packed on GPU; skip fast_prefill_plan's
-                # flat-bool pack_verify_mask_into pass while refreshing all other plan buffers.
-                call_kwargs["custom_mask"] = None
-            else:
-                call_kwargs["uniform_verify_width"] = verify_width
+        call_kwargs["uniform_verify_width"] = verify_width
         return fast_prefill_plan(wrapper, *args, **call_kwargs)
 
     _muse_sync_free_begin_forward._muse_sync_free = True
@@ -238,7 +439,7 @@ class MuseDirectMaskVerifyInput(EagleVerifyInput):
         runner: "MuseTreeDecodeCudaGraphRunner",
         builder,
         prefix_lens_gpu: torch.Tensor,
-        prefix_lens_cpu: List[int],
+        prefix_lens_cpu,
     ) -> None:
         self._muse_runner = runner
         self._muse_builder = builder
@@ -260,10 +461,14 @@ class MuseDirectMaskVerifyInput(EagleVerifyInput):
         if runner is None or not runner.is_direct_replay_active:
             builder = getattr(self, "_muse_builder", None)
             if builder is not None and self.custom_mask is not None and self.custom_mask.numel() == 1:
+                p_cpu = self._muse_prefix_lens_cpu
+                p_cpu_list = (
+                    p_cpu.tolist() if isinstance(p_cpu, torch.Tensor) else p_cpu
+                )
                 self.custom_mask = builder.expand_custom_mask(
                     bs=int(req_pool_indices.numel()),
                     prefix_lens=self._muse_prefix_lens_gpu,
-                    prefix_lens_cpu=self._muse_prefix_lens_cpu,
+                    prefix_lens_cpu=p_cpu_list,
                 )
             return super().generate_attn_arg_prefill(
                 req_pool_indices=req_pool_indices,
@@ -275,20 +480,35 @@ class MuseDirectMaskVerifyInput(EagleVerifyInput):
                 window=window,
             )
 
-        device = req_pool_indices.device
         batch_size = int(req_pool_indices.numel())
-        qo_indptr, cum_kv_seq_len = runner.get_direct_indptr_bufs(
-            batch_size, is_swa=(window is not None)
-        )
-        widened_lens = paged_kernel_lens + self.draft_token_num
-        torch.cumsum(widened_lens, dim=0, dtype=torch.int32, out=cum_kv_seq_len[1:])
-
+        is_swa = window is not None
         total_tokens = paged_kernel_lens_sum + self.draft_token_num * batch_size
-        kv_indices = torch.empty(total_tokens, dtype=torch.int32, device=device)
+        qo_indptr, cum_kv_seq_len, widened_lens, kv_indices = (
+            runner.get_direct_target_bufs(
+                batch_size,
+                total_tokens,
+                is_swa=is_swa,
+                lens_dtype=paged_kernel_lens.dtype,
+            )
+        )
+        if batch_size == 1 and paged_kernel_lens.dtype == torch.int32:
+            # For bs=1 int32 lengths, cum_kv_seq_len[1:] IS widened_lens; skip
+            # the separate widened_lens write and CUB DeviceScan cumsum kernel.
+            torch.add(paged_kernel_lens, self.draft_token_num, out=cum_kv_seq_len[1:])
+            pack_seq_lens = cum_kv_seq_len[1:]
+        elif batch_size == 1:
+            torch.add(paged_kernel_lens, self.draft_token_num, out=widened_lens)
+            cum_kv_seq_len[1:].copy_(widened_lens)
+            pack_seq_lens = widened_lens
+        else:
+            torch.add(paged_kernel_lens, self.draft_token_num, out=widened_lens)
+            torch.cumsum(widened_lens, dim=0, dtype=torch.int32, out=cum_kv_seq_len[1:])
+            pack_seq_lens = widened_lens
+
         runner_ids.pack_read_stream(
             plan,
             req_pool_indices=req_pool_indices,
-            seq_lens=widened_lens,
+            seq_lens=pack_seq_lens,
             indptr=cum_kv_seq_len,
             out=kv_indices,
             kind=kind,
@@ -343,6 +563,9 @@ class MuseTreeDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         self._sync_free_bs_set: set[int] = set()
         self._direct_qo_indptr_bufs: dict[int, torch.Tensor] = {}
         self._direct_kv_indptr_bufs: dict[Tuple[int, bool], torch.Tensor] = {}
+        self._direct_widened_lens_bufs: dict[Tuple[int, bool, torch.dtype], torch.Tensor] = {}
+        self._direct_kv_indices_bufs: dict[Tuple[int, bool], torch.Tensor] = {}
+        self._direct_wrappers: dict[Tuple[int, bool], object] = {}
         real_attn = model_runner.attn_backend
         proxy_attn = _NoResetAttnBackendProxy(real_attn)
 
@@ -390,6 +613,16 @@ class MuseTreeDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         self._replay_prefix_lens_cpu = prefix_lens_cpu
         self._replay_direct_mask_ctx = direct_mask_ctx
 
+    def replay_prepare(self, forward_batch: ForwardBatch, *args, **kwargs):
+        # Guarantee host-known seq_lens_cpu is present during replay_prepare so
+        # FlashInfer update_sliding_window never falls back to blocking .sum().item().
+        if (
+            getattr(forward_batch, "seq_lens_cpu", None) is None
+            and self._replay_prefix_lens_cpu is not None
+        ):
+            forward_batch.seq_lens_cpu = self._replay_prefix_lens_cpu
+        return super().replay_prepare(forward_batch, *args, **kwargs)
+
     @property
     def is_direct_replay_active(self) -> bool:
         return (
@@ -416,6 +649,47 @@ class MuseTreeDecodeCudaGraphRunner(DecodeCudaGraphRunner):
             kv = torch.zeros((bs + 1,), dtype=torch.int32, device=self.device)
             self._direct_kv_indptr_bufs[key] = kv
         return qo, kv
+
+    def get_direct_target_bufs(
+        self,
+        bs: int,
+        total_tokens: int,
+        *,
+        is_swa: bool,
+        lens_dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return zero-alloc `(qo_indptr, kv_indptr, widened_lens, kv_indices)` directly
+        aliasing the captured FlashInfer wrapper buffers when capacity fits, eliminating
+        per-step GPU allocations and redundant D2D buffer copies."""
+        key = (int(bs), bool(is_swa))
+        w_key = (int(bs), bool(is_swa), lens_dtype)
+        widened_lens = self._direct_widened_lens_bufs.get(w_key)
+        if widened_lens is None:
+            widened_lens = torch.empty((bs,), dtype=lens_dtype, device=self.device)
+            self._direct_widened_lens_bufs[w_key] = widened_lens
+
+        wrapper = self._direct_wrappers.get(key)
+        if wrapper is not None:
+            qo_buf = getattr(wrapper, "_qo_indptr_buf", None)
+            kv_ind_buf = getattr(wrapper, "_paged_kv_indptr_buf", None)
+            kv_idx_buf = getattr(wrapper, "_paged_kv_indices_buf", None)
+            if (
+                isinstance(qo_buf, torch.Tensor)
+                and isinstance(kv_ind_buf, torch.Tensor)
+                and isinstance(kv_idx_buf, torch.Tensor)
+                and int(qo_buf.numel()) == bs + 1
+                and int(kv_ind_buf.numel()) == bs + 1
+                and int(kv_idx_buf.numel()) >= int(total_tokens)
+            ):
+                return qo_buf, kv_ind_buf, widened_lens, kv_idx_buf[:total_tokens]
+
+        qo, kv_ind = self.get_direct_indptr_bufs(bs, is_swa=is_swa)
+        kv_idx = self._direct_kv_indices_bufs.get(key)
+        if kv_idx is None or int(kv_idx.numel()) < int(total_tokens):
+            cap = max(int(total_tokens), 4096 if is_swa else 16384)
+            kv_idx = torch.empty((cap,), dtype=torch.int32, device=self.device)
+            self._direct_kv_indices_bufs[key] = kv_idx
+        return qo, kv_ind, widened_lens, kv_idx[:total_tokens]
 
     def _install_sync_free_verify_plan(self) -> None:
         attn, sw_size = _resolve_flashinfer_prefill_backend(
@@ -452,6 +726,7 @@ class MuseTreeDecodeCudaGraphRunner(DecodeCudaGraphRunner):
                 ):
                     hooked += 1
                     bs_hooked += 1
+                    self._direct_wrappers[(int(bs), bool(is_swa))] = w
             if bs_hooked == len(wrappers):
                 self._sync_free_bs_set.add(int(bs))
         self._sync_free_wrappers_hooked = hooked
@@ -578,6 +853,14 @@ class MuseLinearStage0CudaGraphRunner(DecodeCudaGraphRunner):
         self, prefix_lens_cpu: Optional[torch.Tensor]
     ) -> None:
         self._replay_prefix_lens_cpu = prefix_lens_cpu
+
+    def replay_prepare(self, forward_batch: ForwardBatch, *args, **kwargs):
+        if (
+            getattr(forward_batch, "seq_lens_cpu", None) is None
+            and self._replay_prefix_lens_cpu is not None
+        ):
+            forward_batch.seq_lens_cpu = self._replay_prefix_lens_cpu
+        return super().replay_prepare(forward_batch, *args, **kwargs)
 
     def _install_sync_free_verify_plan(self) -> None:
         attn, sw_size = _resolve_flashinfer_prefill_backend(

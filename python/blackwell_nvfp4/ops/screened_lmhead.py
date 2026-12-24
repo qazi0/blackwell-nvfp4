@@ -495,6 +495,258 @@ def csv_decode_exact_argmax_ref(
 # Phase 3 SM120a silicon profiling proved EC-Screen beats dense BF16 lm_head by 1.57x-1.59x
 # at M=1..4, while dense GEMM wins at M >= 8. Default fast-path routing gates to M <= 4.
 EC_SCREEN_FAST_MAX_M = 4
+# CSV-Decode fast-path default cap (5.48x @ M=1, 2.0x+ @ M=8; raise via BLACKWELL_NVFP4_CSV_MAX_M
+# once batched union-cluster break-even M is validated on target model weights).
+CSV_DECODE_FAST_MAX_M = 8
+
+
+def _e2m1_lut_torch(device):
+    return torch.tensor(_E2M1_TABLE, dtype=torch.float32, device=device)
+
+
+def dequant_nvfp4_rows_torch(
+    w_fp4: "torch.Tensor",
+    w_sf: "torch.Tensor",
+    w_global_scale: "torch.Tensor",
+) -> "torch.Tensor":
+    """Dequantize row-major NVFP4 `[R, H // 2]` + E4M3FN scales `[R, H // 16]` -> FP32 `[R, H]`."""
+    if not _HAS_TORCH:
+        raise RuntimeError("PyTorch is required for dequant_nvfp4_rows_torch")
+    dev = w_fp4.device
+    lut = _e2m1_lut_torch(dev)
+    w_u8 = w_fp4.view(torch.uint8)
+    lo = lut[(w_u8 & 0x0F).to(torch.long)]
+    hi = lut[((w_u8 >> 4) & 0x0F).to(torch.long)]
+    # Interleave [lo, hi] along last dim -> [R, H]
+    vals = torch.stack((lo, hi), dim=-1).reshape(int(w_u8.shape[0]), -1)
+    sf_u8 = w_sf.view(torch.uint8)
+    # Match kernel saturated scale clamp: map E4M3FN NaN byte 0x7F -> 0x7E (448.0f).
+    sf_clean = torch.where((sf_u8 & 0x7F) == 0x7F, sf_u8 ^ 1, sf_u8)
+    sf_f32 = sf_clean.view(torch.float8_e4m3fn).to(torch.float32)
+    gscale = float(w_global_scale.reshape(-1)[0].item())
+    eff = (sf_f32 * gscale).unsqueeze(-1)
+    return (vals.reshape(int(w_u8.shape[0]), -1, 16) * eff).reshape(int(w_u8.shape[0]), -1)
+
+
+def build_csv_clusters_torch(
+    w_weight: "torch.Tensor",
+    *,
+    num_clusters: int = 256,
+    iters: int = 10,
+    gamma_h: float = DEFAULT_GAMMA_H,
+    is_nvfp4: bool = False,
+    w_sf: Optional["torch.Tensor"] = None,
+    w_global_scale: Optional["torch.Tensor"] = None,
+    chunk_rows: int = 32768,
+) -> dict:
+    """Fast vectorized PyTorch (CPU or CUDA) builder for certified CSV-Decode spherical clusters.
+
+    Computes exact radii against the actual BF16-rounded centroids stored on device plus
+    Higham rounding margin (`gamma_h * (||w||_2 + ||c||_2)`) and `* 1.0001 + 1e-7`,
+    guaranteeing 100% mathematically lossless exact argmax for both NVFP4 and BF16 lm_head.
+    """
+    if not _HAS_TORCH:
+        raise RuntimeError("PyTorch is required for build_csv_clusters_torch")
+    dev = w_weight.device
+    V = int(w_weight.shape[0])
+    H = int(w_weight.shape[1]) * 2 if is_nvfp4 else int(w_weight.shape[1])
+    C = max(1, min(int(num_clusters), V))
+    if is_nvfp4:
+        if w_sf is None or w_global_scale is None:
+            raise ValueError("is_nvfp4=True requires w_sf and w_global_scale")
+        w_sf_c = w_sf.contiguous()
+        w_gs_c = w_global_scale.reshape(1).to(dtype=torch.float32, device=dev).contiguous()
+    else:
+        w_sf_c = None
+        w_gs_c = None
+    w_c = w_weight.contiguous()
+
+    def _get_f32_chunk(start: int, end: int) -> "torch.Tensor":
+        if is_nvfp4:
+            return dequant_nvfp4_rows_torch(w_c[start:end], w_sf_c[start:end], w_gs_c)
+        return w_c[start:end].to(torch.float32)
+
+    # Deterministic stride initialization across V.
+    step = max(1, V // C)
+    init_idx = torch.tensor([(c * step) % V for c in range(C)], dtype=torch.long, device=dev)
+    if is_nvfp4:
+        centroids = dequant_nvfp4_rows_torch(w_c[init_idx], w_sf_c[init_idx], w_gs_c)
+    else:
+        centroids = w_c[init_idx].to(torch.float32).clone()
+
+    assign = torch.zeros((V,), dtype=torch.long, device=dev)
+    for _ in range(max(1, int(iters))):
+        c_norm2 = (centroids * centroids).sum(dim=-1)  # [C]
+        sums = torch.zeros((C, H), dtype=torch.float32, device=dev)
+        counts = torch.zeros((C,), dtype=torch.long, device=dev)
+        changed = False
+        for s in range(0, V, chunk_rows):
+            e = min(V, s + chunk_rows)
+            blk = _get_f32_chunk(s, e)  # [B, H]
+            # argmin ||x - c||^2 = argmin (||c||^2 - 2 x.c)
+            dots = torch.matmul(blk, centroids.T)  # [B, C]
+            dist_score = c_norm2.unsqueeze(0) - 2.0 * dots
+            blk_assign = dist_score.argmin(dim=-1)
+            if not changed and not torch.equal(blk_assign, assign[s:e]):
+                changed = True
+            assign[s:e] = blk_assign
+            sums.index_add_(0, blk_assign, blk)
+            counts.index_add_(0, blk_assign, torch.ones_like(blk_assign))
+        non_empty = counts > 0
+        if non_empty.any():
+            centroids[non_empty] = sums[non_empty] / counts[non_empty].to(torch.float32).unsqueeze(-1)
+        if not changed:
+            break
+
+    # Store centroids in BF16 and measure certified radii strictly against BF16-rounded centroids!
+    centroids_bf16 = centroids.to(torch.bfloat16).contiguous()
+    centroids_eval = centroids_bf16.to(torch.float32)
+    cen_norms = torch.linalg.vector_norm(centroids_eval, dim=-1)  # [C]
+
+    # Stable cluster ordering: group rows by assigned cluster ID.
+    perm = torch.argsort(assign, stable=True)
+    counts = torch.bincount(assign, minlength=C)
+    cluster_offsets = torch.zeros((C + 1,), dtype=torch.int32, device=dev)
+    cluster_offsets[1:] = torch.cumsum(counts, dim=0).to(torch.int32)
+    cluster_orig_ids = perm.to(torch.int32).contiguous()
+    orig_to_reordered = torch.empty((V,), dtype=torch.int32, device=dev)
+    orig_to_reordered[perm] = torch.arange(V, dtype=torch.int32, device=dev)
+
+    w_reordered = w_c[perm].contiguous()
+    w_sf_reordered = w_sf_c[perm].contiguous() if is_nvfp4 and w_sf_c is not None else None
+
+    # Compute airtight per-cluster Cauchy-Schwarz + Higham radii in chunks.
+    cluster_radii = torch.zeros((C,), dtype=torch.float32, device=dev)
+    assign_reord = assign[perm]
+    for s in range(0, V, chunk_rows):
+        e = min(V, s + chunk_rows)
+        if is_nvfp4:
+            blk = dequant_nvfp4_rows_torch(w_reordered[s:e], w_sf_reordered[s:e], w_gs_c)
+        else:
+            blk = w_reordered[s:e].to(torch.float32)
+        c_ids = assign_reord[s:e]
+        diff = blk - centroids_eval[c_ids]
+        diff_norm = torch.linalg.vector_norm(diff, dim=-1)
+        row_norm = torch.linalg.vector_norm(blk, dim=-1)
+        safe_r = (diff_norm + float(gamma_h) * (row_norm + cen_norms[c_ids])) * 1.0001 + 1.0e-7
+        cluster_radii.scatter_reduce_(0, c_ids, safe_r, reduce="amax", include_self=True)
+
+    return {
+        "w_reordered": w_reordered,
+        "w_sf_reordered": w_sf_reordered,
+        "w_global_scale": w_gs_c,
+        "centroids": centroids_bf16,
+        "cluster_radii": cluster_radii.contiguous(),
+        "cluster_offsets": cluster_offsets.contiguous(),
+        "cluster_orig_ids": cluster_orig_ids,
+        "orig_to_reordered": orig_to_reordered.contiguous(),
+        "is_nvfp4": bool(is_nvfp4),
+    }
+
+
+def build_ec_screen_tables_torch(
+    w_exact_bf16: "torch.Tensor",
+    *,
+    chunk_rows: int = 16384,
+) -> dict:
+    """Fast vectorized PyTorch (CPU or CUDA) builder for certified EC-Screen NVFP4 shadow tables."""
+    if not _HAS_TORCH:
+        raise RuntimeError("PyTorch is required for build_ec_screen_tables_torch")
+    dev = w_exact_bf16.device
+    w_c = w_exact_bf16.contiguous()
+    V, H = int(w_c.shape[0]), int(w_c.shape[1])
+    if (H % 128) != 0:
+        raise ValueError(f"EC-Screen requires H % 128 == 0, got {H}")
+
+    max_abs = float(w_c.abs().amax().to(torch.float32).item())
+    w_global_scale_val = (max_abs / (448.0 * 6.0)) if max_abs > 1e-30 else 1.0
+    inv_global = 1.0 / w_global_scale_val
+    w_global_scale = torch.tensor([w_global_scale_val], dtype=torch.float32, device=dev)
+
+    w_fp4 = torch.empty((V, H // 2), dtype=torch.uint8, device=dev)
+    w_sf = torch.empty((V, H // 16), dtype=torch.uint8, device=dev)
+    e_norms = torch.empty((V, EC_NUM_BLOCKS), dtype=torch.float32, device=dev)
+    w_norms = torch.empty((V, EC_NUM_BLOCKS), dtype=torch.float32, device=dev)
+
+    e2m1_pos_mids = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=torch.float32, device=dev)
+    lut = _e2m1_lut_torch(dev)
+    block_len = H // EC_NUM_BLOCKS
+
+    for s in range(0, V, chunk_rows):
+        e = min(V, s + chunk_rows)
+        rows_f = w_c[s:e].to(torch.float32)
+        B = e - s
+        g16 = rows_f.view(B, H // 16, 16)
+        amax = g16.abs().amax(dim=-1)
+        sf_raw = (amax / 6.0) * inv_global
+        sf_fp8 = sf_raw.clamp(max=448.0).to(torch.float8_e4m3fn)
+        sf_u8 = sf_fp8.view(torch.uint8) & 0x7F
+        w_sf[s:e] = sf_u8
+        eff_scale = sf_u8.view(torch.float8_e4m3fn).to(torch.float32) * w_global_scale_val
+        inv_eff = torch.where(eff_scale > 0.0, 1.0 / eff_scale.clamp(min=1e-30), torch.zeros_like(eff_scale))
+        scaled = g16 * inv_eff.unsqueeze(-1)
+        sign_bit = ((scaled < 0.0).to(torch.uint8)) << 3
+        mag_code = torch.bucketize(scaled.abs(), e2m1_pos_mids).to(torch.uint8)
+        codes = (sign_bit | mag_code).view(B, H // 2, 2)
+        packed = codes[..., 0] | (codes[..., 1] << 4)
+        w_fp4[s:e] = packed
+
+        shadow = (lut[codes.to(torch.long)].view(B, H // 16, 16) * eff_scale.unsqueeze(-1)).view(B, H)
+        diff = (rows_f - shadow).view(B, EC_NUM_BLOCKS, block_len)
+        e_norms[s:e] = torch.linalg.vector_norm(diff, dim=-1) * 1.0001 + 1.0e-7
+        w_norms[s:e] = torch.linalg.vector_norm(rows_f.view(B, EC_NUM_BLOCKS, block_len), dim=-1)
+
+    return {
+        "w_exact": w_c,
+        "w_fp4": w_fp4,
+        "w_sf": w_sf,
+        "w_global_scale": w_global_scale,
+        "e_norms": e_norms,
+        "w_norms": w_norms,
+    }
+
+
+def allocate_csv_decode_scratch(device, max_m: int, num_clusters: int) -> dict:
+    """Pre-allocate CUDA-graph-safe scratch buffers for csv_decode_lmhead up to `max_m`."""
+    if not _HAS_TORCH:
+        raise RuntimeError("PyTorch is required for allocate_csv_decode_scratch")
+    M = max(1, int(max_m))
+    C = max(1, int(num_clusters))
+    return {
+        "x_norm": torch.empty((M,), dtype=torch.float32, device=device),
+        "seed_best_id": torch.empty((M,), dtype=torch.int32, device=device),
+        "seed_best_logit": torch.empty((M,), dtype=torch.float32, device=device),
+        "active_mask": torch.empty((M, C), dtype=torch.uint8, device=device),
+        "cluster_best_id": torch.empty((M, C), dtype=torch.int32, device=device),
+        "cluster_best_logit": torch.empty((M, C), dtype=torch.float32, device=device),
+        "out_token": torch.empty((M,), dtype=torch.int32, device=device),
+        "out_logit": torch.empty((M,), dtype=torch.float32, device=device),
+        "num_active_clusters": torch.empty((M,), dtype=torch.int32, device=device),
+    }
+
+
+def allocate_ec_screen_scratch(device, max_m: int, vocab_size: int, cand_k: int = 32) -> dict:
+    """Pre-allocate CUDA-graph-safe scratch buffers for ec_screen_lmhead up to `max_m`."""
+    if not _HAS_TORCH:
+        raise RuntimeError("PyTorch is required for allocate_ec_screen_scratch")
+    M = max(1, int(max_m))
+    V = max(1, int(vocab_size))
+    num_tiles = (V + EC_ROWS_PER_TILE - 1) // EC_ROWS_PER_TILE
+    CK = max(1, int(cand_k))
+    return {
+        "x_norms": torch.empty((M, EC_NUM_BLOCKS), dtype=torch.float32, device=device),
+        "upper_all": torch.empty((M, V), dtype=torch.float32, device=device),
+        "tile_top_ids": torch.empty((M, num_tiles, EC_TILE_TOPK), dtype=torch.int32, device=device),
+        "tile_top_upper": torch.empty((M, num_tiles, EC_TILE_TOPK), dtype=torch.float32, device=device),
+        "tile_u_outside": torch.empty((M, num_tiles), dtype=torch.float32, device=device),
+        "cand_ids": torch.empty((M, CK), dtype=torch.int32, device=device),
+        "cand_upper": torch.empty((M, CK), dtype=torch.float32, device=device),
+        "cand_exact_logits": torch.empty((M, CK), dtype=torch.float32, device=device),
+        "u_outside": torch.empty((M,), dtype=torch.float32, device=device),
+        "out_token": torch.empty((M,), dtype=torch.int32, device=device),
+        "out_logit": torch.empty((M,), dtype=torch.float32, device=device),
+        "certified": torch.empty((M,), dtype=torch.int32, device=device),
+    }
 
 
 def is_ec_screen_eligible(
@@ -515,8 +767,9 @@ def is_ec_screen_raw_op_eligible(M: int, V: int, H: int, cand_k: int = 32) -> bo
     return is_ec_screen_eligible(M, V, H, cand_k=cand_k, max_m=64)
 
 
-def is_csv_decode_eligible(M: int, V: int, H: int, C: int) -> bool:
-    return 1 <= M <= 64 and V >= 1 and C >= 1 and H >= 32 and (H % 32 == 0)
+def is_csv_decode_eligible(M: int, V: int, H: int, C: int, *, max_m: int = 64) -> bool:
+    eff_max_m = min(64, max(1, int(max_m)))
+    return 1 <= M <= eff_max_m and V >= 1 and C >= 1 and H >= 32 and (H % 32 == 0)
 
 
 if _HAS_TORCH:
@@ -533,6 +786,22 @@ if _HAS_TORCH:
             pass
 
     _register_screened_fakes()
+
+
+def _slice_scratch_leading(buf_t, expected_shape):
+    if (
+        buf_t.ndim == len(expected_shape)
+        and tuple(buf_t.shape[1:]) == tuple(expected_shape[1:])
+        and int(buf_t.shape[0]) > int(expected_shape[0])
+    ):
+        return buf_t[: int(expected_shape[0])]
+    return buf_t
+
+
+def _get_scratch_buf(buf: dict, key: str, expected_shape: Tuple[int, ...], dtype, dev):
+    if key in buf and buf[key] is not None:
+        return _slice_scratch_leading(buf[key], expected_shape)
+    return torch.empty(expected_shape, dtype=dtype, device=dev)
 
 
 def ec_screen_lmhead(
@@ -587,38 +856,22 @@ def ec_screen_lmhead(
     num_tiles = (V + EC_ROWS_PER_TILE - 1) // EC_ROWS_PER_TILE
     buf = scratch if scratch is not None else {}
 
-    x_norms = buf["x_norms"] if "x_norms" in buf else torch.empty((M, EC_NUM_BLOCKS), dtype=torch.float32, device=dev)
-    upper_all = buf["upper_all"] if "upper_all" in buf else torch.empty((M, V), dtype=torch.float32, device=dev)
-    tile_top_ids = (
-        buf["tile_top_ids"]
-        if "tile_top_ids" in buf
-        else torch.empty((M, num_tiles, EC_TILE_TOPK), dtype=torch.int32, device=dev)
-    )
-    tile_top_upper = (
-        buf["tile_top_upper"]
-        if "tile_top_upper" in buf
-        else torch.empty((M, num_tiles, EC_TILE_TOPK), dtype=torch.float32, device=dev)
-    )
-    tile_u_outside = (
-        buf["tile_u_outside"]
-        if "tile_u_outside" in buf
-        else torch.empty((M, num_tiles), dtype=torch.float32, device=dev)
-    )
-    cand_ids = buf["cand_ids"] if "cand_ids" in buf else torch.empty((M, cand_k), dtype=torch.int32, device=dev)
-    cand_upper = buf["cand_upper"] if "cand_upper" in buf else torch.empty((M, cand_k), dtype=torch.float32, device=dev)
+    x_norms = _get_scratch_buf(buf, "x_norms", (M, EC_NUM_BLOCKS), torch.float32, dev)
+    upper_all = _get_scratch_buf(buf, "upper_all", (M, V), torch.float32, dev)
+    tile_top_ids = _get_scratch_buf(buf, "tile_top_ids", (M, num_tiles, EC_TILE_TOPK), torch.int32, dev)
+    tile_top_upper = _get_scratch_buf(buf, "tile_top_upper", (M, num_tiles, EC_TILE_TOPK), torch.float32, dev)
+    tile_u_outside = _get_scratch_buf(buf, "tile_u_outside", (M, num_tiles), torch.float32, dev)
+    cand_ids = _get_scratch_buf(buf, "cand_ids", (M, cand_k), torch.int32, dev)
+    cand_upper = _get_scratch_buf(buf, "cand_upper", (M, cand_k), torch.float32, dev)
     cand_exact = (
-        (
-            buf["cand_exact_logits"]
-            if "cand_exact_logits" in buf
-            else torch.empty((M, cand_k), dtype=torch.float32, device=dev)
-        )
+        _get_scratch_buf(buf, "cand_exact_logits", (M, cand_k), torch.float32, dev)
         if return_cand_logits
         else None
     )
-    u_outside = buf["u_outside"] if "u_outside" in buf else torch.empty((M,), dtype=torch.float32, device=dev)
-    out_token = buf["out_token"] if "out_token" in buf else torch.empty((M,), dtype=torch.int32, device=dev)
-    out_logit = buf["out_logit"] if "out_logit" in buf else torch.empty((M,), dtype=torch.float32, device=dev)
-    certified = buf["certified"] if "certified" in buf else torch.empty((M,), dtype=torch.int32, device=dev)
+    u_outside = _get_scratch_buf(buf, "u_outside", (M,), torch.float32, dev)
+    out_token = _get_scratch_buf(buf, "out_token", (M,), torch.int32, dev)
+    out_logit = _get_scratch_buf(buf, "out_logit", (M,), torch.float32, dev)
+    certified = _get_scratch_buf(buf, "certified", (M,), torch.int32, dev)
 
     torch.ops.blackwell_nvfp4.ec_screen_lmhead(
         x, w_exact, w_fp4, w_sf, w_global_scale, e_norms, w_norms,
@@ -658,27 +911,15 @@ def csv_decode_lmhead(
     dev = x.device
     buf = scratch if scratch is not None else {}
 
-    x_norm = buf["x_norm"] if "x_norm" in buf else torch.empty((M,), dtype=torch.float32, device=dev)
-    seed_best_id = buf["seed_best_id"] if "seed_best_id" in buf else torch.empty((M,), dtype=torch.int32, device=dev)
-    seed_best_logit = (
-        buf["seed_best_logit"] if "seed_best_logit" in buf else torch.empty((M,), dtype=torch.float32, device=dev)
-    )
-    active_mask = buf["active_mask"] if "active_mask" in buf else torch.empty((M, C), dtype=torch.uint8, device=dev)
-    cluster_best_id = (
-        buf["cluster_best_id"] if "cluster_best_id" in buf else torch.empty((M, C), dtype=torch.int32, device=dev)
-    )
-    cluster_best_logit = (
-        buf["cluster_best_logit"]
-        if "cluster_best_logit" in buf
-        else torch.empty((M, C), dtype=torch.float32, device=dev)
-    )
-    out_token = buf["out_token"] if "out_token" in buf else torch.empty((M,), dtype=torch.int32, device=dev)
-    out_logit = buf["out_logit"] if "out_logit" in buf else torch.empty((M,), dtype=torch.float32, device=dev)
-    num_active = (
-        buf["num_active_clusters"]
-        if "num_active_clusters" in buf
-        else torch.empty((M,), dtype=torch.int32, device=dev)
-    )
+    x_norm = _get_scratch_buf(buf, "x_norm", (M,), torch.float32, dev)
+    seed_best_id = _get_scratch_buf(buf, "seed_best_id", (M,), torch.int32, dev)
+    seed_best_logit = _get_scratch_buf(buf, "seed_best_logit", (M,), torch.float32, dev)
+    active_mask = _get_scratch_buf(buf, "active_mask", (M, C), torch.uint8, dev)
+    cluster_best_id = _get_scratch_buf(buf, "cluster_best_id", (M, C), torch.int32, dev)
+    cluster_best_logit = _get_scratch_buf(buf, "cluster_best_logit", (M, C), torch.float32, dev)
+    out_token = _get_scratch_buf(buf, "out_token", (M,), torch.int32, dev)
+    out_logit = _get_scratch_buf(buf, "out_logit", (M,), torch.float32, dev)
+    num_active = _get_scratch_buf(buf, "num_active_clusters", (M,), torch.int32, dev)
 
     torch.ops.blackwell_nvfp4.csv_decode_lmhead(
         x, w_reordered, w_sf_reordered, w_global_scale,

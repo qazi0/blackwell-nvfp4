@@ -21,6 +21,16 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:  # pragma: no cover - CPU-only local test environments
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
+
 from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_func
 from sglang.kernels.ops.speculative.dflash import (
     compute_dflash_correct_drafts_and_bonus,
@@ -76,6 +86,10 @@ try:
     from blackwell_nvfp4.ops.suffix_shadow import (
         ForcedTokenExtractor as _BWForcedTokenExtractor,
     )
+    from blackwell_nvfp4.ops.step_controller import (
+        PinnedSpecStepController as _BWPinnedSpecStepController,
+        fused_verify_plan_prepare_out as _bw_fused_verify_plan_prepare_out,
+    )
 
     _HAS_BW_V03_SPEC = True
 except Exception:  # pragma: no cover - standalone overlay fallback
@@ -87,6 +101,8 @@ except Exception:  # pragma: no cover - standalone overlay fallback
     _BW_TREE_SCORE_DICE = 2
     _BWDFlashTreeBuilder = None  # type: ignore[assignment]
     _BWForcedTokenExtractor = None  # type: ignore[assignment]
+    _BWPinnedSpecStepController = None  # type: ignore[assignment]
+    _bw_fused_verify_plan_prepare_out = None  # type: ignore[assignment]
 
     def _bw_resolve_spec_mode() -> str:
         raw = os.environ.get("BLACKWELL_NVFP4_SPEC_MODE", "ze").strip().lower()
@@ -116,12 +132,87 @@ except Exception:  # pragma: no cover - standalone overlay fallback
 logger = logging.getLogger(__name__)
 
 
+if _HAS_TRITON:
+
+    @triton.jit
+    def _fused_tree_accept_extract_kernel(
+        predict_ptr,
+        accept_index_ptr,
+        accept_lens_ptr,
+        prefix_lens_ptr,
+        out_tokens_ptr,
+        bonus_ptr,
+        new_seq_lens_ptr,
+        safe_idx_ptr,
+        positions_ptr,
+        stride_ai_b,
+        stride_ai_d,
+        D: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Fused 1-CTA-per-row extraction of tree accepted tokens, bonus token,
+        new_seq_lens, clamped safe_idx, and commit positions (replaces 13 eager ops)."""
+        b = tl.program_id(0).to(tl.int64)
+        k = tl.arange(0, BLOCK_D).to(tl.int64)
+        mask = k < D
+
+        raw_idx = tl.load(
+            accept_index_ptr + b * stride_ai_b + k * stride_ai_d,
+            mask=mask,
+            other=0,
+        ).to(tl.int64)
+        safe_idx = tl.where(raw_idx < 0, 0, raw_idx)
+        tl.store(safe_idx_ptr + b * D + k, safe_idx, mask=mask)
+
+        tok = tl.load(predict_ptr + safe_idx, mask=mask, other=0).to(tl.int64)
+        tl.store(out_tokens_ptr + b * D + k, tok, mask=mask)
+
+        pref_native = tl.load(prefix_lens_ptr + b)
+        pref_i64 = pref_native.to(tl.int64)
+        tl.store(positions_ptr + b * D + k, pref_i64 + k, mask=mask)
+
+        acc_len = tl.load(accept_lens_ptr + b).to(tl.int64)
+        last_col = tl.where(acc_len > 0, acc_len - 1, 0)
+        last_col = tl.where(last_col < D, last_col, D - 1)
+        raw_last = tl.load(
+            accept_index_ptr + b * stride_ai_b + last_col * stride_ai_d
+        ).to(tl.int64)
+        safe_last = tl.where(raw_last < 0, 0, raw_last)
+        bon = tl.load(predict_ptr + safe_last).to(tl.int64)
+        tl.store(bonus_ptr + b, bon)
+        tl.store(new_seq_lens_ptr + b, pref_native + acc_len.to(pref_native.dtype))
+
+
+def _extract_tree_accept_and_positions_py(
+    *,
+    predict: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_lens: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    bs_arange: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reference PyTorch implementation of fused tree accept/position extraction."""
+    bs = int(accept_index.shape[0])
+    depth = int(accept_index.shape[1])
+    safe_idx = accept_index.clamp(min=0).to(torch.int64)
+    out_tokens_2d = predict[safe_idx].to(torch.int64)
+    last_col = (accept_lens - 1).clamp(min=0, max=max(0, depth - 1)).to(torch.int64)
+    bonus_tokens = out_tokens_2d[bs_arange[:bs], last_col]
+    new_seq_lens = prefix_lens + accept_lens.to(prefix_lens.dtype)
+    positions_2d = (
+        prefix_lens[:, None].to(torch.int64)
+        + torch.arange(depth, dtype=torch.int64, device=prefix_lens.device)[None, :]
+    )
+    return out_tokens_2d, bonus_tokens, new_seq_lens, safe_idx, positions_2d
+
+
 class MuseHybridSpecController:
     """Orchestrates Stage-0 suffix lookup and Stage-1 V=64 DFlash-2 tree verification."""
 
     def __init__(self, worker) -> None:
         self.worker = worker
         self.device = worker.device
+        self._is_cuda_device = torch.device(self.device).type == "cuda"
         self.stage0_suffix = os.environ.get("MUSE_TURBO_STAGE0_SUFFIX", "1") == "1"
         self.stage1_tree = os.environ.get("MUSE_TURBO_STAGE1_TREE", "1") == "1"
         spec_attn_mode = getattr(
@@ -174,6 +265,24 @@ class MuseHybridSpecController:
         self._req_session_keys: Dict[str, int] = {}
         self._req_last_out_ids: Dict[str, Any] = {}
         self._v3_tree_builder: Optional[Any] = None
+        self._v3_gpu_suffix_lens: List[int] = [0] * self.max_bs
+        self._v3_gpu_ff_lens: List[int] = [0] * self.max_bs
+        self._v3_last_taus: Optional[Tuple[float, ...]] = None
+        self._v3_last_spines: Optional[Tuple[float, ...]] = None
+        self._v3_last_seeds: Optional[Tuple[int, ...]] = None
+        self._v3_last_temps: Optional[Tuple[float, ...]] = None
+        self._v3_last_betas: Optional[Tuple[float, ...]] = None
+        self._v3_last_topks: Optional[Tuple[int, ...]] = None
+        self._v3_last_topps: Optional[Tuple[float, ...]] = None
+        self._step_controller: Optional[Any] = (
+            _BWPinnedSpecStepController(
+                max_bs=max(self.max_bs, 16),
+                max_k=max(self.mega_k, 64),
+                pin_memory=torch.cuda.is_available(),
+            )
+            if _BWPinnedSpecStepController is not None
+            else None
+        )
         self._ff_extractor: Optional[Any] = None
         self._ze_commit_warned: bool = False
         self._scalar_eos_id, self._has_multi_eos = self._resolve_model_eos_ids(worker)
@@ -247,6 +356,26 @@ class MuseHybridSpecController:
         self.kv_compactor: Optional[TargetKVCompactor] = None
         self._draft_block_deps = None
         self._cached_embed_module = None
+        self._cached_enable_num_token_non_padded: Optional[bool] = None
+        self._last_draft_ring_locs: Optional[Tuple[int, int, torch.Tensor]] = None
+        self._logged_direct_mask_status: bool = False
+        self._gathered_hidden_buf: Optional[torch.Tensor] = None
+        self._accept_extract_slot: int = 0
+        self._accept_out_tokens_bufs: List[Optional[torch.Tensor]] = [None, None]
+        self._accept_bonus_bufs: List[torch.Tensor] = [
+            torch.empty((self.max_bs,), dtype=torch.int64, device=self.device)
+            for _ in range(2)
+        ]
+        self._accept_new_seq_lens_bufs_i32: List[torch.Tensor] = [
+            torch.empty((self.max_bs,), dtype=torch.int32, device=self.device)
+            for _ in range(2)
+        ]
+        self._accept_new_seq_lens_bufs_i64: List[torch.Tensor] = [
+            torch.empty((self.max_bs,), dtype=torch.int64, device=self.device)
+            for _ in range(2)
+        ]
+        self._accept_safe_idx_buf: Optional[torch.Tensor] = None
+        self._accept_positions_buf: Optional[torch.Tensor] = None
         self._bs_arange = torch.arange(
             self.max_bs, dtype=torch.int64, device=self.device
         )
@@ -470,11 +599,11 @@ class MuseHybridSpecController:
                 logger.warning("Primary K=16 sync-free plan hook skipped: %s", e)
 
         if self.stage1_tree and self.direct_tree_mask and self.tree_builder is not None:
-            # Pre-compile direct Triton mask packer for Global & SWA so first request pays 0 JIT latency.
+            # Pre-compile direct Triton mask packer for Global & SWA (both int32 & int64
+            # prefix_lens) and fused tree-accept extractor so first request pays 0 JIT latency.
             try:
                 sw_sz = getattr(target_runner, "sliding_window_size", None)
                 V = self.tree_v
-                dummy_pl = torch.zeros((1,), dtype=torch.int64, device=self.device)
                 dummy_kvi = torch.tensor([0, V], dtype=torch.int32, device=self.device)
                 dummy_pi = torch.tensor(
                     [0, (V * V + 7) // 8], dtype=torch.int32, device=self.device
@@ -482,19 +611,8 @@ class MuseHybridSpecController:
                 dummy_out = torch.empty(
                     ((V * V + 7) // 8 + 16,), dtype=torch.uint8, device=self.device
                 )
-                pack_local_tree_mask_into(
-                    local_mask=self.tree_builder.local_mask[:1],
-                    positions_2d=self.tree_builder.positions[:1],
-                    prefix_lens_gpu=dummy_pl,
-                    kv_indptr=dummy_kvi,
-                    packed_indptr=dummy_pi,
-                    output=dummy_out,
-                    batch_size=1,
-                    verify_width=V,
-                    max_kv_len=V,
-                    window_size=-1,
-                )
-                if sw_sz is not None and int(sw_sz) > 0:
+                for pl_dtype in (torch.int64, torch.int32):
+                    dummy_pl = torch.zeros((1,), dtype=pl_dtype, device=self.device)
                     pack_local_tree_mask_into(
                         local_mask=self.tree_builder.local_mask[:1],
                         positions_2d=self.tree_builder.positions[:1],
@@ -505,8 +623,38 @@ class MuseHybridSpecController:
                         batch_size=1,
                         verify_width=V,
                         max_kv_len=V,
-                        window_size=int(sw_sz),
+                        window_size=-1,
                     )
+                    if sw_sz is not None and int(sw_sz) > 0:
+                        pack_local_tree_mask_into(
+                            local_mask=self.tree_builder.local_mask[:1],
+                            positions_2d=self.tree_builder.positions[:1],
+                            prefix_lens_gpu=dummy_pl,
+                            kv_indptr=dummy_kvi,
+                            packed_indptr=dummy_pi,
+                            output=dummy_out,
+                            batch_size=1,
+                            verify_width=V,
+                            max_kv_len=V,
+                            window_size=int(sw_sz),
+                        )
+                if _HAS_TRITON and self._is_cuda_device:
+                    dummy_pred = torch.zeros((V,), dtype=torch.int32, device=self.device)
+                    dummy_al = torch.ones((1,), dtype=torch.int32, device=self.device)
+                    for d_warm in (int(self.worker.block_size), min(V, 32), V):
+                        if d_warm <= 0 or d_warm > V:
+                            continue
+                        dummy_ai = torch.zeros(
+                            (1, d_warm), dtype=torch.int32, device=self.device
+                        )
+                        for pl_dtype in (torch.int32, torch.int64):
+                            dummy_pl = torch.zeros((1,), dtype=pl_dtype, device=self.device)
+                            self._extract_tree_accept_fast(
+                                predict=dummy_pred,
+                                accept_index=dummy_ai,
+                                accept_lens=dummy_al,
+                                prefix_lens=dummy_pl,
+                            )
                 torch.cuda.synchronize(self.device)
             except Exception as e:
                 logger.warning("Direct tree mask Triton warmup skipped: %s", e)
@@ -846,15 +994,21 @@ class MuseHybridSpecController:
         slot = self._stage_slot
         self._stage_slot ^= 1
         w = min(int(out_tokens_2d.shape[1]), self.mega_k)
-        self._pinned_tokens[slot][:bs, :w].copy_(
-            out_tokens_2d[:bs, :w].to(torch.int64), non_blocking=True
-        )
-        self._pinned_lens[slot][:bs].copy_(
-            accept_lens[:bs].to(torch.int32), non_blocking=True
-        )
-        self._pinned_anchor[slot][:bs].copy_(
-            bonus_tokens[:bs].to(torch.int64), non_blocking=True
-        )
+        tok_src = out_tokens_2d[:bs, :w]
+        if tok_src.dtype != torch.int64:
+            tok_src = tok_src.to(torch.int64)
+        self._pinned_tokens[slot][:bs, :w].copy_(tok_src, non_blocking=True)
+        len_src = accept_lens[:bs]
+        if len_src.dtype != torch.int32:
+            len_src = len_src.to(torch.int32)
+        self._pinned_lens[slot][:bs].copy_(len_src, non_blocking=True)
+        # bonus_tokens[b] == out_tokens_2d[b, accept_lens[b] - 1] whenever the full
+        # accepted width fits inside mega_k (512 >= V=64), eliminating 1 D2H copy/rd.
+        if w < int(out_tokens_2d.shape[1]):
+            bon_src = bonus_tokens[:bs]
+            if bon_src.dtype != torch.int64:
+                bon_src = bon_src.to(torch.int64)
+            self._pinned_anchor[slot][:bs].copy_(bon_src, non_blocking=True)
         for i, req in enumerate(batch.reqs):
             ml = 0 if match_lens is None else int(match_lens[i])
             self._prev_staged[req.rid] = (slot, i, modes[i], ml)
@@ -935,20 +1089,24 @@ class MuseHybridSpecController:
 
             if can_direct_pinned and shared_slot is not None:
                 pinned_lens = self._pinned_lens[shared_slot][:bs]
+                pinned_toks = self._pinned_tokens[shared_slot]
+                pinned_anc = self._pinned_anchor[shared_slot]
                 for i, (req, meta, cur_out_len, staged) in enumerate(staged_entries):
                     _, _, prev_mode, prev_ml = staged
                     prev_len = int(pinned_lens[i].item())
                     if prev_len > 0:
                         meta.synced_output_len = cur_out_len + prev_len
+                        if prev_len <= self.mega_k:
+                            pinned_anc[i] = pinned_toks[i, prev_len - 1]
                     modes_buf[i] = mode_to_id(prev_mode)
                     mls_buf[i] = int(prev_ml)
                 self.suffix_lookup.sync_and_match_tensors(
                     rids,
-                    self._pinned_tokens[shared_slot][:bs],
+                    pinned_toks[:bs],
                     pinned_lens,
                     modes_buf,
                     mls_buf,
-                    self._pinned_anchor[shared_slot][:bs],
+                    pinned_anc[:bs],
                     max_draft=self.mega_k - 1,
                     min_match=3,
                     out_cont_tokens=out_cont_buf,
@@ -968,7 +1126,12 @@ class MuseHybridSpecController:
                         continue
                     slot, row_idx, prev_mode, prev_ml = staged
                     prev_len = int(self._pinned_lens[slot][row_idx].item())
-                    anchor_id = int(self._pinned_anchor[slot][row_idx].item())
+                    if 0 < prev_len <= self.mega_k:
+                        anchor_id = int(
+                            self._pinned_tokens[slot][row_idx, prev_len - 1].item()
+                        )
+                    else:
+                        anchor_id = int(self._pinned_anchor[slot][row_idx].item())
                     lens_buf[i] = prev_len
                     modes_buf[i] = mode_to_id(prev_mode)
                     mls_buf[i] = int(prev_ml)
@@ -1037,7 +1200,12 @@ class MuseHybridSpecController:
                 # Because FlashInfer has needs_cpu_seq_lens=True, FutureMap already
                 # synchronized on_publish() before this step started.
                 prev_len = int(self._pinned_lens[slot][row_idx].item())
-                anchor_id = int(self._pinned_anchor[slot][row_idx].item())
+                if 0 < prev_len <= self.mega_k:
+                    anchor_id = int(
+                        self._pinned_tokens[slot][row_idx, prev_len - 1].item()
+                    )
+                else:
+                    anchor_id = int(self._pinned_anchor[slot][row_idx].item())
                 self._update_fallback_graft_ema(req.rid, prev_mode, prev_len, prev_ml)
                 if req.inflight_steps > 1 and prev_len > 0:
                     inflight = self._pinned_tokens[slot][row_idx, :prev_len].tolist()
@@ -1110,10 +1278,110 @@ class MuseHybridSpecController:
             else:
                 p = self._prefix_lens_cpu_i64_buf[:bs]
                 p.copy_(src)
+            if _bw_fused_verify_plan_prepare_out is not None:
+                _, total_kv, _ = _bw_fused_verify_plan_prepare_out(p, bs, 0, -1)
+                return p, int(total_kv)
             return p, int(sum(p.tolist()))
         p = self._prefix_lens_cpu_i64_buf[:bs]
         p.copy_(prefix_lens[:bs])
+        if _bw_fused_verify_plan_prepare_out is not None:
+            _, total_kv, _ = _bw_fused_verify_plan_prepare_out(p, bs, 0, -1)
+            return p, int(total_kv)
         return p, int(sum(p.tolist()))
+
+    def _extract_tree_accept_fast(
+        self,
+        *,
+        predict: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_lens: torch.Tensor,
+        prefix_lens: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Extract [bs, D] accepted tokens, bonus tokens, new_seq_lens, safe_idx,
+        and commit positions in one 1-CTA/row Triton launch (zero per-round allocs)."""
+        bs = int(accept_index.shape[0])
+        depth = int(accept_index.shape[1])
+        if (
+            not _HAS_TRITON
+            or not self._is_cuda_device
+            or not predict.is_cuda
+            or not accept_index.is_cuda
+            or not accept_lens.is_cuda
+            or not prefix_lens.is_cuda
+            or bs <= 0
+            or bs > self.max_bs
+            or depth <= 0
+            or depth > 64
+            or prefix_lens.dtype not in (torch.int32, torch.int64)
+        ):
+            return _extract_tree_accept_and_positions_py(
+                predict=predict,
+                accept_index=accept_index,
+                accept_lens=accept_lens,
+                prefix_lens=prefix_lens,
+                bs_arange=self._bs_arange,
+            )
+
+        need_elems = bs * depth
+        slot = self._accept_extract_slot
+        self._accept_extract_slot ^= 1
+        tok_buf = self._accept_out_tokens_bufs[slot]
+        if tok_buf is None or int(tok_buf.numel()) < need_elems:
+            cap_elems = max(need_elems, self.max_bs * max(self.tree_v, depth))
+            tok_buf = torch.empty((cap_elems,), dtype=torch.int64, device=self.device)
+            self._accept_out_tokens_bufs[slot] = tok_buf
+        if (
+            self._accept_safe_idx_buf is None
+            or int(self._accept_safe_idx_buf.numel()) < need_elems
+        ):
+            cap_elems = max(need_elems, self.max_bs * max(self.tree_v, depth))
+            self._accept_safe_idx_buf = torch.empty(
+                (cap_elems,), dtype=torch.int64, device=self.device
+            )
+            self._accept_positions_buf = torch.empty(
+                (cap_elems,), dtype=torch.int64, device=self.device
+            )
+
+        out_tokens_2d = tok_buf[:need_elems].view(bs, depth)
+        bonus_tokens = self._accept_bonus_bufs[slot][:bs]
+        new_seq_lens = (
+            self._accept_new_seq_lens_bufs_i32[slot][:bs]
+            if prefix_lens.dtype == torch.int32
+            else self._accept_new_seq_lens_bufs_i64[slot][:bs]
+        )
+        safe_idx_2d = self._accept_safe_idx_buf[:need_elems].view(bs, depth)
+        positions_2d = self._accept_positions_buf[:need_elems].view(bs, depth)
+
+        pred_1d = predict.reshape(-1)
+        if not pred_1d.is_contiguous():
+            pred_1d = pred_1d.contiguous()
+        al_1d = accept_lens.reshape(-1)
+        if not al_1d.is_contiguous():
+            al_1d = al_1d.contiguous()
+        pl_1d = prefix_lens.reshape(-1)
+        if not pl_1d.is_contiguous():
+            pl_1d = pl_1d.contiguous()
+
+        block_d = 1 << (depth - 1).bit_length()
+        if block_d < 16:
+            block_d = 16
+        _fused_tree_accept_extract_kernel[(bs,)](
+            pred_1d,
+            accept_index,
+            al_1d,
+            pl_1d,
+            out_tokens_2d,
+            bonus_tokens,
+            new_seq_lens,
+            safe_idx_2d,
+            positions_2d,
+            int(accept_index.stride(0)),
+            int(accept_index.stride(1)),
+            D=depth,
+            BLOCK_D=block_d,
+            num_warps=1,
+        )
+        return out_tokens_2d, bonus_tokens, new_seq_lens, safe_idx_2d, positions_2d
 
     def _materialize_draft_kv(
         self,
@@ -1126,28 +1394,71 @@ class MuseHybridSpecController:
         prefix_lens: torch.Tensor,  # [bs]
         verify_width: int,
         commit_width: int,
+        precomputed_safe_idx: Optional[torch.Tensor] = None,
+        precomputed_positions_2d: Optional[torch.Tensor] = None,
+        precomputed_ring_locs: Optional[torch.Tensor] = None,
     ) -> None:
         """Project and write accepted target aux hidden states into DFlash-2 draft KV."""
         worker = self.worker
         bs = int(prefix_lens.shape[0])
         hidden_all_3d = hidden_all.view(bs, verify_width, -1)
+        d_aux = int(hidden_all_3d.shape[-1])
 
         if accept_index is not None:
-            # Gather along the accepted tree path [bs, commit_width].
-            safe_idx = accept_index[:, :commit_width].clamp(min=0).reshape(-1)
-            gathered_hidden = hidden_all[safe_idx]
+            # Gather along the accepted tree path [bs, commit_width] into a reusable buffer.
+            if (
+                precomputed_safe_idx is not None
+                and int(precomputed_safe_idx.shape[0]) == bs
+                and int(precomputed_safe_idx.shape[1]) >= commit_width
+            ):
+                safe_idx = (
+                    precomputed_safe_idx[:, :commit_width].reshape(-1)
+                    if int(precomputed_safe_idx.shape[1]) == commit_width
+                    else precomputed_safe_idx[:, :commit_width].contiguous().reshape(-1)
+                )
+            else:
+                safe_idx = accept_index[:, :commit_width].clamp(min=0).reshape(-1)
+            need_rows = bs * commit_width
+            if (
+                self._gathered_hidden_buf is None
+                or int(self._gathered_hidden_buf.shape[0]) < need_rows
+                or int(self._gathered_hidden_buf.shape[1]) != d_aux
+                or self._gathered_hidden_buf.dtype != hidden_all.dtype
+            ):
+                cap_rows = max(need_rows, self.max_bs * max(self.tree_v, commit_width))
+                self._gathered_hidden_buf = torch.empty(
+                    (cap_rows, d_aux),
+                    dtype=hidden_all.dtype,
+                    device=hidden_all.device,
+                )
+            gathered_hidden = self._gathered_hidden_buf[:need_rows]
+            torch.index_select(hidden_all, 0, safe_idx, out=gathered_hidden)
         else:
-            gathered_hidden = hidden_all_3d[:, :commit_width, :].reshape(
-                -1, hidden_all_3d.shape[-1]
-            )
+            gathered_hidden = hidden_all_3d[:, :commit_width, :].reshape(-1, d_aux)
 
-        positions_2d = prefix_lens[:, None].to(torch.int64) + self._arange_mega[
-            :commit_width
-        ][None, :]
-        positions_1d = positions_2d.reshape(-1)
+        if (
+            precomputed_positions_2d is not None
+            and int(precomputed_positions_2d.shape[0]) == bs
+            and int(precomputed_positions_2d.shape[1]) >= commit_width
+        ):
+            positions_1d = (
+                precomputed_positions_2d[:, :commit_width].reshape(-1)
+                if int(precomputed_positions_2d.shape[1]) == commit_width
+                else precomputed_positions_2d[:, :commit_width].contiguous().reshape(-1)
+            )
+        else:
+            positions_2d = prefix_lens[:, None].to(torch.int64) + self._arange_mega[
+                :commit_width
+            ][None, :]
+            positions_1d = positions_2d.reshape(-1)
 
         if worker.draft_kv_ring is not None:
-            if commit_width == int(worker.block_size):
+            if (
+                precomputed_ring_locs is not None
+                and int(precomputed_ring_locs.numel()) == bs * commit_width
+            ):
+                ring_locs = precomputed_ring_locs
+            elif commit_width == int(worker.block_size):
                 ring_locs = worker.draft_kv_ring.block_locs(
                     batch.req_pool_indices, positions_1d, commit_width
                 )
@@ -1262,6 +1573,12 @@ class MuseHybridSpecController:
             capture_hidden_mode=CaptureHiddenMode.FULL,
             iteration_ids=iteration_ids,
         )
+        if (
+            isinstance(prefix_lens_cpu, torch.Tensor)
+            and prefix_lens_cpu.device.type == "cpu"
+            and int(prefix_lens_cpu.numel()) >= bs
+        ):
+            verify_input.live_seq_lens_cpu = prefix_lens_cpu[:bs]
         batch.out_cache_loc = verify_out_cache_loc
 
         seq_lens_cpu_backup = batch.seq_lens_cpu
@@ -1269,9 +1586,20 @@ class MuseHybridSpecController:
         target_runner = worker.target_worker.model_runner
         orig_graph_runner = target_runner.decode_cuda_graph_runner
         linear_runner = self.linear_graph_runners.get(K)
-        verify_host_seq_lens = prefix_lens_cpu + K
-        batch.seq_lens_cpu = verify_host_seq_lens
-        batch.seq_lens_sum = int(sum(verify_host_seq_lens.tolist()))
+        if self._step_controller is not None and bs <= self._step_controller.max_bs:
+            _, verify_host_sum, _ = self._step_controller.prepare_verify_plan(
+                prefix_lens_cpu,
+                bs,
+                K,
+                need_kv_indptr=False,
+                kv_lens_out=self._step_controller.verify_host_seq_lens,
+            )
+            batch.seq_lens_cpu = self._step_controller.verify_host_seq_lens[:bs]
+            batch.seq_lens_sum = int(verify_host_sum)
+        else:
+            verify_host_seq_lens = prefix_lens_cpu + K
+            batch.seq_lens_cpu = verify_host_seq_lens
+            batch.seq_lens_sum = int(sum(verify_host_seq_lens.tolist()))
         try:
             if linear_runner is not None:
                 linear_runner.set_replay_prefix_lens_cpu(prefix_lens_cpu)
@@ -1442,65 +1770,112 @@ class MuseHybridSpecController:
         bs = len(batch.seq_lens)
         device = self.device
         block_size = int(worker.block_size)
+        self._last_draft_ring_locs = None
 
         worker._ensure_draft_block_buffers(bs)
-        block_ids = worker._draft_block_ids_buf[:bs]
-        positions_2d = worker._draft_block_positions_buf[:bs]
-        verify_out_cache_loc_2d = worker._draft_verify_out_cache_loc_buf[:bs]
+        if self._cached_embed_module is None and worker._full_embed_gpu is None:
+            target_model = worker.target_worker.model_runner.model
+            self._cached_embed_module = unwrap_lora_layer(
+                _resolve_dflash_embedding_module(worker.draft_model, target_model)
+            )
 
-        if worker._use_triton_prepare_block:
-            _prepare_dflash_draft_block_unchecked(
-                bonus_tokens=draft_input.bonus_tokens.view(-1),
-                prefix_lens=prefix_lens.view(-1),
-                req_pool_indices=batch.req_pool_indices.view(-1),
-                req_to_token=worker.model_runner.req_to_token_pool.req_to_token,
-                block_ids_out=block_ids,
-                positions_out=positions_2d,
-                cache_loc_out=verify_out_cache_loc_2d,
-                mask_token_id=int(worker._mask_token_id),
-            )
-        else:
-            block_ids.fill_(int(worker._mask_token_id))
-            block_ids[:, 0].copy_(draft_input.bonus_tokens)
-            torch.add(
-                prefix_lens.unsqueeze(1), worker._block_pos_offsets, out=positions_2d
-            )
-            loc = assign_extend_cache_locs_func(
+        prep_runner = getattr(worker, "_draft_prep_graph_runner", None)
+        prep_graph_res = (
+            prep_runner.run(
+                bs=bs,
+                bonus_tokens=draft_input.bonus_tokens,
+                prefix_lens=prefix_lens,
                 req_pool_indices=batch.req_pool_indices,
                 req_to_token=worker.model_runner.req_to_token_pool.req_to_token,
-                start_offset=prefix_lens,
-                end_offset=self._get_end_offset_buf(prefix_lens, block_size),
-                batch_size=bs,
-                draft_token_num=block_size,
-                device=device,
+                embed_module=self._cached_embed_module,
+                include_ring=(worker.draft_kv_ring is not None),
             )
-            verify_out_cache_loc_2d.copy_(loc.view(bs, block_size))
-
-        if worker._full_embed_gpu is not None:
-            noise_embedding = torch.nn.functional.embedding(
-                block_ids, worker._full_embed_gpu
-            )
-        else:
-            if self._cached_embed_module is None:
-                target_model = worker.target_worker.model_runner.model
-                self._cached_embed_module = unwrap_lora_layer(
-                    _resolve_dflash_embedding_module(worker.draft_model, target_model)
-                )
-            noise_embedding = self._cached_embed_module(block_ids)
-        if worker._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * worker._noise_embed_scale
-        input_embeds = worker._condition_draft_embeds(
-            noise_embedding.view(-1, noise_embedding.shape[-1])
+            if prep_runner is not None
+            else None
         )
+        if prep_graph_res is not None:
+            (
+                block_ids,
+                positions_2d,
+                verify_out_cache_loc_2d,
+                input_embeds,
+                ring_locs,
+            ) = prep_graph_res
+        else:
+            ring_locs = None
+            block_ids = worker._draft_block_ids_buf[:bs]
+            positions_2d = worker._draft_block_positions_buf[:bs]
+            verify_out_cache_loc_2d = worker._draft_verify_out_cache_loc_buf[:bs]
+
+            if worker._use_triton_prepare_block:
+                _prepare_dflash_draft_block_unchecked(
+                    bonus_tokens=draft_input.bonus_tokens.view(-1),
+                    prefix_lens=prefix_lens.view(-1),
+                    req_pool_indices=batch.req_pool_indices.view(-1),
+                    req_to_token=worker.model_runner.req_to_token_pool.req_to_token,
+                    block_ids_out=block_ids,
+                    positions_out=positions_2d,
+                    cache_loc_out=verify_out_cache_loc_2d,
+                    mask_token_id=int(worker._mask_token_id),
+                )
+            else:
+                block_ids.fill_(int(worker._mask_token_id))
+                block_ids[:, 0].copy_(draft_input.bonus_tokens)
+                torch.add(
+                    prefix_lens.unsqueeze(1), worker._block_pos_offsets, out=positions_2d
+                )
+                loc = assign_extend_cache_locs_func(
+                    req_pool_indices=batch.req_pool_indices,
+                    req_to_token=worker.model_runner.req_to_token_pool.req_to_token,
+                    start_offset=prefix_lens,
+                    end_offset=self._get_end_offset_buf(prefix_lens, block_size),
+                    batch_size=bs,
+                    draft_token_num=block_size,
+                    device=device,
+                )
+                verify_out_cache_loc_2d.copy_(loc.view(bs, block_size))
+
+            if worker._full_embed_gpu is not None:
+                noise_embedding = torch.nn.functional.embedding(
+                    block_ids, worker._full_embed_gpu
+                )
+            else:
+                noise_embedding = self._cached_embed_module(block_ids)
+            if worker._noise_embed_scale != 1.0:
+                noise_embedding = noise_embedding * worker._noise_embed_scale
+            input_embeds = worker._condition_draft_embeds(
+                noise_embedding.view(-1, noise_embedding.shape[-1])
+            )
 
         positions = positions_2d.reshape(-1)
         draft_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
-        iteration_ids = worker.target_worker.model_runner.runner_ids.plan(
-            req_pool_indices=batch.req_pool_indices,
-            seq_lens=prefix_lens,
-            seq_lens_cpu=prefix_lens_cpu,
-            write_virtual=draft_out_cache_loc,
-            read_extent=block_size,
+        draft_translator = worker.draft_model_runner.runner_ids
+        draft_cg_runner = getattr(
+            worker.draft_model_runner, "decode_cuda_graph_runner", None
+        )
+        draft_capture_bs = (
+            getattr(draft_cg_runner, "capture_bs", None)
+            if draft_cg_runner is not None
+            else None
+        )
+        skip_draft_runner_ids_plan = (
+            worker.draft_kv_ring is not None
+            and not worker.use_compact_draft_cache
+            and not getattr(draft_translator, "is_translating", True)
+            and getattr(batch, "can_run_decode_cuda_graph", True) is not False
+            and draft_capture_bs is not None
+            and bs in draft_capture_bs
+        )
+        iteration_ids = (
+            None
+            if skip_draft_runner_ids_plan
+            else worker.target_worker.model_runner.runner_ids.plan(
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=prefix_lens,
+                seq_lens_cpu=prefix_lens_cpu,
+                write_virtual=draft_out_cache_loc,
+                read_extent=block_size,
+            )
         )
 
         seq_lens_cpu = worker._draft_seq_lens_cpu_buf[:bs]
@@ -1523,14 +1898,23 @@ class MuseHybridSpecController:
             draft_seq_lens_sum = int(sum(seq_lens_cpu.tolist()))
         else:
             draft_seq_lens = prefix_lens
-            seq_lens_cpu.copy_(prefix_lens_cpu)
-            seq_lens_cpu.add_(block_size)
-            draft_seq_lens_sum = (
-                int(prefix_lens_sum)
-                if prefix_lens_sum is not None
-                else int(sum(prefix_lens_cpu.tolist()))
-            ) + bs * block_size
+            if _bw_fused_verify_plan_prepare_out is not None:
+                _, draft_seq_lens_sum, _ = _bw_fused_verify_plan_prepare_out(
+                    prefix_lens_cpu, bs, block_size, -1, kv_lens_out=seq_lens_cpu
+                )
+            else:
+                seq_lens_cpu.copy_(prefix_lens_cpu)
+                seq_lens_cpu.add_(block_size)
+                draft_seq_lens_sum = (
+                    int(prefix_lens_sum)
+                    if prefix_lens_sum is not None
+                    else int(sum(prefix_lens_cpu.tolist()))
+                ) + bs * block_size
 
+        if self._cached_enable_num_token_non_padded is None:
+            self._cached_enable_num_token_non_padded = bool(
+                enable_num_token_non_padded()
+            )
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=bs,
@@ -1547,30 +1931,32 @@ class MuseHybridSpecController:
             capture_hidden_mode=CaptureHiddenMode.NULL,
             num_token_non_padded=(
                 self._get_num_tok_non_padded(bs, block_size)
-                if enable_num_token_non_padded()
+                if self._cached_enable_num_token_non_padded
                 else None
             ),
             global_num_token_non_padded_cpu=bs * block_size,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
         )
-        draft_translator = worker.draft_model_runner.runner_ids
-        draft_plan = (
-            iteration_ids.reads_from(
-                draft_translator,
-                seq_lens=draft_seq_lens,
-                seq_lens_cpu=seq_lens_cpu,
-                read_extent=block_size,
+        if iteration_ids is not None:
+            draft_plan = (
+                iteration_ids.reads_from(
+                    draft_translator,
+                    seq_lens=draft_seq_lens,
+                    seq_lens_cpu=seq_lens_cpu,
+                    read_extent=block_size,
+                )
+                if worker.use_compact_draft_cache
+                else iteration_ids
             )
-            if worker.use_compact_draft_cache
-            else iteration_ids
-        )
-        draft_plan.bind(forward_batch, draft_translator)
+            draft_plan.bind(forward_batch, draft_translator)
         if worker.draft_kv_ring is not None:
-            ring_locs = worker.draft_kv_ring.block_locs(
-                batch.req_pool_indices, positions, block_size
-            )
+            if ring_locs is None:
+                ring_locs = worker.draft_kv_ring.block_locs(
+                    batch.req_pool_indices, positions, block_size
+                )
             forward_batch.out_cache_loc = ring_locs
             forward_batch.out_cache_loc_virtual = None
+            self._last_draft_ring_locs = (bs, block_size, ring_locs)
 
         if worker._draft_sampler is not None:
             worker._draft_sampler.prepare_step(bs=bs, sampling_info=batch.sampling_info)
@@ -1687,6 +2073,381 @@ class MuseHybridSpecController:
         self._prof_ring.clear()
         self._prof_ev_idx = 0
         self._prof_last_t = None
+
+    def _build_v3_tree_cached(
+        self,
+        *,
+        step_builder: Any,
+        anchor_ids: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        prefix_lens_cpu: torch.Tensor,
+        candidate_ids: Optional[torch.Tensor],
+        scores: Optional[torch.Tensor],
+        suffix_chains: List[Any],
+        taus: List[float],
+        spine_thresholds: List[float],
+        ff_chains: Optional[List[List[int]]],
+        seeds: Optional[List[int]],
+        temperatures: Optional[List[float]],
+        ze_betas: Optional[List[float]],
+        score_mode: int,
+        expand_mask: bool,
+    ):
+        """Invoke `extract_dflash_tree_v3` with dirty-tracked GPU staging buffers.
+
+        Eliminates 7-9 redundant per-round `cudaMemcpyAsync` H2D copies in steady-state
+        T=1.0 ZE/MZE decode while preserving bit-exact outputs and fallback parity.
+        """
+        ns = getattr(torch.ops, "blackwell_nvfp4", None)
+        can_direct = (
+            getattr(self, "_is_cuda_device", torch.device(self.device).type == "cuda")
+            and ns is not None
+            and hasattr(ns, "extract_dflash_tree_v3")
+            and hasattr(step_builder, "_suffix_gpu")
+            and hasattr(step_builder, "_tau_gpu")
+            and hasattr(step_builder, "_seed_gpu")
+            and hasattr(step_builder, "draft_tokens")
+        )
+        if not can_direct:
+            return step_builder.build_v3(
+                anchor_ids=anchor_ids,
+                prefix_lens=prefix_lens,
+                prefix_lens_cpu=prefix_lens_cpu.tolist(),
+                candidate_ids=candidate_ids,
+                scores=scores,
+                suffix_chains=suffix_chains,
+                taus=taus,
+                spine_thresholds=spine_thresholds,
+                ff_chains=ff_chains,
+                seeds=seeds,
+                temperatures=temperatures,
+                ze_betas=ze_betas,
+                score_mode=score_mode,
+                expand_mask=expand_mask,
+            )
+
+        bs = int(anchor_ids.shape[0])
+        V = int(step_builder.V)
+        any_suffix = False
+        need_len_sync = False
+        cur_lens: List[int] = [0] * bs
+        for b in range(bs):
+            chain = suffix_chains[b]
+            clen = min(len(chain), V - 1)
+            cur_lens[b] = clen
+            step_builder._suffix_len_host[b] = clen
+            if clen > 0:
+                any_suffix = True
+                if isinstance(chain, torch.Tensor):
+                    step_builder._suffix_host[b, :clen].copy_(chain[:clen])
+                else:
+                    step_builder._suffix_host[b, :clen] = torch.as_tensor(
+                        chain[:clen], dtype=torch.int64
+                    )
+            if clen != self._v3_gpu_suffix_lens[b]:
+                need_len_sync = True
+        if any_suffix:
+            step_builder._suffix_gpu[:bs].copy_(
+                step_builder._suffix_host[:bs], non_blocking=True
+            )
+            step_builder._suffix_len_gpu[:bs].copy_(
+                step_builder._suffix_len_host[:bs], non_blocking=True
+            )
+            for b in range(bs):
+                self._v3_gpu_suffix_lens[b] = cur_lens[b]
+        elif need_len_sync:
+            step_builder._suffix_len_gpu.zero_()
+            for b in range(self.max_bs):
+                self._v3_gpu_suffix_lens[b] = 0
+
+        ff_tok_arg = None
+        ff_len_arg = None
+        has_ff = ff_chains is not None and any(len(c) > 0 for c in ff_chains)
+        if has_ff and ff_chains is not None:
+            for b in range(bs):
+                fc = ff_chains[b]
+                flen = min(len(fc), V - 1)
+                step_builder._ff_len_host[b] = flen
+                if flen > 0:
+                    step_builder._ff_host[b, :flen] = torch.as_tensor(
+                        fc[:flen], dtype=torch.int64
+                    )
+                self._v3_gpu_ff_lens[b] = flen
+            step_builder._ff_gpu[:bs].copy_(
+                step_builder._ff_host[:bs], non_blocking=True
+            )
+            step_builder._ff_len_gpu[:bs].copy_(
+                step_builder._ff_len_host[:bs], non_blocking=True
+            )
+            ff_tok_arg = step_builder._ff_gpu[:bs]
+            ff_len_arg = step_builder._ff_len_gpu[:bs]
+
+        tau_tup = tuple(float(taus[b]) for b in range(bs))
+        if tau_tup != self._v3_last_taus:
+            for b, tv in enumerate(tau_tup):
+                step_builder._tau_host[b] = tv
+            step_builder._tau_gpu[:bs].copy_(
+                step_builder._tau_host[:bs], non_blocking=True
+            )
+            self._v3_last_taus = tau_tup
+
+        spine_tup = tuple(float(spine_thresholds[b]) for b in range(bs))
+        if spine_tup != self._v3_last_spines:
+            for b, sv in enumerate(spine_tup):
+                step_builder._spine_host[b] = sv
+            step_builder._spine_gpu[:bs].copy_(
+                step_builder._spine_host[:bs], non_blocking=True
+            )
+            self._v3_last_spines = spine_tup
+
+        seeds_arg = None
+        if seeds is not None:
+            seed_tup = tuple(int(seeds[b]) for b in range(bs))
+            if seed_tup != self._v3_last_seeds:
+                for b, sv in enumerate(seed_tup):
+                    step_builder._seed_host[b] = sv
+                step_builder._seed_gpu[:bs].copy_(
+                    step_builder._seed_host[:bs], non_blocking=True
+                )
+                self._v3_last_seeds = seed_tup
+            seeds_arg = step_builder._seed_gpu[:bs]
+
+        temps_arg = None
+        if temperatures is not None:
+            temp_tup = tuple(float(temperatures[b]) for b in range(bs))
+            if temp_tup != self._v3_last_temps:
+                for b, tv in enumerate(temp_tup):
+                    step_builder._temp_host[b] = tv
+                step_builder._temp_gpu[:bs].copy_(
+                    step_builder._temp_host[:bs], non_blocking=True
+                )
+                self._v3_last_temps = temp_tup
+            temps_arg = step_builder._temp_gpu[:bs]
+
+        betas_arg = None
+        if ze_betas is not None:
+            beta_tup = tuple(float(ze_betas[b]) for b in range(bs))
+            if beta_tup != self._v3_last_betas:
+                for b, bv in enumerate(beta_tup):
+                    step_builder._beta_host[b] = bv
+                step_builder._beta_gpu[:bs].copy_(
+                    step_builder._beta_host[:bs], non_blocking=True
+                )
+                self._v3_last_betas = beta_tup
+            betas_arg = step_builder._beta_gpu[:bs]
+
+        anc = anchor_ids.reshape(-1)
+        if anc.dtype != torch.int64:
+            anc = anc.to(torch.int64)
+        if not anc.is_contiguous():
+            anc = anc.contiguous()
+        cand_arg = None
+        if candidate_ids is not None:
+            cand_arg = candidate_ids[:bs]
+            if cand_arg.dtype != torch.int64:
+                cand_arg = cand_arg.to(torch.int64)
+            if not cand_arg.is_contiguous():
+                cand_arg = cand_arg.contiguous()
+        scores_arg = None
+        if scores is not None:
+            scores_arg = scores[:bs]
+            if not scores_arg.is_contiguous():
+                scores_arg = scores_arg.contiguous()
+        pref_arg = prefix_lens[:bs]
+        if pref_arg.dtype != torch.int64:
+            pref_arg = pref_arg.to(torch.int64)
+        if not pref_arg.is_contiguous():
+            pref_arg = pref_arg.contiguous()
+
+        ns.extract_dflash_tree_v3(
+            anc,
+            cand_arg,
+            scores_arg,
+            None,
+            ff_tok_arg,
+            ff_len_arg,
+            step_builder._suffix_gpu[:bs],
+            step_builder._suffix_len_gpu[:bs],
+            pref_arg,
+            step_builder._tau_gpu[:bs],
+            step_builder._spine_gpu[:bs],
+            seeds_arg,
+            temps_arg,
+            betas_arg,
+            int(score_mode),
+            step_builder.draft_tokens[:bs],
+            step_builder.positions[:bs],
+            step_builder.retrieve_index[:bs],
+            step_builder.retrieve_next_token[:bs],
+            step_builder.retrieve_next_sibling[:bs],
+            step_builder.local_mask[:bs],
+        )
+        custom_mask = (
+            step_builder._expand_mask(bs, prefix_lens, prefix_lens_cpu.tolist())
+            if expand_mask
+            else step_builder._dummy_mask
+        )
+        return (
+            step_builder.draft_tokens[:bs].reshape(-1),
+            step_builder.positions[:bs].reshape(-1),
+            step_builder.retrieve_index[:bs],
+            step_builder.retrieve_next_token[:bs],
+            step_builder.retrieve_next_sibling[:bs],
+            custom_mask,
+        )
+
+    def _accept_tree_ze_mze_cached(
+        self,
+        *,
+        step_builder: Any,
+        bs: int,
+        seeds: List[int],
+        temperatures: List[float],
+        top_ks: List[int],
+        top_ps: List[float],
+        logits: Optional[torch.Tensor],
+        topk_vals: Optional[torch.Tensor],
+        topk_ids: Optional[torch.Tensor],
+        max_depth: int,
+        eos_token_id: int,
+        accept_mode: int,
+    ):
+        """Invoke `ze_mze_tree_accept(_topk)` reusing dirty-tracked GPU parameter buffers.
+
+        Eliminates 4 redundant H2D `cudaMemcpyAsync` calls per round on steady-state T=1.0.
+        """
+        ns = getattr(torch.ops, "blackwell_nvfp4", None)
+        can_direct = (
+            getattr(self, "_is_cuda_device", torch.device(self.device).type == "cuda")
+            and ns is not None
+            and hasattr(step_builder, "_seed_gpu")
+            and hasattr(step_builder, "_topk_gpu")
+            and hasattr(step_builder, "_accept_tokens_buf")
+            and (
+                (
+                    topk_vals is not None
+                    and topk_ids is not None
+                    and hasattr(ns, "ze_mze_tree_accept_topk")
+                )
+                or (logits is not None and hasattr(ns, "ze_mze_tree_accept"))
+            )
+        )
+        if not can_direct:
+            return step_builder.accept_tree_ze_mze(
+                bs=bs,
+                seeds=seeds,
+                temperatures=temperatures,
+                top_ks=top_ks,
+                top_ps=top_ps,
+                logits=logits,
+                topk_vals=topk_vals,
+                topk_ids=topk_ids,
+                max_depth=max_depth,
+                eos_token_id=eos_token_id,
+                accept_mode=accept_mode,
+            )
+
+        seed_tup = tuple(int(seeds[b]) for b in range(bs))
+        if seed_tup != self._v3_last_seeds:
+            for b, sv in enumerate(seed_tup):
+                step_builder._seed_host[b] = sv
+            step_builder._seed_gpu[:bs].copy_(
+                step_builder._seed_host[:bs], non_blocking=True
+            )
+            self._v3_last_seeds = seed_tup
+
+        temp_tup = tuple(float(temperatures[b]) for b in range(bs))
+        if temp_tup != self._v3_last_temps:
+            for b, tv in enumerate(temp_tup):
+                step_builder._temp_host[b] = tv
+            step_builder._temp_gpu[:bs].copy_(
+                step_builder._temp_host[:bs], non_blocking=True
+            )
+            self._v3_last_temps = temp_tup
+
+        tk_tup = tuple(int(top_ks[b]) for b in range(bs))
+        if tk_tup != self._v3_last_topks:
+            for b, kv in enumerate(tk_tup):
+                step_builder._topk_host[b] = kv
+            step_builder._topk_gpu[:bs].copy_(
+                step_builder._topk_host[:bs], non_blocking=True
+            )
+            self._v3_last_topks = tk_tup
+
+        tp_tup = tuple(float(top_ps[b]) for b in range(bs))
+        if tp_tup != self._v3_last_topps:
+            for b, pv in enumerate(tp_tup):
+                step_builder._topp_host[b] = pv
+            step_builder._topp_gpu[:bs].copy_(
+                step_builder._topp_host[:bs], non_blocking=True
+            )
+            self._v3_last_topps = tp_tup
+
+        V = int(step_builder.V)
+        depth_cap = min(V, int(max_depth))
+        out_tok = step_builder._accept_tokens_buf.view(-1)[: bs * depth_cap].view(
+            bs, depth_cap
+        )
+        out_idx = step_builder._accept_index_buf.view(-1)[: bs * depth_cap].view(
+            bs, depth_cap
+        )
+        out_len = step_builder._accept_lens_buf[:bs]
+        out_bon = step_builder._bonus_tokens_buf[:bs]
+
+        if topk_vals is not None and topk_ids is not None:
+            tk_i64 = topk_ids if topk_ids.dtype == torch.int64 else topk_ids.to(torch.int64)
+            ns.ze_mze_tree_accept_topk(
+                topk_vals if topk_vals.is_contiguous() else topk_vals.contiguous(),
+                tk_i64 if tk_i64.is_contiguous() else tk_i64.contiguous(),
+                step_builder.draft_tokens[:bs],
+                step_builder.positions[:bs],
+                step_builder.retrieve_next_token[:bs],
+                step_builder.retrieve_next_sibling[:bs],
+                step_builder._seed_gpu[:bs],
+                step_builder._temp_gpu[:bs],
+                step_builder._topk_gpu[:bs],
+                step_builder._topp_gpu[:bs],
+                int(eos_token_id),
+                int(accept_mode),
+                out_tok,
+                out_idx,
+                out_len,
+                out_bon,
+            )
+            return out_tok, out_idx, out_len, out_bon
+
+        assert logits is not None
+        vocab = int(logits.shape[-1])
+        all_bounded_tk = all(1 <= k <= 256 and k < vocab for k in tk_tup)
+        any_filter = any(1 <= k < vocab for k in tk_tup) or any(
+            0.0 < p < 1.0 for p in tp_tup
+        )
+        if all_bounded_tk:
+            max_tk = max(tk_tup)
+        elif not any_filter:
+            max_tk = -1
+        else:
+            max_tk = 0
+        logits_3d = logits.view(bs, V, -1)
+        ns.ze_mze_tree_accept(
+            logits_3d if logits_3d.is_contiguous() else logits_3d.contiguous(),
+            step_builder.draft_tokens[:bs],
+            step_builder.positions[:bs],
+            step_builder.retrieve_next_token[:bs],
+            step_builder.retrieve_next_sibling[:bs],
+            step_builder._seed_gpu[:bs],
+            step_builder._temp_gpu[:bs],
+            step_builder._topk_gpu[:bs],
+            step_builder._topp_gpu[:bs],
+            int(max_tk),
+            int(eos_token_id),
+            int(accept_mode),
+            out_tok,
+            out_idx,
+            out_len,
+            out_bon,
+        )
+        return out_tok, out_idx, out_len, out_bon
 
     def _scatter_ze_predict_flat(
         self,
@@ -2028,14 +2789,32 @@ class MuseHybridSpecController:
             self._v3_tree_builder is not None and (use_ze_mode or any_ff)
         )
 
+        # Note: ScheduleBatch.can_run_decode_cuda_graph can be None or False on
+        # speculative decode entry before eagle_prepare_for_verify checks active_runner;
+        # active_runner.supports_direct_mask(bs) gates graph eligibility and
+        # MuseDirectMaskVerifyInput auto-expands custom_mask on any eager fallback.
         use_direct_mask = (
             self.direct_tree_mask
             and active_runner is not None
             and active_runner.supports_direct_mask(bs)
             and not batch.forward_mode.is_idle()
-            and bool(getattr(batch, "can_run_decode_cuda_graph", True))
         )
-        prefix_lens_cpu_list = prefix_lens_cpu.tolist()
+        if not self._logged_direct_mask_status:
+            self._logged_direct_mask_status = True
+            logger.info(
+                "MuseHybridSpec direct_tree_mask=%s (cfg=%s, runner=%s, supports_bs=%s, batch_cg=%r, hooked=%s, bs=%d, V=%d)",
+                use_direct_mask,
+                self.direct_tree_mask,
+                active_runner is not None,
+                active_runner.supports_direct_mask(bs) if active_runner is not None else False,
+                getattr(batch, "can_run_decode_cuda_graph", "<missing>"),
+                getattr(active_runner, "_sync_free_wrappers_hooked", 0)
+                if active_runner is not None
+                else 0,
+                bs,
+                V,
+            )
+        prefix_lens_cpu_list = None if use_direct_mask else prefix_lens_cpu.tolist()
 
         # Step 5: Build V-node prefix tree on GPU in ~20 us (skip flat bool mask when direct-packing).
         if use_v3_tree:
@@ -2053,10 +2832,11 @@ class MuseHybridSpecController:
                 retrieve_next_token,
                 retrieve_next_sibling,
                 custom_mask,
-            ) = step_builder.build_v3(
+            ) = self._build_v3_tree_cached(
+                step_builder=step_builder,
                 anchor_ids=draft_input.bonus_tokens[:bs],
                 prefix_lens=prefix_lens,
-                prefix_lens_cpu=prefix_lens_cpu_list,
+                prefix_lens_cpu=prefix_lens_cpu,
                 candidate_ids=candidate_ids,
                 scores=scores,
                 suffix_chains=suffix_chains,
@@ -2085,7 +2865,9 @@ class MuseHybridSpecController:
             ) = active_builder.build(
                 anchor_ids=draft_input.bonus_tokens[:bs],
                 prefix_lens=prefix_lens,
-                prefix_lens_cpu=prefix_lens_cpu_list,
+                prefix_lens_cpu=(
+                    prefix_lens_cpu_list if prefix_lens_cpu_list is not None else []
+                ),
                 candidate_ids=candidate_ids,
                 scores=scores,
                 suffix_chains=suffix_chains,
@@ -2133,18 +2915,26 @@ class MuseHybridSpecController:
         )
         direct_ctx = None
         if use_direct_mask:
-            p_gpu_i64 = self._prefix_lens_gpu_i64_buf[:bs]
-            p_gpu_i64.copy_(prefix_lens[:bs])
+            # _pack_local_tree_mask_kernel loads prefix_lens_gpu and casts .to(tl.int64)
+            # in registers, so contiguous int32/int64 avoids a per-round cast kernel.
+            if (
+                prefix_lens.dtype in (torch.int32, torch.int64)
+                and prefix_lens.is_contiguous()
+            ):
+                p_gpu_direct = prefix_lens[:bs]
+            else:
+                p_gpu_direct = self._prefix_lens_gpu_i64_buf[:bs]
+                p_gpu_direct.copy_(prefix_lens[:bs])
             eagle_verify_input.attach_direct_mask(
                 runner=active_runner,
                 builder=active_builder,
-                prefix_lens_gpu=p_gpu_i64,
-                prefix_lens_cpu=prefix_lens_cpu_list,
+                prefix_lens_gpu=p_gpu_direct,
+                prefix_lens_cpu=prefix_lens_cpu,
             )
             direct_ctx = (
                 active_builder.local_mask[:bs],
                 active_builder.positions[:bs],
-                p_gpu_i64,
+                p_gpu_direct,
             )
 
         verify = worker.target_worker.model_runner.sampling_pipeline.bind_verify(
@@ -2209,6 +2999,11 @@ class MuseHybridSpecController:
             barrier=worker.target_worker.sampling_barrier,
         )
         ze_accepted = False
+        ze_direct_tokens_2d: Optional[torch.Tensor] = None
+        ze_direct_bonus: Optional[torch.Tensor] = None
+        ze_predict_flat_ref: Optional[torch.Tensor] = None
+        ze_index_i32_ref: Optional[torch.Tensor] = None
+        ze_lens_i32_ref: Optional[torch.Tensor] = None
         if (
             use_ze_mode
             and self._v3_tree_builder is not None
@@ -2272,8 +3067,9 @@ class MuseHybridSpecController:
                     ze_topk_vals = tv.view(bs, V, 64)
                     ze_topk_ids = ti64.view(bs, V, 64)
                     ze_logits_arg = None
-                ze_tokens_2d, ze_index, ze_lens, _ = (
-                    self._v3_tree_builder.accept_tree_ze_mze(
+                ze_tokens_2d, ze_index, ze_lens, ze_bonus = (
+                    self._accept_tree_ze_mze_cached(
+                        step_builder=self._v3_tree_builder,
                         bs=bs,
                         seeds=row_seeds,
                         temperatures=row_temps,
@@ -2293,19 +3089,23 @@ class MuseHybridSpecController:
                     bs=bs,
                     V=V,
                 )
+                ze_lens_i32 = (
+                    ze_lens if ze_lens.dtype == torch.int32 else ze_lens.to(torch.int32)
+                )
                 accept = verify.commit(
                     TreeAccept(
                         tokens=predict_flat,
-                        accept_lens=(
-                            ze_lens
-                            if ze_lens.dtype == torch.int32
-                            else ze_lens.to(torch.int32)
-                        ),
+                        accept_lens=ze_lens_i32,
                         accept_index=ze_index_i32,
                     ),
                     logits_output=logits_output,
                 )
                 ze_accepted = True
+                ze_direct_tokens_2d = ze_tokens_2d
+                ze_direct_bonus = ze_bonus
+                ze_predict_flat_ref = predict_flat
+                ze_index_i32_ref = ze_index_i32
+                ze_lens_i32_ref = ze_lens_i32
                 if accept_mode == _BW_ACCEPT_MODE_MZE:
                     self._step_counters["mze_accept"] += 1
                 else:
@@ -2337,11 +3137,44 @@ class MuseHybridSpecController:
         )
 
         # Extract [bs, max_tree_depth] accepted tokens and per-request bonus token.
-        # accept_index[b, k] is global node index in [0, bs*V), or -1 for k >= accept_lens[b].
-        out_tokens_2d = predict[accept_index.clamp(min=0)].to(torch.int64)
-        last_col = (accept_lens - 1).clamp(min=0).to(torch.int64)
-        bonus_tokens = out_tokens_2d[self._bs_arange[:bs], last_col]
-        new_seq_lens = prefix_lens + accept_lens.to(prefix_lens.dtype)
+        # When verify.commit returned the ZE/MZE TreeAccept untouched, reuse the
+        # kernel's direct outputs to skip 7 redundant eager CUDA gather kernels.
+        precomputed_safe_idx: Optional[torch.Tensor] = None
+        precomputed_positions_2d: Optional[torch.Tensor] = None
+        if (
+            ze_accepted
+            and ze_direct_tokens_2d is not None
+            and ze_direct_bonus is not None
+            and predict is ze_predict_flat_ref
+            and accept_index is ze_index_i32_ref
+            and accept_lens is ze_lens_i32_ref
+        ):
+            out_tokens_2d = (
+                ze_direct_tokens_2d
+                if ze_direct_tokens_2d.dtype == torch.int64
+                else ze_direct_tokens_2d.to(torch.int64)
+            )
+            bonus_tokens = (
+                ze_direct_bonus
+                if ze_direct_bonus.dtype == torch.int64
+                else ze_direct_bonus.to(torch.int64)
+            )
+            new_seq_lens = prefix_lens + accept_lens.to(prefix_lens.dtype)
+        else:
+            # Single-launch fused Triton extraction (replaces 13 eager CUDA kernels
+            # + 12 GPU allocations across accept extraction and draftkv prep).
+            (
+                out_tokens_2d,
+                bonus_tokens,
+                new_seq_lens,
+                precomputed_safe_idx,
+                precomputed_positions_2d,
+            ) = self._extract_tree_accept_fast(
+                predict=predict,
+                accept_index=accept_index,
+                accept_lens=accept_lens,
+                prefix_lens=prefix_lens,
+            )
 
         # Step 7: Race-free target KV compaction (skipped automatically on linear Tier A).
         if prof_evs is not None:
@@ -2366,6 +3199,17 @@ class MuseHybridSpecController:
 
         # Step 9: Gather accepted target aux hidden states & write to DFlash-2 draft KV!
         # For pure Stage-1 tree, max_tree_depth == 16 -> replays DFlashAuxGraphRunner!
+        cached_ring = self._last_draft_ring_locs
+        reuse_ring_locs = (
+            cached_ring[2]
+            if (
+                not is_linear_chain
+                and cached_ring is not None
+                and cached_ring[0] == bs
+                and cached_ring[1] == max_tree_depth
+            )
+            else None
+        )
         hidden_all, _ = worker._split_target_hidden(logits_output.hidden_states)
         self._materialize_draft_kv(
             batch=batch,
@@ -2376,6 +3220,9 @@ class MuseHybridSpecController:
             prefix_lens=prefix_lens,
             verify_width=V,
             commit_width=max_tree_depth,
+            precomputed_safe_idx=None if is_linear_chain else precomputed_safe_idx,
+            precomputed_positions_2d=precomputed_positions_2d,
+            precomputed_ring_locs=reuse_ring_locs,
         )
         logits_output.hidden_states = None
 

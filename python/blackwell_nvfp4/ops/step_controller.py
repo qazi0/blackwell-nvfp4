@@ -146,6 +146,63 @@ def fused_spec_step_prepare_ref_py(
     return qo_indptr, kv_indptr, swa_kv_indptr, positions, active_tokens, eff_k, bucket_id
 
 
+def fused_verify_plan_prepare_ref_py(
+    prefix_lens: Sequence[int],
+    bs: int,
+    verify_width: int,
+    eff_window: int = -1,
+    *,
+    need_kv_indptr: bool = False,
+    need_packed_indptr: bool = False,
+) -> Tuple[List[int], Optional[List[int]], Optional[List[int]], int, int, int]:
+    """Pure-Python bit-exact reference matching `fused_verify_plan_prepare_impl`."""
+    _I32_MIN = -(1 << 31)
+    _I32_MAX = 0x7FFFFFFF
+    b_cnt = int(bs)
+    vw = int(verify_width)
+    win = int(eff_window)
+    if b_cnt < 0 or b_cnt > _I32_MAX:
+        raise ValueError(f"bs must be in [0, {_I32_MAX}], got {b_cnt}")
+    if vw < _I32_MIN or vw > _I32_MAX:
+        raise ValueError(f"verify_width overflows int32: {vw}")
+    if win < _I32_MIN or win > _I32_MAX:
+        raise ValueError(f"eff_window overflows int32: {win}")
+    kv_indptr: Optional[List[int]] = [0] if need_kv_indptr else None
+    packed_indptr: Optional[List[int]] = [0] if need_packed_indptr else None
+    if b_cnt == 0:
+        return [], kv_indptr, packed_indptr, 0, 0, 0
+
+    kv_lens: List[int] = []
+    max_kv = 0
+    kv_acc = 0
+    packed_acc = 0
+    for i in range(b_cnt):
+        p = int(prefix_lens[i])
+        if p < _I32_MIN or p > _I32_MAX:
+            raise ValueError(f"prefix_lens[{i}] overflows int32: {p}")
+        if win > 0 and p > win:
+            p = win
+        kv_len = p + vw
+        if kv_len < _I32_MIN or kv_len > _I32_MAX:
+            raise ValueError(f"kv_len overflows int32 at i={i}: {kv_len}")
+        if i == 0 or kv_len > max_kv:
+            max_kv = kv_len
+        kv_lens.append(kv_len)
+        kv_acc += kv_len
+        if kv_indptr is not None:
+            if kv_acc < _I32_MIN or kv_acc > _I32_MAX:
+                raise ValueError(f"kv_indptr overflows int32 at i={i}: {kv_acc}")
+            kv_indptr.append(kv_acc)
+        if packed_indptr is not None:
+            bits = kv_len * vw if (kv_len > 0 and vw > 0) else 0
+            p_bytes = ((bits + 7) >> 3) if bits > 0 else 0
+            packed_acc += p_bytes
+            if packed_acc > _I32_MAX:
+                raise ValueError(f"packed_indptr overflows int32 at i={i}: {packed_acc}")
+            packed_indptr.append(packed_acc)
+    return kv_lens, kv_indptr, packed_indptr, max_kv, kv_acc, packed_acc
+
+
 def _register_step_controller_fakes() -> None:
     if torch is None:
         return
@@ -212,6 +269,20 @@ def _register_step_controller_fakes() -> None:
                 spec_k_to_bucket_id(eff_k),
             )
 
+    if hasattr(ns, "fused_verify_plan_prepare_out"):
+
+        @torch.library.register_fake("blackwell_nvfp4::fused_verify_plan_prepare_out")
+        def _fake_fused_verify_plan_prepare_out(
+            prefix_lens: "torch.Tensor",
+            bs: int,
+            verify_width: int,
+            eff_window: int,
+            kv_lens_out: Optional["torch.Tensor"] = None,
+            kv_indptr_out: Optional["torch.Tensor"] = None,
+            packed_indptr_out: Optional["torch.Tensor"] = None,
+        ) -> Tuple[int, int, int]:
+            return (0, 0, 0)
+
 
 _register_step_controller_fakes()
 
@@ -222,6 +293,14 @@ def has_native_step_controller() -> bool:
         return False
     ns = getattr(torch.ops, "blackwell_nvfp4", None)
     return ns is not None and hasattr(ns, "fused_spec_step_prepare_out")
+
+
+def has_native_verify_plan_controller() -> bool:
+    """Return True iff the compiled C++20 `fused_verify_plan_prepare_out` op is loaded."""
+    if torch is None:
+        return False
+    ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    return ns is not None and hasattr(ns, "fused_verify_plan_prepare_out")
 
 
 def bind_step_controller_cdll(lib_path: str) -> ctypes.CDLL:
@@ -251,7 +330,94 @@ def bind_step_controller_cdll(lib_path: str) -> ctypes.CDLL:
         i32_p,  # out_total_kv_tokens
     ]
     lib.bwnvfp4_fused_spec_step_prepare_i32.restype = None
+    i64_p = ctypes.POINTER(ctypes.c_int64)
+    if hasattr(lib, "bwnvfp4_fused_verify_plan_prepare_i32"):
+        lib.bwnvfp4_fused_verify_plan_prepare_i32.argtypes = [
+            i32_p,  # prefix_lens
+            ctypes.c_int32,  # bs
+            ctypes.c_int32,  # verify_width
+            ctypes.c_int32,  # eff_window
+            i32_p,  # kv_lens_out
+            i32_p,  # kv_indptr_out
+            i32_p,  # packed_indptr_out
+            i32_p,  # out_max_kv_len
+            i64_p,  # out_total_kv_tokens
+            i64_p,  # out_packed_total_bytes
+        ]
+        lib.bwnvfp4_fused_verify_plan_prepare_i32.restype = None
+    if hasattr(lib, "bwnvfp4_fused_verify_plan_prepare_i64"):
+        lib.bwnvfp4_fused_verify_plan_prepare_i64.argtypes = [
+            i64_p,  # prefix_lens
+            ctypes.c_int32,  # bs
+            ctypes.c_int32,  # verify_width
+            ctypes.c_int32,  # eff_window
+            i32_p,  # kv_lens_out
+            i32_p,  # kv_indptr_out
+            i32_p,  # packed_indptr_out
+            i32_p,  # out_max_kv_len
+            i64_p,  # out_total_kv_tokens
+            i64_p,  # out_packed_total_bytes
+        ]
+        lib.bwnvfp4_fused_verify_plan_prepare_i64.restype = None
     return lib
+
+
+def fused_verify_plan_prepare_out(
+    prefix_lens: "torch.Tensor",
+    bs: int,
+    verify_width: int,
+    eff_window: int = -1,
+    *,
+    kv_lens_out: Optional["torch.Tensor"] = None,
+    kv_indptr_out: Optional["torch.Tensor"] = None,
+    packed_indptr_out: Optional["torch.Tensor"] = None,
+) -> Tuple[int, int, int]:
+    """Single-call C++20 FlashInfer verify-plan & draft host metadata preparation.
+
+    Computes `kv_lens_out`, `kv_indptr_out`, and `packed_indptr_out` in-place
+    directly over pinned CPU `int32`/`int64` tensors and returns
+    `(max_kv_len, total_kv_tokens, packed_total_bytes)` with zero allocations
+    and zero `.item()` / `.tolist()` calls when native `_C` is loaded.
+    """
+    if torch is None:
+        raise RuntimeError("PyTorch is required for fused_verify_plan_prepare_out")
+    if has_native_verify_plan_controller():
+        p_cpu = prefix_lens if prefix_lens.device.type == "cpu" else prefix_lens.to(device="cpu")
+        if p_cpu.dtype not in (torch.int32, torch.int64):
+            p_cpu = p_cpu.to(dtype=torch.int64)
+        max_kv, total_kv, packed_total = (
+            torch.ops.blackwell_nvfp4.fused_verify_plan_prepare_out(
+                p_cpu,
+                int(bs),
+                int(verify_width),
+                int(eff_window),
+                kv_lens_out,
+                kv_indptr_out,
+                packed_indptr_out,
+            )
+        )
+        return int(max_kv), int(total_kv), int(packed_total)
+
+    p_cpu = prefix_lens if prefix_lens.device.type == "cpu" else prefix_lens.to(device="cpu")
+    kv_lens, kv_indptr, packed_indptr, max_kv, total_kv, packed_total = (
+        fused_verify_plan_prepare_ref_py(
+            p_cpu[: int(bs)].tolist(),
+            int(bs),
+            int(verify_width),
+            int(eff_window),
+            need_kv_indptr=(kv_indptr_out is not None),
+            need_packed_indptr=(packed_indptr_out is not None),
+        )
+    )
+    if kv_lens_out is not None and int(bs) > 0:
+        kv_lens_out[: int(bs)].copy_(torch.tensor(kv_lens, dtype=torch.int32))
+    if kv_indptr_out is not None and kv_indptr is not None:
+        kv_indptr_out[: int(bs) + 1].copy_(torch.tensor(kv_indptr, dtype=torch.int32))
+    if packed_indptr_out is not None and packed_indptr is not None:
+        packed_indptr_out[: int(bs) + 1].copy_(
+            torch.tensor(packed_indptr, dtype=torch.int32)
+        )
+    return int(max_kv), int(total_kv), int(packed_total)
 
 
 def fused_spec_step_prepare_out(
@@ -434,6 +600,56 @@ class PinnedSpecStepController:
         )
         self.active_tokens = torch.empty(
             (self.max_bs * self.max_k,), dtype=torch.int32, pin_memory=use_pin
+        )
+        self.kv_lens = torch.empty((self.max_bs,), dtype=torch.int32, pin_memory=use_pin)
+        self.packed_indptr = torch.empty(
+            (self.max_bs + 1,), dtype=torch.int32, pin_memory=use_pin
+        )
+        self.verify_host_seq_lens = torch.empty(
+            (self.max_bs,), dtype=torch.int32, pin_memory=use_pin
+        )
+        self.draft_host_seq_lens = torch.empty(
+            (self.max_bs,), dtype=torch.int32, pin_memory=use_pin
+        )
+        self.primary_prefix_lens = torch.empty(
+            (self.max_bs,), dtype=torch.int32, pin_memory=use_pin
+        )
+
+    def prepare_verify_plan(
+        self,
+        prefix_lens: "torch.Tensor",
+        bs: int,
+        verify_width: int,
+        *,
+        eff_window: int = -1,
+        need_kv_indptr: bool = True,
+        need_packed_indptr: bool = False,
+        kv_lens_out: Optional["torch.Tensor"] = None,
+        kv_indptr_out: Optional["torch.Tensor"] = None,
+        packed_indptr_out: Optional["torch.Tensor"] = None,
+    ) -> Tuple[int, int, int]:
+        """Zero-allocation C++20 verify-plan host metadata prep over pinned buffers."""
+        if int(bs) > self.max_bs:
+            raise ValueError(f"bs={bs} exceeds controller max_bs={self.max_bs}")
+        kvl = self.kv_lens if kv_lens_out is None else kv_lens_out
+        kvi = (
+            (self.kv_indptr if kv_indptr_out is None else kv_indptr_out)
+            if need_kv_indptr
+            else None
+        )
+        pki = (
+            (self.packed_indptr if packed_indptr_out is None else packed_indptr_out)
+            if need_packed_indptr
+            else None
+        )
+        return fused_verify_plan_prepare_out(
+            prefix_lens,
+            int(bs),
+            int(verify_width),
+            int(eff_window),
+            kv_lens_out=kvl,
+            kv_indptr_out=kvi,
+            packed_indptr_out=pki,
         )
 
     def prepare(

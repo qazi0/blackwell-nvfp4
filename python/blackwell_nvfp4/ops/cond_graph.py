@@ -711,3 +711,167 @@ class CondWhileRunner:
         if on_round_committed is not None and batch.num_rounds > 0:
             on_round_committed(batch)
         return batch
+
+
+class SGLangCondWhileAdapter:
+    """Steady-state SGLang DFlashWorkerV2 adapter over `CondWhileRunner` + `PinnedTokenRing`.
+
+    Owns per-`bs` captured `CondWhileRunner` instances and fixed-address device
+    state buffers (`CondWhileDeviceBuffers`). Enforces KV page-table boundaries
+    via `kv_page_capacity` so a multi-round `While` launch stops cleanly on GPU
+    before exhausting pre-reserved KV slots, and stops immediately on EOS or
+    `max_new_tokens` / `max_total_tokens`.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_rounds: int = 4,
+        max_bs: int = 16,
+        max_k: int = 16,
+        eos_token_id: int = -1,
+        max_total_tokens: int = 0,
+        num_switch_branches: int = 0,
+        policy: Optional[BastionSwitchPolicy] = None,
+        device: Optional[Union[int, str, "torch.device"]] = None,
+        force_eager_fallback: bool = False,
+    ) -> None:
+        self.max_rounds = max(1, min(64, int(max_rounds)))
+        self.max_bs = max(1, min(16, int(max_bs)))
+        self.max_k = max(1, min(32, int(max_k)))
+        self.eos_token_id = int(eos_token_id)
+        self.max_total_tokens = int(max_total_tokens)
+        self.num_switch_branches = int(num_switch_branches)
+        self.policy = policy or BastionSwitchPolicy()
+        self.device = device
+        self.force_eager_fallback = bool(force_eager_fallback)
+        self._runners: Dict[int, CondWhileRunner] = {}
+        self._buffers: Dict[int, CondWhileDeviceBuffers] = {}
+        self._step_calls: int = 0
+        self._total_rounds: int = 0
+
+    @property
+    def captured_batch_sizes(self) -> Tuple[int, ...]:
+        return tuple(sorted(self._runners.keys()))
+
+    @property
+    def stats(self) -> Dict[str, int]:
+        return {
+            "step_calls": self._step_calls,
+            "total_rounds": self._total_rounds,
+            "captured_bs_count": len(self._runners),
+        }
+
+    def allocate_buffers(self, bs: int) -> CondWhileDeviceBuffers:
+        """Allocate fixed-address device tensors for batch size `bs`."""
+        if torch is None:
+            raise RuntimeError("PyTorch is required for SGLangCondWhileAdapter")
+        eff_bs = int(bs)
+        dev = (
+            torch.device("cpu")
+            if self.force_eager_fallback or not torch.cuda.is_available()
+            else (
+                torch.device(self.device)
+                if self.device is not None
+                else torch.device("cuda", torch.cuda.current_device())
+            )
+        )
+        return CondWhileDeviceBuffers(
+            accepted_tokens=torch.zeros((eff_bs, self.max_k), dtype=torch.int32, device=dev),
+            accept_lens=torch.zeros((eff_bs,), dtype=torch.int32, device=dev),
+            seq_lens=torch.zeros((eff_bs,), dtype=torch.int32, device=dev),
+            positions=torch.zeros((eff_bs,), dtype=torch.int32, device=dev),
+            kv_write_ptr=torch.zeros((eff_bs,), dtype=torch.int32, device=dev),
+            anchor_tokens=torch.zeros((eff_bs,), dtype=torch.int32, device=dev),
+            generated_counts=torch.zeros((eff_bs,), dtype=torch.int32, device=dev),
+            max_new_tokens=torch.zeros((eff_bs,), dtype=torch.int32, device=dev),
+            kv_page_capacity=torch.zeros((eff_bs,), dtype=torch.int32, device=dev),
+            spine_conf=torch.zeros((1,), dtype=torch.float32, device=dev),
+            suffix_match_len=torch.zeros((1,), dtype=torch.int32, device=dev),
+        )
+
+    def capture_for_bs(
+        self,
+        bs: int,
+        body_fn: Callable[[CondWhileDeviceBuffers], None],
+        *,
+        bufs: Optional[CondWhileDeviceBuffers] = None,
+        branch_fns: Optional[Sequence[Callable[[CondWhileDeviceBuffers], None]]] = None,
+        stream: Optional[object] = None,
+    ) -> CondWhileRunner:
+        """Capture a steady-state `CondWhileRunner` for fixed batch size `bs`."""
+        eff_bs = int(bs)
+        if eff_bs < 1 or eff_bs > self.max_bs:
+            raise ValueError(f"bs={eff_bs} must be in [1, max_bs={self.max_bs}]")
+        state = bufs if bufs is not None else self.allocate_buffers(eff_bs)
+        n_branches = len(branch_fns) if branch_fns is not None else self.num_switch_branches
+        runner = CondWhileRunner(
+            max_rounds=self.max_rounds,
+            max_bs=eff_bs,
+            max_k=self.max_k,
+            num_switch_branches=n_branches,
+            eos_token_id=self.eos_token_id,
+            max_total_tokens=self.max_total_tokens,
+            max_draft_len=self.max_k,
+            policy=self.policy,
+            device=self.device,
+            force_eager_fallback=self.force_eager_fallback,
+        )
+        if n_branches > 0:
+            if branch_fns is None or len(branch_fns) != n_branches:
+                raise ValueError(
+                    f"Expected {n_branches} branch_fns for Switch capture, got {branch_fns}"
+                )
+            runner.capture_switch_branches(
+                [lambda fn=fn: fn(state) for fn in branch_fns],
+                state,
+                bs=eff_bs,
+                stream=stream,
+            )
+        else:
+            runner.capture_single_body(
+                lambda: body_fn(state),
+                state,
+                bs=eff_bs,
+                stream=stream,
+            )
+        old = self._runners.get(eff_bs)
+        if old is not None:
+            old.close()
+        self._runners[eff_bs] = runner
+        self._buffers[eff_bs] = state
+        return runner
+
+    def get_buffers(self, bs: int) -> Optional[CondWhileDeviceBuffers]:
+        return self._buffers.get(int(bs))
+
+    def has_bs(self, bs: int) -> bool:
+        runner = self._runners.get(int(bs))
+        return runner is not None and runner.is_captured
+
+    def execute_rounds(
+        self,
+        bs: int,
+        *,
+        max_rounds: Optional[int] = None,
+        on_round_committed: Optional[Callable[[RingPollBatch], None]] = None,
+    ) -> RingPollBatch:
+        """Execute up to `max_rounds` captured speculative rounds and return ring batch."""
+        runner = self._runners.get(int(bs))
+        if runner is None or not runner.is_captured:
+            raise RuntimeError(f"No captured CondWhileRunner for bs={bs}")
+        eff_rounds = self.max_rounds if max_rounds is None else min(self.max_rounds, int(max_rounds))
+        res = runner.decode_round(
+            max_rounds=eff_rounds,
+            bs=int(bs),
+            on_round_committed=on_round_committed,
+        )
+        self._step_calls += 1
+        self._total_rounds += int(res.num_rounds)
+        return res
+
+    def close(self) -> None:
+        for runner in self._runners.values():
+            runner.close()
+        self._runners.clear()
+        self._buffers.clear()

@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
 import inspect
 import logging
 import os
-import re
 import sys
 import weakref
 from typing import Optional
 
 import torch
 
+from ...ops import w4a4 as _w4a4_ops
 from ...ops.w4a4 import (
     can_run_w4a4_mlp_postnorm,
     can_run_w4a4_mlp_prenorm,
@@ -29,6 +30,9 @@ _LOGGED_EVENTS: set[str] = set()
 _W4A4_MAX_M: int = T4A_MAX_M
 _MOE_LAST_BLOCK_BY_TYPE: dict[str, "weakref.ref"] = {}
 _MOE_PREFETCH_SCRATCH: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_W4A4_CPP_PRENORM_FN = getattr(_w4a4_ops, "w4a4_mlp_prenorm_fused_c", None)
+_W4A4_CPP_POSTNORM_FN = getattr(_w4a4_ops, "w4a4_mlp_postnorm_fused_c", None)
+_TRUTHY_ENV: frozenset[str] = frozenset(("1", "true", "True", "TRUE", "yes", "Yes", "YES", "on", "On", "ON"))
 
 
 def _is_sm120_cached(device: torch.device) -> bool:
@@ -58,10 +62,12 @@ def _flag(name: str, legacy: str = "", default: str = "1") -> bool:
 
 
 def _try_import_v03_op(mod_name: str):
+    full_name = f"blackwell_nvfp4.ops.{mod_name}"
+    mod = sys.modules.get(full_name)
+    if mod is not None:
+        return mod
     try:
-        import importlib
-
-        return importlib.import_module(f"blackwell_nvfp4.ops.{mod_name}")
+        return importlib.import_module(full_name)
     except Exception:
         return None
 
@@ -364,28 +370,27 @@ def _around_prenorm_mlp_forward(original_fn, self, x: torch.Tensor, *args, **kwa
     ):
         gu = self.gate_up_proj
         dn = self.down_proj
-        use_cpp_fused = _flag("BLACKWELL_NVFP4_CPP_FUSED_MLP", "", "1")
-        if use_cpp_fused and _has_native_op("w4a4_mlp_prenorm_fused_c"):
-            w4a4_mod = _try_import_v03_op("w4a4")
-            if w4a4_mod is not None and hasattr(w4a4_mod, "w4a4_mlp_prenorm_fused_c"):
-                _log_once(
-                    "sglang_mlp_prenorm_cpp",
-                    "Dispatched single-op C++ w4a4_mlp_prenorm_fused_c in SGLang (M=%d, H=%d, I=%d).",
-                    int(x.shape[0]),
-                    int(x.shape[1]),
-                    int(dn.weight.shape[1]) * 2,
-                )
-                return w4a4_mod.w4a4_mlp_prenorm_fused_c(
-                    x,
-                    gu.weight.data,
-                    gu.weight_scale_interleaved.data,
-                    gu.alpha.data,
-                    gu.input_scale_inv.data,
-                    dn.weight.data,
-                    dn.weight_scale_interleaved.data,
-                    dn.alpha.data,
-                    dn.input_scale_inv.data,
-                )
+        cpp_env = os.environ.get("BLACKWELL_NVFP4_CPP_FUSED_MLP")
+        use_cpp_fused = (cpp_env is None) or (cpp_env in _TRUTHY_ENV) or (cpp_env.strip().lower() in ("1", "true", "yes", "on"))
+        if use_cpp_fused and _W4A4_CPP_PRENORM_FN is not None and _has_native_op("w4a4_mlp_prenorm_fused_c"):
+            _log_once(
+                "sglang_mlp_prenorm_cpp",
+                "Dispatched single-op C++ w4a4_mlp_prenorm_fused_c in SGLang (M=%d, H=%d, I=%d).",
+                int(x.shape[0]),
+                int(x.shape[1]),
+                int(dn.weight.shape[1]) * 2,
+            )
+            return _W4A4_CPP_PRENORM_FN(
+                x,
+                gu.weight.data,
+                gu.weight_scale_interleaved.data,
+                gu.alpha.data,
+                gu.input_scale_inv.data,
+                dn.weight.data,
+                dn.weight_scale_interleaved.data,
+                dn.alpha.data,
+                dn.input_scale_inv.data,
+            )
         _log_once(
             "sglang_mlp_prenorm",
             "Dispatched torch.ops.blackwell_nvfp4.w4a4_mlp_prenorm in SGLang (M=%d, H=%d, I=%d).",
@@ -406,25 +411,30 @@ def _around_prenorm_mlp_forward(original_fn, self, x: torch.Tensor, *args, **kwa
         )
 
     # Native SM120a FP8 1x128 fused MLP path (Qwen4 / Cascade-3 FP8 dense layers, 1 <= M <= 64).
-    if (
-        _flag("BLACKWELL_NVFP4_FP8", "", "1")
-        and isinstance(x, torch.Tensor)
-        and x.ndim == 2
-        and x.dtype == torch.bfloat16
-        and 1 <= int(x.shape[0]) <= 64
-        and _is_sm120_cached(x.device)
-        and _is_swiglu_mlp_module(self)
-        and _has_native_op("fp8_fused_gate_up_swiglu_quant")
-        and _has_native_op("fp8_swapab_gemm")
-        and _has_native_op("quant_bf16_to_fp8_1x128")
-    ):
+    # Fast-skip once a layer is known to be non-FP8-1x128 (zero per-step env/op overhead on W4A4/BF16 MLPs).
+    if getattr(self, "_bw_fp8_mlp_elig", None) is not False:
         gu = getattr(self, "gate_up_proj", None)
         dn = getattr(self, "down_proj", None)
-        if (
+        if not (
             gu is not None
             and dn is not None
             and getattr(gu, "_bw_fp8_1x128_nk_ok", False)
             and getattr(dn, "_bw_fp8_1x128_nk_ok", False)
+        ):
+            # Only cache negative once weights are loaded (avoid prematurely caching before load).
+            if gu is not None and getattr(gu, "weight", None) is not None and hasattr(gu, "weight_scale_interleaved"):
+                self._bw_fp8_mlp_elig = False
+        elif (
+            isinstance(x, torch.Tensor)
+            and x.ndim == 2
+            and 1 <= int(x.shape[0]) <= 64
+            and x.dtype == torch.bfloat16
+            and _is_sm120_cached(x.device)
+            and _flag("BLACKWELL_NVFP4_FP8", "", "1")
+            and _is_swiglu_mlp_module(self)
+            and _has_native_op("fp8_fused_gate_up_swiglu_quant")
+            and _has_native_op("fp8_swapab_gemm")
+            and _has_native_op("quant_bf16_to_fp8_1x128")
             and getattr(dn, "tp_size", 1) == 1
             and getattr(gu, "bias", None) is None
             and getattr(dn, "bias", None) is None
@@ -933,6 +943,12 @@ def _around_model_forward_sparse_last(
     `layers_to_capture`, pipeline parallelism, TP > 1, and non-standard last layers.
     Delegates immediately when a model overlay already implements `_try_sparse_last_layer`.
     """
+    # Ultra-fast exit on decode / verify / draft steps before ANY env, attr, or import checks.
+    fmode = getattr(forward_batch, "forward_mode", None)
+    is_ext_fn = getattr(fmode, "is_extend", None)
+    if not (callable(is_ext_fn) and is_ext_fn()):
+        return original_fn(self, input_ids, positions, forward_batch, *args, **kwargs)
+
     input_embeds = args[0] if len(args) >= 1 else kwargs.get("input_embeds", None)
     pp_proxy_tensors = args[1] if len(args) >= 2 else kwargs.get("pp_proxy_tensors", None)
     get_embedding = bool(args[2]) if len(args) >= 3 else bool(kwargs.get("get_embedding", False))
@@ -1250,25 +1266,29 @@ def _maybe_issue_moe_cross_layer_prefetch(block: torch.nn.Module, hidden_states:
     return True
 
 
-def _should_register_sglang_target(target: str) -> bool:
-    """Guard optional SGLang HookRegistry targets to eliminate boot-log AttributeError tracebacks.
+def _ast_module_has_class_attr(
+    mod_name: str,
+    cls_name: str,
+    attr_name: str,
+    *,
+    _depth: int = 0,
+    _visited: Optional[set[tuple[str, str]]] = None,
+) -> bool:
+    """Zero-import AST check verifying `mod_name.cls_name` exists and exposes `attr_name`.
 
-    When running inside a real SGLang installation (where `sglang.srt.models` is an importable
-    package), verifies the module spec exists and defines/exports the target class WITHOUT
-    executing `importlib.import_module` pre-fork (preserving zero pre-fork CUDA initialization).
-    When a module is already imported in `sys.modules`, checks `getattr(mod, cls_name)` and
-    `hasattr(cls_obj, attr_name)` directly. In stubbed CPU unit tests where `sglang.srt.models`
-    has no package spec, returns True so HookRegistry registration tests continue to work.
+    Never executes `importlib.import_module` pre-fork (preserving zero pre-fork CUDA init).
+    Ignores comments, docstrings, string literals, and `if TYPE_CHECKING:` blocks, and
+    follows top-level class inheritance and `from ... import ...` aliases up to 3 hops.
     """
-    parts = target.rsplit(".", 2)
-    if len(parts) != 3:
-        return True
-    mod_name, cls_name, attr_name = parts
-    try:
-        if importlib.util.find_spec("sglang.srt.models") is None:
-            return True
-    except (ImportError, ModuleNotFoundError, ValueError):
-        return True
+    if _depth > 3:
+        return False
+    if _visited is None:
+        _visited = set()
+    visit_key = (mod_name, cls_name)
+    if visit_key in _visited:
+        return False
+    _visited.add(visit_key)
+
     loaded = sys.modules.get(mod_name)
     if loaded is not None:
         cls_obj = getattr(loaded, cls_name, None)
@@ -1280,19 +1300,132 @@ def _should_register_sglang_target(target: str) -> bool:
     if spec is None:
         return False
     origin = getattr(spec, "origin", None)
-    if isinstance(origin, str) and origin.endswith(".py") and os.path.isfile(origin):
+    if not (isinstance(origin, str) and origin.endswith(".py") and os.path.isfile(origin)):
         try:
-            with open(origin, "r", encoding="utf-8", errors="ignore") as f:
-                src = f.read()
-            return re.search(rf"\b{re.escape(cls_name)}\b", src) is not None
-        except OSError:
+            mod = importlib.import_module(mod_name)
+            cls_obj = getattr(mod, cls_name, None)
+            return cls_obj is not None and hasattr(cls_obj, attr_name)
+        except Exception:
             return False
     try:
-        mod = importlib.import_module(mod_name)
-        cls_obj = getattr(mod, cls_name, None)
-        return cls_obj is not None and hasattr(cls_obj, attr_name)
-    except Exception:
+        with open(origin, "r", encoding="utf-8", errors="ignore") as f:
+            src = f.read()
+        tree = ast.parse(src, filename=origin)
+    except (OSError, SyntaxError):
         return False
+
+    classes: dict[str, ast.ClassDef] = {}
+    imports: dict[str, tuple[str, str]] = {}
+    aliases: dict[str, str] = {}
+
+    def _resolve_import_mod(node: ast.ImportFrom) -> Optional[str]:
+        if node.level == 0:
+            return node.module
+        pkg_parts = mod_name.split(".")
+        is_pkg = bool(spec.submodule_search_locations)
+        base_parts = pkg_parts if is_pkg else pkg_parts[:-1]
+        up = node.level - 1
+        if up > len(base_parts):
+            return None
+        prefix = base_parts[: len(base_parts) - up] if up > 0 else base_parts
+        if node.module:
+            prefix = prefix + node.module.split(".")
+        return ".".join(prefix)
+
+    def _is_type_checking_guard(test: ast.expr) -> bool:
+        if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+            return True
+        if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+            return True
+        return False
+
+    def _collect(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.ClassDef):
+                classes[stmt.name] = stmt
+            elif isinstance(stmt, ast.ImportFrom):
+                resolved_mod = _resolve_import_mod(stmt)
+                if resolved_mod:
+                    for al in stmt.names:
+                        if al.name != "*":
+                            imports[al.asname or al.name] = (resolved_mod, al.name)
+            elif isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Name):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        aliases[tgt.id] = stmt.value.id
+            elif isinstance(stmt, ast.If) and not _is_type_checking_guard(stmt.test):
+                _collect(stmt.body)
+                _collect(stmt.orelse)
+
+    _collect(tree.body)
+
+    seen_alias: set[str] = set()
+    cur_name = cls_name
+    while cur_name in aliases and cur_name not in classes and cur_name not in seen_alias:
+        seen_alias.add(cur_name)
+        cur_name = aliases[cur_name]
+
+    if cur_name in classes:
+        cls_node = classes[cur_name]
+        if attr_name == "__init__":
+            return True
+        for item in cls_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == attr_name:
+                return True
+            if isinstance(item, ast.Assign):
+                for tgt in item.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == attr_name:
+                        return True
+        for base in cls_node.bases:
+            base_name = (
+                base.id
+                if isinstance(base, ast.Name)
+                else (base.attr if isinstance(base, ast.Attribute) else None)
+            )
+            if not base_name or base_name in ("object", "Module", "ABC", "LinearMethodBase"):
+                continue
+            if base_name in classes:
+                if _ast_module_has_class_attr(
+                    mod_name, base_name, attr_name, _depth=_depth + 1, _visited=_visited
+                ):
+                    return True
+            elif base_name in imports:
+                b_mod, b_cls = imports[base_name]
+                if _ast_module_has_class_attr(
+                    b_mod, b_cls, attr_name, _depth=_depth + 1, _visited=_visited
+                ):
+                    return True
+        return False
+
+    if cur_name in imports:
+        imp_mod, imp_cls = imports[cur_name]
+        return _ast_module_has_class_attr(
+            imp_mod, imp_cls, attr_name, _depth=_depth + 1, _visited=_visited
+        )
+
+    return False
+
+
+def _should_register_sglang_target(target: str) -> bool:
+    """Guard optional SGLang HookRegistry targets to eliminate boot-log AttributeError tracebacks.
+
+    When running inside a real SGLang installation (where `sglang.srt.models` is an importable
+    package), parses the module's AST WITHOUT executing `importlib.import_module` pre-fork
+    (preserving zero pre-fork CUDA initialization) to verify `cls_name` is a real top-level
+    class/alias exposing `attr_name` (never false-matching comments, strings, or classes
+    lacking `forward`). In stubbed CPU unit tests where `sglang.srt.models` has no package
+    spec, returns True so HookRegistry registration tests continue to work.
+    """
+    parts = target.rsplit(".", 2)
+    if len(parts) != 3:
+        return True
+    mod_name, cls_name, attr_name = parts
+    try:
+        if importlib.util.find_spec("sglang.srt.models") is None:
+            return True
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return True
+    return _ast_module_has_class_attr(mod_name, cls_name, attr_name)
 
 
 def register_mlp_hooks() -> None:
@@ -1331,14 +1464,11 @@ def register_mlp_hooks() -> None:
             HookType.AROUND,
         )
 
-        if _flag("BLACKWELL_NVFP4_CPP_FUSED_MLP", "", "1"):
-            w4a4_mod = _try_import_v03_op("w4a4")
-            if w4a4_mod is not None and hasattr(w4a4_mod, "w4a4_warmup_cpp_scratch"):
-                try:
-                    if torch.cuda.is_available() and _is_sm120_cached(torch.device("cuda")):
-                        w4a4_mod.w4a4_warmup_cpp_scratch()
-                except Exception:
-                    pass
+        # NOTE: Never call w4a4_warmup_cpp_scratch() here during register_mlp_hooks()!
+        # SGLang runs register() inside parent HTTP server, tokenizer, and detokenizer
+        # processes; touching CUDA there creates extra ~1.45 GB/process CUDA contexts
+        # under CUDA_MODULE_LOADING=EAGER (~2.94 GB VRAM stolen from TP worker pools).
+        # Worker-side weight loading in linear_hooks.py warms up C++ MLP scratch once per GPU.
 
     # Zero-overlay Exact Sparse Final Layer (L=last) prefill hook (default ON, strictly fail-closed).
     for target in (
@@ -1372,7 +1502,8 @@ def register_mlp_hooks() -> None:
 
     def _around_moe_forward(original_fn, self, hidden_states, *args, **kwargs):
         out = original_fn(self, hidden_states, *args, **kwargs)
-        if _flag("BLACKWELL_NVFP4_MOE_GLUE", "", "0"):
+        moe_env = os.environ.get("BLACKWELL_NVFP4_MOE_GLUE")
+        if moe_env is not None and (moe_env in _TRUTHY_ENV or moe_env.strip().lower() in ("1", "true", "yes", "on")):
             probe_h = out[0] if isinstance(out, tuple) and len(out) > 0 else out
             if not isinstance(probe_h, torch.Tensor) or probe_h.ndim != 2:
                 probe_h = hidden_states

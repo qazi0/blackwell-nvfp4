@@ -266,6 +266,9 @@ class TRTLLMMHAMetadata:
     fmha_v2_block_table: torch.Tensor = None
     # Per-forward memoization of pre-expanded [B, 2, M] fmha_v2 block tables
     fmha_v2_block_tables: Optional[dict] = None
+    # Eager shared-prefix Cascade plan computed once per step:
+    # (shared_pages, shared_prefix_bt, shared_prefix_len, suffix_bt, suffix_seq_lens, q_len_per_req)
+    cascade_plan: Optional[tuple] = None
 
 
 class TRTLLMHAAttnBackend(FlashInferAttnBackend):
@@ -603,11 +606,24 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_SUB_PAGE_SIZE", str(self.page_size))
         )
         self._sm120_fp8_prefill_enabled = (
-            os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "0") == "1"
+            os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "1").strip().lower()
+            not in ("0", "false", "no", "off")
         )
         self._sm120_fp8_prefill_min_len = int(
             os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL_MIN_LEN", "512")
         )
+        self._sm120_cascade_enabled = (
+            os.environ.get("BLACKWELL_NVFP4_CASCADE_ATTN", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+        self._sm120_cascade_min_bs = int(
+            os.environ.get("BLACKWELL_NVFP4_CASCADE_MIN_BS", "4")
+        )
+        self._sm120_cascade_min_shared_pages = int(
+            os.environ.get("BLACKWELL_NVFP4_CASCADE_MIN_SHARED_PAGES", "4")
+        )
+        self._sm120_cascade_hits = 0
+        self._sm120_cascade_logged_hit = False
         self._sm120_k_bounds_by_layer: dict[int, torch.Tensor] = {}
         self._sm120_sparse_bt_buf: Optional[torch.Tensor] = None
         self._sm120_sparse_eff_sl_buf: Optional[torch.Tensor] = None
@@ -615,7 +631,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._sm120_sparse_score_buf: Optional[torch.Tensor] = None
         if (
             self.is_xqa_impl
-            and (self.is_nvfp4_kvcache or self._sm120_fp8_prefill_enabled)
+            and (
+                self.is_nvfp4_kvcache
+                or self._sm120_fp8_prefill_enabled
+                or self._sm120_cascade_enabled
+            )
             and os.environ.get("MUSE_TURBO_SM120_NVFP4_ATTN", "1") != "0"
         ):
             mod = _load_sm120_nvfp4_nope_attn()
@@ -634,7 +654,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     f"nvfp4_qk={self._sm120_nvfp4_attn_nvfp4_qk}, "
                     f"sparse_kv={self._sm120_sparse_kv_enabled}, "
                     f"fp8_prefill={self._sm120_fp8_prefill_enabled}, "
+                    f"cascade={self._sm120_cascade_enabled}, "
                     f"bf16_swa={self._sm120_bf16_swa_attn})."
+                )
+            elif self._sm120_fp8_prefill_enabled:
+                logger.warning(
+                    "TRTLLMHAAttnBackend SM120 attention module failed to warm up on %s.",
+                    self.device,
                 )
 
     def _init_sm120_sparse_kv_buffers(self, model_runner: ModelRunner) -> None:
@@ -1998,6 +2024,69 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 forward_batch, IdSpaceKind.SLIDING_WINDOW
             )
 
+        # Compute 2-level shared-prefix Cascade plan ONCE per eager batched decode/verify
+        # step (zero overhead at c=1..3, never runs in CUDA graph capture, reused across
+        # all global layers with zero per-layer detection cost).
+        metadata.cascade_plan = None
+        if (
+            getattr(self, "_sm120_cascade_enabled", False)
+            and self.is_xqa_impl
+            and self._sm120_nvfp4_attn_mod is not None
+            and hasattr(self._sm120_nvfp4_attn_mod, "detect_shared_prefix_pages")
+            and self._draft_kv_ring is None
+            and not is_cp_active(forward_batch)
+            and batch_size >= int(getattr(self, "_sm120_cascade_min_bs", 4))
+            and (
+                forward_batch.forward_mode.is_decode_or_idle()
+                or (
+                    forward_batch.forward_mode.is_target_verify()
+                    and not metadata.is_ragged_verify
+                )
+            )
+            and metadata.page_table is not None
+            and metadata.cache_seqlens_int32 is not None
+        ):
+            cascade_q_len = (
+                int(metadata.max_seq_len_q)
+                if forward_batch.forward_mode.is_target_verify()
+                else 1
+            )
+            max_bf16_ql_fn = getattr(
+                self._sm120_nvfp4_attn_mod, "bf16_cascade_max_q_len", None
+            )
+            max_bf16_ql = int(max_bf16_ql_fn()) if callable(max_bf16_ql_fn) else 2
+            # Skip Cascade planning on BF16 batched verify (K > 2) where single-pass
+            # attention already gets full L2 prefix reuse; keep NVFP4 Cascade & K <= 2.
+            if self.is_nvfp4_kvcache or cascade_q_len <= max_bf16_ql:
+                seq_lens_cpu_c = getattr(forward_batch, "seq_lens_cpu", None)
+                if (
+                    seq_lens_cpu_c is not None
+                    and forward_batch.forward_mode.is_target_verify()
+                ):
+                    if isinstance(seq_lens_cpu_c, torch.Tensor):
+                        seq_lens_cpu_c = (
+                            (seq_lens_cpu_c[:batch_size] + cascade_q_len)
+                            if seq_lens_cpu_c.device.type == "cpu"
+                            else None
+                        )
+                    else:
+                        seq_lens_cpu_c = [
+                            int(x) + cascade_q_len for x in seq_lens_cpu_c[:batch_size]
+                        ]
+                detected = self._sm120_nvfp4_attn_mod.detect_shared_prefix_pages(
+                    metadata.page_table,
+                    metadata.cache_seqlens_int32,
+                    page_size=self.page_size,
+                    q_len_per_req=cascade_q_len,
+                    min_shared_pages=int(
+                        getattr(self, "_sm120_cascade_min_shared_pages", 4)
+                    ),
+                    min_batch_size=int(getattr(self, "_sm120_cascade_min_bs", 4)),
+                    seq_lens_cpu=seq_lens_cpu_c,
+                )
+                if detected is not None:
+                    metadata.cascade_plan = (*detected, cascade_q_len)
+
         self.forward_metadata = metadata
 
     def _init_fmha_v2_batch_pages(
@@ -2401,6 +2490,61 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                                 and int(q_len_per_req) >= 8
                                 and int(group_query.shape[2]) == 128
                             )
+                        cascade_plan = getattr(
+                            getattr(self, "forward_metadata", None),
+                            "cascade_plan",
+                            None,
+                        )
+                        if (
+                            cascade_plan is not None
+                            and group_block_tables is self.forward_metadata.page_table
+                            and window_left < 0
+                            and sinks is None
+                            and cascade_plan[5] == int(q_len_per_req)
+                            and int(cascade_plan[3].shape[0]) == group_bs
+                            and hasattr(
+                                self._sm120_nvfp4_attn_mod,
+                                "nvfp4_cascade_shared_prefix_attn",
+                            )
+                        ):
+                            (
+                                c_shared_pages,
+                                c_pre_bt,
+                                c_pre_len,
+                                c_suf_bt,
+                                c_suf_lens,
+                                _c_ql,
+                            ) = cascade_plan
+                            self._sm120_cascade_hits = (
+                                getattr(self, "_sm120_cascade_hits", 0) + 1
+                            )
+                            if not getattr(self, "_sm120_cascade_logged_hit", False):
+                                self._sm120_cascade_logged_hit = True
+                                print_info_once(
+                                    f"TRTLLM MHA SM120 NVFP4 Cascade shared-prefix active "
+                                    f"(bs={group_bs}, q_len={q_len_per_req}, "
+                                    f"shared_pages={c_shared_pages}, layer_id={layer_id})"
+                                )
+                            return self._sm120_nvfp4_attn_mod.nvfp4_cascade_shared_prefix_attn(
+                                group_query,
+                                kv_cache,
+                                c_pre_bt,
+                                c_pre_len,
+                                c_suf_bt,
+                                c_suf_lens,
+                                kv_cache_sf=kv_cache_sf,
+                                q_len_per_req=q_len_per_req,
+                                kv_layout="HND",
+                                bmm1_scale=float(bmm1_scale),
+                                bmm2_scale=float(bmm2_scale),
+                                custom_mask=custom_mask_arg,
+                                workspace_buffer=self.workspace_buffer[
+                                    _XQA_SEMAPHORE_BYTES:
+                                ],
+                                use_fp8_tc=self._sm120_nvfp4_attn_fp8_tc,
+                                use_nvfp4_qk=use_nvfp4_qk,
+                                out=group_out,
+                            )
                         bounds_map = getattr(self, "_sm120_k_bounds_by_layer", None)
                         k_bounds = (
                             bounds_map.get(layer_id)
@@ -2548,6 +2692,75 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         mask=xqa_mask,
                         kv_cache_sf=sf_u8,
                     )
+                cascade_plan_bf16 = getattr(
+                    getattr(self, "forward_metadata", None),
+                    "cascade_plan",
+                    None,
+                )
+                if (
+                    self.is_xqa_impl
+                    and kv_cache_sf is None
+                    and cascade_plan_bf16 is not None
+                    and group_block_tables is self.forward_metadata.page_table
+                    and window_left < 0
+                    and sinks is None
+                    and self._sm120_nvfp4_attn_mod is not None
+                    and isinstance(bmm1_scale, (int, float))
+                    and isinstance(bmm2_scale, (int, float))
+                    and isinstance(kv_cache, tuple)
+                    and len(kv_cache) == 2
+                    and cascade_plan_bf16[5] == int(q_len_per_req)
+                    and int(cascade_plan_bf16[3].shape[0]) == group_bs
+                    and hasattr(self._sm120_nvfp4_attn_mod, "can_run_bf16_cascade_attn")
+                    and hasattr(
+                        self._sm120_nvfp4_attn_mod, "bf16_cascade_shared_prefix_attn"
+                    )
+                    and self._sm120_nvfp4_attn_mod.can_run_bf16_cascade_attn(
+                        group_query,
+                        kv_cache[0],
+                        kv_cache[1],
+                        q_len_per_req=q_len_per_req,
+                        window_left=window_left,
+                        sinks=sinks,
+                        kv_layout="HND",
+                    )
+                ):
+                    custom_mask_arg = self._resolve_native_custom_mask(
+                        mask, group_bs, q_len_per_req
+                    )
+                    (
+                        c_shared_pages,
+                        c_pre_bt,
+                        c_pre_len,
+                        c_suf_bt,
+                        c_suf_lens,
+                        _c_ql,
+                    ) = cascade_plan_bf16
+                    self._sm120_cascade_hits = (
+                        getattr(self, "_sm120_cascade_hits", 0) + 1
+                    )
+                    if not getattr(self, "_sm120_cascade_logged_hit", False):
+                        self._sm120_cascade_logged_hit = True
+                        print_info_once(
+                            f"TRTLLM MHA SM120 BF16 Cascade shared-prefix active "
+                            f"(bs={group_bs}, q_len={q_len_per_req}, "
+                            f"shared_pages={c_shared_pages}, layer_id={layer_id})"
+                        )
+                    return self._sm120_nvfp4_attn_mod.bf16_cascade_shared_prefix_attn(
+                        group_query,
+                        kv_cache,
+                        c_pre_bt,
+                        c_pre_len,
+                        c_suf_bt,
+                        c_suf_lens,
+                        q_len_per_req=q_len_per_req,
+                        kv_layout="HND",
+                        bmm1_scale=float(bmm1_scale),
+                        bmm2_scale=float(bmm2_scale),
+                        custom_mask=custom_mask_arg,
+                        workspace_buffer=self.workspace_buffer[_XQA_SEMAPHORE_BYTES:],
+                        out=group_out,
+                    )
                 if (
                     self.is_xqa_impl
                     and kv_cache_sf is None
@@ -2619,9 +2832,27 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         has_custom_non_default_mask = (
             mask is not None and not self._is_default_xqa_causal_mask(mask)
         )
+        has_cascade_plan = (
+            window_left < 0
+            and sinks is None
+            and self.is_xqa_impl
+            and getattr(self, "_sm120_nvfp4_attn_mod", None) is not None
+            and getattr(getattr(self, "forward_metadata", None), "cascade_plan", None)
+            is not None
+            and block_tables is getattr(self.forward_metadata, "page_table", None)
+            and (
+                kv_cache_sf is not None
+                or (
+                    isinstance(kv_cache, tuple)
+                    and len(kv_cache) == 2
+                    and isinstance(kv_cache[0], torch.Tensor)
+                    and kv_cache[0].dtype == torch.bfloat16
+                )
+            )
+        )
         num_splits = (
             1
-            if (window_left >= 0 or has_custom_non_default_mask)
+            if (window_left >= 0 or has_custom_non_default_mask or has_cascade_plan)
             else min(self.decode_seq_len_splits, num_requests)
         )
         if num_splits == 1:
@@ -3238,9 +3469,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         )
                     else:
                         max_kv_len_fp8 = max((int(ext) for ext in ext_q_cpu_fp8), default=0)
-            if (
+            max_q_len_fp8 = int(self.forward_metadata.max_seq_len_q)
+            use_trt_fp8_prefill = (
                 getattr(self, "_sm120_fp8_prefill_enabled", False)
                 and self._sm120_nvfp4_attn_mod is not None
+                and not (
+                    torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+                )
                 and not layer_uses_native_fp4
                 and not getattr(layer, "is_cross_attention", False)
                 and layer.attn_type != AttentionType.ENCODER_ONLY
@@ -3251,7 +3486,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     q,
                     k_fp8_in,
                     v_fp8_in,
-                    max_q_len=int(self.forward_metadata.max_seq_len_q),
+                    max_q_len=max_q_len_fp8,
                     min_extend_len=int(
                         getattr(self, "_sm120_fp8_prefill_min_len", 512)
                     ),
@@ -3259,7 +3494,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     kv_layout="HND" if kv_pool_is_hnd else "NHD",
                     is_paged=True,
                 )
-            ):
+            )
+            if use_trt_fp8_prefill:
                 max_kv_pages_fp8 = min(
                     int(page_table.shape[1]),
                     max(1, (max_kv_len_fp8 + self.page_size - 1) // self.page_size),
@@ -3269,13 +3505,16 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     if max_kv_pages_fp8 < int(page_table.shape[1])
                     else page_table
                 )
+                hit_fn_t = getattr(self, "_record_sm120_fp8_prefill_hit", None)
+                if callable(hit_fn_t):
+                    hit_fn_t("trtllm_fmha_v2", layer, max_q_len_fp8, max_kv_len_fp8)
                 o = self._sm120_nvfp4_attn_mod.fp8_prefill_attn(
                     q,
                     k_fp8_in,
                     v_fp8_in,
                     self.forward_metadata.cu_seqlens_q,
                     self.forward_metadata.cache_seqlens_int32,
-                    max_q_len=int(self.forward_metadata.max_seq_len_q),
+                    max_q_len=max_q_len_fp8,
                     block_tables=bt_fp8,
                     kv_layout="HND" if kv_pool_is_hnd else "NHD",
                     window_left=layer.sliding_window_size,
@@ -3285,6 +3524,44 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     out=None if out is None else out.view_as(q),
                 )
             else:
+                if getattr(self, "_sm120_fp8_prefill_enabled", False):
+                    miss_fn_t = getattr(self, "_record_sm120_fp8_prefill_miss", None)
+                    if callable(miss_fn_t):
+                        if self._sm120_nvfp4_attn_mod is None:
+                            t_reason = "attn_mod_unavailable"
+                        elif layer_uses_native_fp4:
+                            t_reason = "native_fp4_kv"
+                        elif getattr(layer, "is_cross_attention", False) or layer.attn_type == AttentionType.ENCODER_ONLY:
+                            t_reason = "non_causal"
+                        elif attention_sink is not None:
+                            t_reason = "attention_sinks"
+                        elif float(getattr(layer, "logit_cap", 0.0) or 0.0) != 0.0:
+                            t_reason = "logits_soft_cap"
+                        elif max_kv_len_fp8 <= 0:
+                            t_reason = "zero_max_kv_len"
+                        else:
+                            rej_t = getattr(self._sm120_nvfp4_attn_mod, "fp8_prefill_reject_reason", None)
+                            t_reason = (
+                                rej_t(
+                                    q,
+                                    k_fp8_in,
+                                    v_fp8_in,
+                                    max_q_len=max_q_len_fp8,
+                                    min_extend_len=int(getattr(self, "_sm120_fp8_prefill_min_len", 512)),
+                                    sinks=attention_sink,
+                                    kv_layout="HND" if kv_pool_is_hnd else "NHD",
+                                    is_paged=True,
+                                )
+                                if callable(rej_t)
+                                else "can_run_fp8_prefill_false"
+                            ) or "unknown"
+                        miss_fn_t(
+                            t_reason,
+                            layer,
+                            forward_batch,
+                            max_q_len=max_q_len_fp8,
+                            path="trtllm_fmha_v2",
+                        )
                 # CP must go through cp_strategy.run_attention (per-shard
                 # masking); the plain-causal fmha_v2 call below would be wrong.
                 qkv, fmha_v2_block_tables = self._fmha_v2_paged_inputs(

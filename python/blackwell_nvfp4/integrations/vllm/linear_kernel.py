@@ -87,10 +87,14 @@ def _env_flag(name: str, default: str = "1") -> bool:
 
 
 def _try_import_v03_op(mod_name: str):
+    full_name = f"blackwell_nvfp4.ops.{mod_name}"
+    mod = sys.modules.get(full_name)
+    if mod is not None:
+        return mod
     try:
         import importlib
 
-        return importlib.import_module(f"blackwell_nvfp4.ops.{mod_name}")
+        return importlib.import_module(full_name)
     except Exception:
         return None
 
@@ -106,6 +110,66 @@ def _select_cublaslt_min_m() -> int:
         return max(129, int(raw))
     except ValueError:
         return 129
+
+
+def _screened_lmhead_mode() -> str:
+    raw = os.environ.get("BLACKWELL_NVFP4_SCREENED_LMHEAD")
+    if raw is None or raw == "off" or raw == "0":
+        return "off"
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return "ec_screen"
+    if low == "csv":
+        return "csv_decode"
+    return low
+
+
+def _select_csv_decode_max_m() -> int:
+    raw = os.environ.get("BLACKWELL_NVFP4_CSV_DECODE_MAX_M", "8")
+    try:
+        return max(1, min(64, int(raw)))
+    except ValueError:
+        return 8
+
+
+def _get_csv_lmhead_scratch(
+    lm_head_module: torch.nn.Module,
+    device: torch.device,
+    m: int,
+    c: int,
+) -> Optional[dict[str, torch.Tensor]]:
+    """Return reusable CUDA-graph-safe scratch for `csv_decode_lmhead` (zero per-step allocs)."""
+    cache = getattr(lm_head_module, "_bw_csv_scratch_cache", None)
+    dev_idx = 0 if device.index is None else int(device.index)
+    is_cuda = device.type == "cuda" and torch.cuda.is_available()
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream) if is_cuda else 0
+    key = (dev_idx, stream_id, m, c)
+    if isinstance(cache, dict):
+        buf = cache.get(key)
+        if buf is not None:
+            return buf
+    capturing = bool(is_cuda and torch.cuda.is_current_stream_capturing())
+    if capturing:
+        return None
+    buf = {
+        "x_norm": torch.empty((m,), dtype=torch.float32, device=device),
+        "seed_best_id": torch.empty((m,), dtype=torch.int32, device=device),
+        "seed_best_logit": torch.empty((m,), dtype=torch.float32, device=device),
+        "active_mask": torch.empty((m, c), dtype=torch.uint8, device=device),
+        "cluster_best_id": torch.empty((m, c), dtype=torch.int32, device=device),
+        "cluster_best_logit": torch.empty((m, c), dtype=torch.float32, device=device),
+        "out_token": torch.empty((m,), dtype=torch.int32, device=device),
+        "out_logit": torch.empty((m,), dtype=torch.float32, device=device),
+        "num_active_clusters": torch.empty((m,), dtype=torch.int32, device=device),
+    }
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            lm_head_module._bw_csv_scratch_cache = cache
+        except Exception:
+            return buf
+    cache[key] = buf
+    return buf
 
 
 def apply_vllm_vocab_topk_or_screened(
@@ -124,8 +188,10 @@ def apply_vllm_vocab_topk_or_screened(
     `logit_softcap_topk64` dispatched.
     """
     if lm_head_module is not None:
-        mode = os.environ.get("BLACKWELL_NVFP4_SCREENED_LMHEAD", "off").strip().lower()
+        mode = _screened_lmhead_mode()
         if mode in ("ec_screen", "csv_decode"):
+            if getattr(lm_head_module, "bias", None) is not None or float(logit_scale) <= 0.0:
+                return None
             scr_mod = _try_import_v03_op("screened_lmhead")
             if (
                 scr_mod is not None
@@ -157,7 +223,10 @@ def apply_vllm_vocab_topk_or_screened(
                     m, h = int(hidden_or_logits.shape[0]), int(hidden_or_logits.shape[1])
                     v = int(lm_head_module._bw_csv_w_reordered.shape[0])
                     c = int(lm_head_module._bw_csv_centroids.shape[0])
-                    if scr_mod.is_csv_decode_eligible(m, v, h, c):
+                    if m <= _select_csv_decode_max_m() and scr_mod.is_csv_decode_eligible(m, v, h, c):
+                        csv_scratch = _get_csv_lmhead_scratch(
+                            lm_head_module, hidden_or_logits.device, m, c
+                        )
                         return scr_mod.csv_decode_lmhead(
                             hidden_or_logits,
                             lm_head_module._bw_csv_w_reordered,
@@ -169,6 +238,7 @@ def apply_vllm_vocab_topk_or_screened(
                             w_sf_reordered=getattr(lm_head_module, "_bw_csv_w_sf_reordered", None),
                             w_global_scale=getattr(lm_head_module, "_bw_csv_w_global_scale", None),
                             seed_reordered_ids=seed_reordered_ids,
+                            scratch=csv_scratch,
                         )
         # Never run logit_softcap_topk64 on hidden states when lm_head_module was passed.
         return None
@@ -823,6 +893,7 @@ def _build_kernel_classes():
                 layer.register_buffer("_bw_raw_w", raw_w, persistent=False)
                 layer.register_buffer("_bw_raw_ws", raw_ws, persistent=False)
                 layer.register_buffer("_bw_raw_wgs", raw_wgs, persistent=False)
+                layer._bw_w4a16_ready = True
                 # Cap wide unfused gate_up_proj (24576 <= N < 100000) to M<=8 where T4C v3 wins;
                 # Marlin beats unfused T4C v3 at M>=16 on wide N.
                 layer._bw_w4a16_max_m = min(8, self._max_m) if 24576 <= n_part < 100000 else self._max_m
@@ -838,6 +909,8 @@ def _build_kernel_classes():
                     layer.weight.device,
                     tuple(raw_w.shape),
                 )
+            else:
+                layer._bw_w4a16_ready = False
             super().process_weights_after_loading(layer)
 
         def apply_weights(
@@ -847,11 +920,9 @@ def _build_kernel_classes():
             bias: Optional[torch.Tensor] = None,
         ) -> torch.Tensor:
             if (
-                isinstance(x, torch.Tensor)
+                getattr(layer, "_bw_w4a16_ready", False)
+                and isinstance(x, torch.Tensor)
                 and x.dtype == torch.bfloat16
-                and hasattr(layer, "_bw_raw_w")
-                and hasattr(layer, "_bw_raw_ws")
-                and hasattr(layer, "_bw_raw_wgs")
                 and hasattr(layer, "weight_global_scale")
             ):
                 orig_shape = x.shape

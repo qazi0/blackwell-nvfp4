@@ -275,6 +275,24 @@ def warmup_t4c(device: torch.device) -> None:
     _get_bridge_scratch(device)
 
 
+def get_t4c_norm_buf(device: torch.device, m: int, k: int) -> torch.Tensor:
+    """Return pre-allocated capture-safe BF16 norm staging buffer [m, k] for inter-layer fusion."""
+    return _get_norm_buf(device, m, k)
+
+
+def get_t4c_input_norm_eps(layer) -> float:
+    """Return cached input_layernorm epsilon for a Muse-Glimmer decoder layer."""
+    eps = getattr(layer, "_t4c_in_norm_eps", None)
+    if eps is None:
+        in_norm = layer.input_layernorm
+        eps = float(getattr(in_norm, "variance_epsilon", getattr(in_norm, "eps", 1e-5)))
+        try:
+            layer._t4c_in_norm_eps = eps
+        except Exception:
+            pass
+    return eps
+
+
 def run_t4c_w4a16(
     x_2d: torch.Tensor,
     w_fp4: torch.Tensor,

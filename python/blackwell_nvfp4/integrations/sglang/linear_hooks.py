@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
 import logging
 import os
-import re
 import sys
 import threading
 from typing import Optional
@@ -20,6 +20,9 @@ from ...workspace import T4A_MAX_K, T4A_MAX_M, is_sm120_device, warmup
 
 logger = logging.getLogger(__name__)
 _LOGGED_EVENTS: set[str] = set()
+_SM120_DEV_CACHE: dict[tuple[str, int, int], bool] = {}
+_WARMED_VOCAB_TOPK_DEVS: set[int] = set()
+_WARMED_CPP_MLP_DEVS: set[int] = set()
 _BF16_TO_FP4_LARGE_M_OK: Optional[bool] = None
 _A16_CUBLASLT_LOCK = threading.Lock()
 _A16_CUBLASLT_SCRATCH: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -29,6 +32,48 @@ _A16_CUBLASLT_WARMED_SHAPES = _PREWARMED_CUBLASLT_SHAPES
 _DYN_AMAX_WARMED_STREAMS: set[tuple[int, int]] = set()
 _DEFAULT_PREFILL_PREWARM_MS: tuple[int, ...] = (512, 4096, 8192)
 _DEFAULT_LM_HEAD_PREWARM_MS: tuple[int, ...] = (64, 112, 128)
+
+
+def _is_sm120_cached(device: torch.device) -> bool:
+    idx = 0 if device.index is None else int(device.index)
+    key = (device.type, idx, id(is_sm120_device))
+    res = _SM120_DEV_CACHE.get(key)
+    if res is None:
+        res = bool(is_sm120_device(device))
+        _SM120_DEV_CACHE[key] = res
+    return res
+
+
+def _warmup_worker_v03_ops(
+    device: torch.device,
+    *,
+    include_vocab_topk: bool = False,
+    include_cpp_mlp: bool = False,
+) -> None:
+    """Warm up worker-side CUDA scratch ONCE per GPU device during weight loading.
+
+    Never called inside `register_linear_hooks()` so parent HTTP server, tokenizer, and
+    detokenizer processes NEVER create CUDA contexts or steal VRAM under CUDA_MODULE_LOADING=EAGER.
+    """
+    if device.type != "cuda":
+        return
+    dev_idx = 0 if device.index is None else int(device.index)
+    if include_vocab_topk and dev_idx not in _WARMED_VOCAB_TOPK_DEVS and _has_native_op("vocab_topk_warmup"):
+        vtopk_mod = _try_import_v03_op("vocab_topk")
+        if vtopk_mod is not None and hasattr(vtopk_mod, "vocab_topk_warmup"):
+            try:
+                vtopk_mod.vocab_topk_warmup()
+                _WARMED_VOCAB_TOPK_DEVS.add(dev_idx)
+            except Exception:
+                pass
+    if include_cpp_mlp and dev_idx not in _WARMED_CPP_MLP_DEVS and _has_native_op("w4a4_warmup_cpp_scratch"):
+        w4a4_mod = _try_import_v03_op("w4a4")
+        if w4a4_mod is not None and hasattr(w4a4_mod, "w4a4_warmup_cpp_scratch"):
+            try:
+                w4a4_mod.w4a4_warmup_cpp_scratch(dev_idx)
+                _WARMED_CPP_MLP_DEVS.add(dev_idx)
+            except Exception:
+                pass
 
 
 def _log_once(tag: str, msg: str, *args) -> None:
@@ -192,11 +237,6 @@ def _get_a16_cublaslt_act_scratch(
     capturing = bool(torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
     key = _a16_stream_key(device)
     bufs = _A16_CUBLASLT_SCRATCH.get(key)
-    if bufs is None and capturing:
-        bufs = _A16_CUBLASLT_SCRATCH.get(_a16_default_stream_key(device))
-        if bufs is None:
-            dev_idx = 0 if device.index is None else int(device.index)
-            bufs = _A16_CUBLASLT_SCRATCH.get((dev_idx, 0))
     if bufs is not None and bufs[0].numel() >= req_fp4 and bufs[1].numel() >= req_sf:
         act_fp4 = bufs[0][:req_fp4].view(m, k // 2)
         act_sf = bufs[1][:req_sf].view(m_pad, k_sf_pad)
@@ -416,10 +456,9 @@ def run_a16_dynamic_cublaslt_nvfp4(
     shape_key = (dev_idx, m, n, k)
     capturing = bool(torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
     skey = _a16_stream_key(x_2d.device)
-    dkey = _a16_default_stream_key(x_2d.device)
     with _A16_CUBLASLT_LOCK:
         shape_warmed = shape_key in _PREWARMED_CUBLASLT_SHAPES
-        dyn_warmed = (skey in _DYN_AMAX_WARMED_STREAMS) or (dkey in _DYN_AMAX_WARMED_STREAMS)
+        dyn_warmed = skey in _DYN_AMAX_WARMED_STREAMS
     if capturing and not shape_warmed:
         return None
 
@@ -463,10 +502,63 @@ def run_a16_dynamic_cublaslt_nvfp4(
 
 
 def _screened_lmhead_mode() -> str:
-    raw = os.environ.get("BLACKWELL_NVFP4_SCREENED_LMHEAD", "off").strip().lower()
-    if raw in ("1", "true", "yes", "on"):
+    raw = os.environ.get("BLACKWELL_NVFP4_SCREENED_LMHEAD")
+    if raw is None or raw == "off" or raw == "0":
+        return "off"
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
         return "ec_screen"
-    return raw
+    if low == "csv":
+        return "csv_decode"
+    return low
+
+
+def _select_csv_decode_max_m() -> int:
+    raw = os.environ.get("BLACKWELL_NVFP4_CSV_DECODE_MAX_M", "8")
+    try:
+        return max(1, min(64, int(raw)))
+    except ValueError:
+        return 8
+
+
+def _get_csv_lmhead_scratch(
+    lm_head_module: torch.nn.Module,
+    device: torch.device,
+    m: int,
+    c: int,
+) -> Optional[dict[str, torch.Tensor]]:
+    """Return reusable CUDA-graph-safe scratch for `csv_decode_lmhead` (zero per-step allocs)."""
+    cache = getattr(lm_head_module, "_bw_csv_scratch_cache", None)
+    dev_idx = 0 if device.index is None else int(device.index)
+    is_cuda = device.type == "cuda" and torch.cuda.is_available()
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream) if is_cuda else 0
+    key = (dev_idx, stream_id, m, c)
+    if isinstance(cache, dict):
+        buf = cache.get(key)
+        if buf is not None:
+            return buf
+    capturing = bool(is_cuda and torch.cuda.is_current_stream_capturing())
+    if capturing:
+        return None
+    buf = {
+        "x_norm": torch.empty((m,), dtype=torch.float32, device=device),
+        "seed_best_id": torch.empty((m,), dtype=torch.int32, device=device),
+        "seed_best_logit": torch.empty((m,), dtype=torch.float32, device=device),
+        "active_mask": torch.empty((m, c), dtype=torch.uint8, device=device),
+        "cluster_best_id": torch.empty((m, c), dtype=torch.int32, device=device),
+        "cluster_best_logit": torch.empty((m, c), dtype=torch.float32, device=device),
+        "out_token": torch.empty((m,), dtype=torch.int32, device=device),
+        "out_logit": torch.empty((m,), dtype=torch.float32, device=device),
+        "num_active_clusters": torch.empty((m,), dtype=torch.int32, device=device),
+    }
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            lm_head_module._bw_csv_scratch_cache = cache
+        except Exception:
+            return buf
+    cache[key] = buf
+    return buf
 
 
 def apply_vocab_topk_or_screened_lmhead(
@@ -476,6 +568,7 @@ def apply_vocab_topk_or_screened_lmhead(
     softcap: float = 0.0,
     logit_scale: float = 1.0,
     seed_reordered_ids: Optional[torch.Tensor] = None,
+    max_vocab_size: Optional[int] = None,
 ):
     """Dispatch opt-in EC-Screen/CSV-Decode screened lm_head or bit-exact logit_softcap_topk64.
 
@@ -487,6 +580,8 @@ def apply_vocab_topk_or_screened_lmhead(
     if lm_head_module is not None:
         mode = _screened_lmhead_mode()
         if mode in ("ec_screen", "csv_decode"):
+            if getattr(lm_head_module, "bias", None) is not None or float(logit_scale) <= 0.0:
+                return None
             scr_mod = _try_import_v03_op("screened_lmhead")
             if (
                 scr_mod is not None
@@ -500,7 +595,7 @@ def apply_vocab_topk_or_screened_lmhead(
                 ):
                     m, h = int(hidden_or_logits.shape[0]), int(hidden_or_logits.shape[1])
                     v = int(lm_head_module.weight.shape[0])
-                    if scr_mod.is_ec_screen_eligible(m, v, h):
+                    if (max_vocab_size is None or v <= int(max_vocab_size)) and scr_mod.is_ec_screen_eligible(m, v, h):
                         _log_once(
                             "sglang_ec_screen",
                             "Dispatched certified exact EC-Screen lm_head (M=%d, V=%d, H=%d).",
@@ -525,13 +620,20 @@ def apply_vocab_topk_or_screened_lmhead(
                     m, h = int(hidden_or_logits.shape[0]), int(hidden_or_logits.shape[1])
                     v = int(lm_head_module._bw_csv_w_reordered.shape[0])
                     c = int(lm_head_module._bw_csv_centroids.shape[0])
-                    if scr_mod.is_csv_decode_eligible(m, v, h, c):
+                    if (
+                        m <= _select_csv_decode_max_m()
+                        and (max_vocab_size is None or v <= int(max_vocab_size))
+                        and scr_mod.is_csv_decode_eligible(m, v, h, c)
+                    ):
                         _log_once(
                             "sglang_csv_decode",
                             "Dispatched certified exact CSV-Decode lm_head (M=%d, V=%d, C=%d).",
                             m,
                             v,
                             c,
+                        )
+                        csv_scratch = _get_csv_lmhead_scratch(
+                            lm_head_module, hidden_or_logits.device, m, c
                         )
                         return scr_mod.csv_decode_lmhead(
                             hidden_or_logits,
@@ -544,6 +646,7 @@ def apply_vocab_topk_or_screened_lmhead(
                             w_sf_reordered=getattr(lm_head_module, "_bw_csv_w_sf_reordered", None),
                             w_global_scale=getattr(lm_head_module, "_bw_csv_w_global_scale", None),
                             seed_reordered_ids=seed_reordered_ids,
+                            scratch=csv_scratch,
                         )
         # Never run logit_softcap_topk64 on hidden states when lm_head_module was passed.
         return None
@@ -813,13 +916,40 @@ def _quantize_bf16_to_fp8_static(
     return q if q.is_contiguous() else q.contiguous()
 
 
-def _is_sglang_deterministic_enabled() -> bool:
-    try:
-        from sglang.srt.runtime_context import get_exec
+_SGL_GET_EXEC = None
+_SGL_GET_EXEC_TRIED = False
 
-        return bool(get_exec().deterministic.enable_deterministic_inference)
+
+def _is_sglang_deterministic_enabled() -> bool:
+    global _SGL_GET_EXEC, _SGL_GET_EXEC_TRIED
+    if not _SGL_GET_EXEC_TRIED:
+        _SGL_GET_EXEC_TRIED = True
+        try:
+            from sglang.srt.runtime_context import get_exec
+
+            _SGL_GET_EXEC = get_exec
+        except Exception:
+            _SGL_GET_EXEC = None
+    if _SGL_GET_EXEC is None:
+        return False
+    try:
+        return bool(_SGL_GET_EXEC().deterministic.enable_deterministic_inference)
     except Exception:
         return False
+
+
+def _get_fp8_partials_only(fp8_mod, device: torch.device, m: int, n: int, k: int) -> torch.Tensor:
+    """Fetch only the Split-K partials scratch tensor (avoiding unused act/dict allocs)."""
+    lookup = getattr(fp8_mod, "_lookup_fp8_entry", None)
+    slicer = getattr(fp8_mod, "_slice_fp8_buf", None)
+    resolver = getattr(fp8_mod, "_fp8_resolve_device", None)
+    is_cap = getattr(fp8_mod, "_is_capturing", None)
+    if lookup is not None and slicer is not None and resolver is not None and is_cap is not None:
+        dev = resolver(device)
+        capturing = is_cap()
+        entry = lookup(dev, capturing)
+        return slicer(entry, "partials", 4 * m * n, torch.float32, dev, capturing)
+    return fp8_mod.get_fp8_scratch(device, m, n, k)["partials"]
 
 
 def _sampling_info_allows_fast_topk(sampling_info) -> bool:
@@ -978,17 +1108,24 @@ def _select_modelopt_fp8_min_dim() -> int:
         return 2048
 
 
-def _should_register_sglang_target(target: str) -> bool:
-    """Return True iff an optional SGLang HookRegistry target exists without pre-fork imports."""
-    parts = target.rsplit(".", 2)
-    if len(parts) != 3:
-        return True
-    mod_name, cls_name, attr_name = parts
-    try:
-        if importlib.util.find_spec("sglang.srt.layers") is None:
-            return True
-    except (ImportError, ModuleNotFoundError, ValueError):
-        return True
+def _ast_module_has_class_attr(
+    mod_name: str,
+    cls_name: str,
+    attr_name: str,
+    *,
+    _depth: int = 0,
+    _visited: Optional[set[tuple[str, str]]] = None,
+) -> bool:
+    """Zero-import AST check verifying `mod_name.cls_name` exists and exposes `attr_name`."""
+    if _depth > 3:
+        return False
+    if _visited is None:
+        _visited = set()
+    visit_key = (mod_name, cls_name)
+    if visit_key in _visited:
+        return False
+    _visited.add(visit_key)
+
     loaded = sys.modules.get(mod_name)
     if loaded is not None:
         cls_obj = getattr(loaded, cls_name, None)
@@ -1000,19 +1137,121 @@ def _should_register_sglang_target(target: str) -> bool:
     if spec is None:
         return False
     origin = getattr(spec, "origin", None)
-    if isinstance(origin, str) and origin.endswith(".py") and os.path.isfile(origin):
+    if not (isinstance(origin, str) and origin.endswith(".py") and os.path.isfile(origin)):
         try:
-            with open(origin, "r", encoding="utf-8", errors="ignore") as f:
-                src = f.read()
-            return re.search(rf"\b{re.escape(cls_name)}\b", src) is not None
-        except OSError:
+            mod = importlib.import_module(mod_name)
+            cls_obj = getattr(mod, cls_name, None)
+            return cls_obj is not None and hasattr(cls_obj, attr_name)
+        except Exception:
             return False
     try:
-        mod = importlib.import_module(mod_name)
-        cls_obj = getattr(mod, cls_name, None)
-        return cls_obj is not None and hasattr(cls_obj, attr_name)
-    except Exception:
+        with open(origin, "r", encoding="utf-8", errors="ignore") as f:
+            src = f.read()
+        tree = ast.parse(src, filename=origin)
+    except (OSError, SyntaxError):
         return False
+
+    classes: dict[str, ast.ClassDef] = {}
+    imports: dict[str, tuple[str, str]] = {}
+    aliases: dict[str, str] = {}
+
+    def _resolve_import_mod(node: ast.ImportFrom) -> Optional[str]:
+        if node.level == 0:
+            return node.module
+        pkg_parts = mod_name.split(".")
+        is_pkg = bool(spec.submodule_search_locations)
+        base_parts = pkg_parts if is_pkg else pkg_parts[:-1]
+        up = node.level - 1
+        if up > len(base_parts):
+            return None
+        prefix = base_parts[: len(base_parts) - up] if up > 0 else base_parts
+        if node.module:
+            prefix = prefix + node.module.split(".")
+        return ".".join(prefix)
+
+    def _is_type_checking(test: ast.expr) -> bool:
+        return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+            isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+        )
+
+    def _collect(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.ClassDef):
+                classes[stmt.name] = stmt
+            elif isinstance(stmt, ast.ImportFrom):
+                rmod = _resolve_import_mod(stmt)
+                if rmod:
+                    for al in stmt.names:
+                        if al.name != "*":
+                            imports[al.asname or al.name] = (rmod, al.name)
+            elif isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Name):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        aliases[tgt.id] = stmt.value.id
+            elif isinstance(stmt, ast.If) and not _is_type_checking(stmt.test):
+                _collect(stmt.body)
+                _collect(stmt.orelse)
+
+    _collect(tree.body)
+
+    seen_alias: set[str] = set()
+    cur_name = cls_name
+    while cur_name in aliases and cur_name not in classes and cur_name not in seen_alias:
+        seen_alias.add(cur_name)
+        cur_name = aliases[cur_name]
+
+    if cur_name in classes:
+        cls_node = classes[cur_name]
+        if attr_name == "__init__":
+            return True
+        for item in cls_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == attr_name:
+                return True
+            if isinstance(item, ast.Assign):
+                for tgt in item.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == attr_name:
+                        return True
+        for base in cls_node.bases:
+            bname = (
+                base.id
+                if isinstance(base, ast.Name)
+                else (base.attr if isinstance(base, ast.Attribute) else None)
+            )
+            if not bname or bname in ("object", "Module", "ABC", "LinearMethodBase"):
+                continue
+            if bname in classes:
+                if _ast_module_has_class_attr(
+                    mod_name, bname, attr_name, _depth=_depth + 1, _visited=_visited
+                ):
+                    return True
+            elif bname in imports:
+                bmod, bcls = imports[bname]
+                if _ast_module_has_class_attr(
+                    bmod, bcls, attr_name, _depth=_depth + 1, _visited=_visited
+                ):
+                    return True
+        return False
+
+    if cur_name in imports:
+        imod, icls = imports[cur_name]
+        return _ast_module_has_class_attr(
+            imod, icls, attr_name, _depth=_depth + 1, _visited=_visited
+        )
+    return False
+
+
+def _should_register_sglang_target(target: str) -> bool:
+    """Return True iff an optional SGLang HookRegistry target exists without pre-fork imports."""
+    parts = target.rsplit(".", 2)
+    if len(parts) != 3:
+        return True
+    mod_name, cls_name, attr_name = parts
+    try:
+        if importlib.util.find_spec("sglang.srt.layers") is None:
+            return True
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return True
+    return _ast_module_has_class_attr(mod_name, cls_name, attr_name)
 
 
 def register_linear_hooks() -> None:
@@ -1090,6 +1329,11 @@ def register_linear_hooks() -> None:
                     if n_out >= 16 and (n_out % 16) == 0 and k_in >= 64 and (k_in % 64) == 0:
                         layer._bw_sm120_cublaslt_ok = True
             warmup(layer.weight.device, include_w4a4=True, include_w4a8=use_w4a8, include_w4a16=use_w4a16)
+            _warmup_worker_v03_ops(
+                layer.weight.device,
+                include_vocab_topk=use_vocab_topk,
+                include_cpp_mlp=_flag("BLACKWELL_NVFP4_CPP_FUSED_MLP", "", "1"),
+            )
             if use_cublaslt:
                 clt_mod = _try_import_v03_op("cublaslt_nvfp4")
                 if clt_mod is not None:
@@ -1296,6 +1540,7 @@ def register_linear_hooks() -> None:
                 layer.weight.data = torch.empty(0, dtype=layer.weight.dtype, device=layer.weight.device)
                 layer.weight_scale.data = torch.empty(0, dtype=layer.weight_scale.dtype, device=layer.weight_scale.device)
                 warmup(raw_w.device, include_w4a4=True, include_w4a8=True, include_w4a16=True)
+                _warmup_worker_v03_ops(raw_w.device, include_vocab_topk=use_vocab_topk)
                 return None
 
             res = original_fn(self, layer)
@@ -1331,6 +1576,7 @@ def register_linear_hooks() -> None:
                             clt_mod=clt_mod,
                         )
                 warmup(layer._bw_raw_w.device, include_w4a4=True, include_w4a8=w4a8_elig, include_w4a16=w4a16_elig)
+                _warmup_worker_v03_ops(layer._bw_raw_w.device, include_vocab_topk=use_vocab_topk)
             return res
 
         def _around_a16_apply(
@@ -1461,6 +1707,7 @@ def register_linear_hooks() -> None:
                         fp8_mod = _try_import_v03_op("fp8")
                         if fp8_mod is not None and hasattr(fp8_mod, "warmup_fp8_scratch"):
                             fp8_mod.warmup_fp8_scratch(w.device)
+                        _warmup_worker_v03_ops(w.device, include_vocab_topk=use_vocab_topk)
             except Exception:
                 layer._bw_fp8_1x128_nk_ok = False
             return res
@@ -1601,9 +1848,20 @@ def register_linear_hooks() -> None:
                             layer._bw_fp8_pt_inv_in_scale = inv_in_sc
                             layer._bw_fp8_pt_n = n_part
                             layer._bw_fp8_pt_k = k_part
+                            layer._bw_fp8_pt_max_m = modelopt_fp8_max_m
                             fp8_mod = _try_import_v03_op("fp8")
+                            layer._bw_fp8_pt_mod = fp8_mod
                             if fp8_mod is not None and hasattr(fp8_mod, "warmup_fp8_scratch"):
-                                fp8_mod.warmup_fp8_scratch(w.device)
+                                try:
+                                    fp8_mod.warmup_fp8_scratch(
+                                        w.device,
+                                        max_m=modelopt_fp8_max_m,
+                                        max_k=max(k_part, 4096),
+                                        max_n=max(n_part, 4096),
+                                    )
+                                except TypeError:
+                                    fp8_mod.warmup_fp8_scratch(w.device)
+                            _warmup_worker_v03_ops(w.device, include_vocab_topk=use_vocab_topk)
                             _log_once(
                                 "sglang_modelopt_fp8_ready",
                                 "SGLang ModelOptFp8LinearMethod SM120a Swap-AB hook armed on %s (N=%d, K=%d, max_m=%d).",
@@ -1624,23 +1882,33 @@ def register_linear_hooks() -> None:
                 x: torch.Tensor,
                 bias: Optional[torch.Tensor] = None,
             ):
+                # Ultra-fast exit on M > max_m, biased, or non-armed layers (zero import/CUDA/op lookups).
                 if (
                     bias is None
                     and getattr(layer, "_bw_fp8_pt_ok", False)
-                    and not bool(getattr(self, "use_marlin", False))
-                    and not _is_sglang_deterministic_enabled()
                     and isinstance(x, torch.Tensor)
-                    and x.is_cuda
                     and x.dtype == torch.bfloat16
-                    and is_sm120_device(x.device)
-                    and _has_native_op("fp8_swapab_gemm")
                 ):
-                    x_2d = x if x.ndim == 2 else x.reshape(-1, x.shape[-1])
-                    m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
-                    n = int(layer._bw_fp8_pt_n)
-                    if 1 <= m <= modelopt_fp8_max_m and k == int(layer._bw_fp8_pt_k):
-                        fp8_mod = _try_import_v03_op("fp8")
-                        if fp8_mod is not None and fp8_mod.is_fp8_swapab_eligible(m, n, k):
+                    if x.ndim == 2:
+                        m = x.shape[0]
+                        k = x.shape[1]
+                        x_2d = x
+                    else:
+                        k = x.shape[-1]
+                        m = x.numel() // k if k > 0 else 0
+                        x_2d = None
+                    if (
+                        1 <= m <= layer._bw_fp8_pt_max_m
+                        and k == layer._bw_fp8_pt_k
+                        and x.is_cuda
+                        and not _is_sglang_deterministic_enabled()
+                        and _has_native_op("fp8_swapab_gemm")
+                    ):
+                        fp8_mod = getattr(layer, "_bw_fp8_pt_mod", None) or _try_import_v03_op("fp8")
+                        if fp8_mod is not None:
+                            n = layer._bw_fp8_pt_n
+                            if x_2d is None:
+                                x_2d = x.reshape(m, k)
                             x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
                             q_fp8 = _quantize_bf16_to_fp8_static(
                                 x_c,
@@ -1648,7 +1916,7 @@ def register_linear_hooks() -> None:
                                 layer._bw_fp8_pt_inv_in_scale,
                             )
                             if q_fp8 is not None:
-                                scratch = fp8_mod.get_fp8_scratch(x_2d.device, m, n, k)
+                                partials = _get_fp8_partials_only(fp8_mod, x_2d.device, m, n, k)
                                 act_sc = layer._bw_fp8_pt_act_scale_64[:m]
                                 _log_once(
                                     "sglang_modelopt_fp8_dispatch",
@@ -1663,7 +1931,7 @@ def register_linear_hooks() -> None:
                                     layer._bw_fp8_pt_w,
                                     layer._bw_fp8_pt_w_scale,
                                     scale_mode=fp8_mod.SCALE_MODE_PER_TENSOR_OR_CHANNEL,
-                                    partials=scratch["partials"],
+                                    partials=partials,
                                 )
                                 return out if x.ndim == 2 else out.reshape(*x.shape[:-1], n)
                 return original_fn(self, layer, x, bias)
@@ -1715,6 +1983,7 @@ def register_linear_hooks() -> None:
                         int8_mod = _try_import_v03_op("int8")
                         if int8_mod is not None and hasattr(int8_mod, "warmup_int8_scratch"):
                             int8_mod.warmup_int8_scratch(w.device)
+                        _warmup_worker_v03_ops(w.device, include_vocab_topk=use_vocab_topk)
             except Exception:
                 layer._bw_int8_nk_ok = False
             return res
@@ -1818,14 +2087,11 @@ def register_linear_hooks() -> None:
         ):
             _reg(target, _around_int8_apply, HookType.AROUND)
 
-    if use_vocab_topk:
-        vtopk_mod = _try_import_v03_op("vocab_topk")
-        if vtopk_mod is not None and _has_native_op("vocab_topk_warmup"):
-            try:
-                if torch.cuda.is_available() and is_sm120_device(torch.device("cuda")):
-                    vtopk_mod.vocab_topk_warmup()
-            except Exception:
-                pass
+    # NOTE: Never call vocab_topk_warmup() here during register_linear_hooks()!
+    # SGLang calls register() in parent HTTP server, tokenizer, and detokenizer processes;
+    # initializing CUDA there creates ~1.45 GB/process extra CUDA contexts under
+    # CUDA_MODULE_LOADING=EAGER (~2.94 GB VRAM stolen from TP worker KV/Mamba pools).
+    # Worker-side weight loaders call _warmup_worker_v03_ops(dev) instead.
 
     # Safe LogitsProcessor + Sampler hooks for bit-exact logit_softcap_topk64 (e.g. Gemma-4
     # softcap=30.0, V=262144) and opt-in EC-Screen / CSV-Decode screened lm_head (default OFF).
@@ -1841,16 +2107,32 @@ def register_linear_hooks() -> None:
         *args,
         **kwargs,
     ):
+        scr_mode = _screened_lmhead_mode()
+        cfg = getattr(self, "config", None)
+        softcap = float(
+            getattr(
+                self,
+                "soft_cap",
+                getattr(
+                    self,
+                    "final_logit_softcapping",
+                    getattr(cfg, "final_logit_softcapping", 0.0) if cfg is not None else 0.0,
+                ),
+            )
+            or 0.0
+        )
+        # Fast-exit with zero CUDA/SM120 checks when neither screened lm_head nor softcap applies.
         if (
-            aux_hidden_states is None
+            (scr_mode in ("ec_screen", "csv_decode") or (use_vocab_topk and softcap > 0.0))
+            and aux_hidden_states is None
             and isinstance(hidden_states, torch.Tensor)
             and hidden_states.ndim == 2
-            and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
-            and is_sm120_device(hidden_states.device)
+            and hidden_states.is_cuda
             and not bool(getattr(logits_metadata, "return_logprob", False))
             and not bool(getattr(logits_metadata, "return_hidden_states", False))
             and getattr(logits_metadata, "spec_info", None) is None
+            and _is_sm120_cached(hidden_states.device)
         ):
             fmode = getattr(logits_metadata, "forward_mode", None)
             is_decode_fn = getattr(fmode, "is_decode", None)
@@ -1864,38 +2146,6 @@ def register_linear_hooks() -> None:
             if is_pure_greedy_decode:
                 tp_size = int(getattr(self, "tp_size", getattr(lm_head, "tp_size", 1)) or 1)
                 m = int(hidden_states.shape[0])
-                # 1) Opt-in certified exact EC-Screen / CSV-Decode at M == 1 (default OFF).
-                if m == 1 and tp_size == 1 and _screened_lmhead_mode() in ("ec_screen", "csv_decode"):
-                    scr_res = apply_vocab_topk_or_screened_lmhead(
-                        hidden_states,
-                        lm_head_module=lm_head,
-                    )
-                    if isinstance(scr_res, dict) and isinstance(scr_res.get("out_token"), torch.Tensor):
-                        try:
-                            from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-
-                            lp_out = LogitsProcessorOutput(next_token_logits=None)
-                            lp_out._bw_screened_token_ids = scr_res["out_token"].to(torch.int64).reshape(1)
-                            lp_out._bw_screened_result = scr_res
-                            return lp_out
-                        except Exception:
-                            pass
-
-                # 2) Bit-exact zero-tanhf deferred softcap path (e.g. Gemma-4 softcap=30.0, V=262144):
-                #    avoids full-vocab FP32 cast + tanhf while keeping exact [B, V] next_token_logits shape!
-                cfg = getattr(self, "config", None)
-                softcap = float(
-                    getattr(
-                        self,
-                        "soft_cap",
-                        getattr(
-                            self,
-                            "final_logit_softcapping",
-                            getattr(cfg, "final_logit_softcapping", 0.0) if cfg is not None else 0.0,
-                        ),
-                    )
-                    or 0.0
-                )
                 logit_scale = float(
                     getattr(
                         self,
@@ -1904,9 +2154,37 @@ def register_linear_hooks() -> None:
                     )
                     or 1.0
                 )
+                cfg_vocab = getattr(cfg, "vocab_size", None) if cfg is not None else None
+                # 1) Opt-in certified exact EC-Screen (M <= 4) / CSV-Decode (M <= 8) (default OFF).
+                scr_max_m = 4 if scr_mode == "ec_screen" else _select_csv_decode_max_m()
+                if (
+                    1 <= m <= scr_max_m
+                    and tp_size == 1
+                    and scr_mode in ("ec_screen", "csv_decode")
+                    and getattr(lm_head, "bias", None) is None
+                    and logit_scale > 0.0
+                ):
+                    scr_res = apply_vocab_topk_or_screened_lmhead(
+                        hidden_states,
+                        lm_head_module=lm_head,
+                        logit_scale=logit_scale,
+                        max_vocab_size=int(cfg_vocab) if cfg_vocab is not None else None,
+                    )
+                    if isinstance(scr_res, dict) and isinstance(scr_res.get("out_token"), torch.Tensor):
+                        try:
+                            from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+                            lp_out = LogitsProcessorOutput(next_token_logits=None)
+                            lp_out._bw_screened_token_ids = scr_res["out_token"].to(torch.int64).reshape(m)
+                            lp_out._bw_screened_result = scr_res
+                            return lp_out
+                        except Exception:
+                            pass
+
+                # 2) Bit-exact zero-tanhf deferred softcap path (e.g. Gemma-4 softcap=30.0, V=262144):
+                #    avoids full-vocab FP32 cast + tanhf while keeping exact [B, V] next_token_logits shape!
                 qmethod = getattr(lm_head, "quant_method", None)
                 is_unquant = (qmethod is None) or ("unquant" in type(qmethod).__name__.lower())
-                cfg_vocab = getattr(cfg, "vocab_size", None) if cfg is not None else None
                 lm_w = getattr(lm_head, "weight", None)
                 vocab_ok = (
                     isinstance(lm_w, torch.Tensor)
@@ -1990,10 +2268,10 @@ def register_linear_hooks() -> None:
             and no_logprobs
             and isinstance(logits, torch.Tensor)
             and logits.ndim == 2
-            and logits.is_cuda
             and logits.dtype == torch.bfloat16
+            and logits.is_cuda
             and int(logits.shape[1]) >= 64
-            and is_sm120_device(logits.device)
+            and _is_sm120_cached(logits.device)
             and _has_native_op("logit_softcap_topk64")
             and _sampling_info_allows_fast_topk(sampling_info)
         ):

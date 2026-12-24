@@ -832,10 +832,47 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
         index_shape = input_.shape
         flat = input_.reshape(-1)
+        rows = int(flat.numel())
+        hidden = int(layer.weight.shape[1]) * 2
+        if (
+            self.quant_config.group_size == 16
+            and self.params_dtype in (torch.bfloat16, torch.float16)
+            and flat.is_cuda
+            and flat.dtype in (torch.int64, torch.int32)
+            and layer.weight.is_cuda
+            and layer.weight.is_contiguous()
+            and layer.weight_scale.is_cuda
+            and layer.weight_scale.is_contiguous()
+            and (hidden % 16) == 0
+        ):
+            op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+            gather_fn = (
+                getattr(op_ns, "nvfp4_embedding_gather", None)
+                if op_ns is not None
+                else None
+            )
+            if gather_fn is not None:
+                flat_c = flat if flat.is_contiguous() else flat.contiguous()
+                out_2d = torch.empty(
+                    (rows, hidden),
+                    dtype=self.params_dtype,
+                    device=layer.weight.device,
+                )
+                if rows > 0:
+                    ws2 = layer.weight_scale_2.data
+                    if ws2.dtype != torch.float32 or not ws2.is_contiguous():
+                        ws2 = ws2.reshape(1).to(torch.float32).contiguous()
+                    gather_fn(
+                        flat_c,
+                        layer.weight.data,
+                        layer.weight_scale.data,
+                        ws2,
+                        out_2d,
+                    )
+                return out_2d.view(*index_shape, hidden)
+
         packed = layer.weight[flat]  # [T, H/2] uint8
         scale = layer.weight_scale[flat]  # [T, H/16] e4m3
-        rows, half = packed.shape
-        hidden = half * 2
 
         codes = packed.new_empty((rows, hidden))
         codes[:, 0::2] = packed & 0x0F
@@ -2330,6 +2367,7 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
                             w_sf_swiz=w_sf_p.data if w_sf_p is not None else None,
                             alpha_or_wgs=alpha_p.data if alpha_p is not None else None,
                             clt_mod=_bw_clt,
+                            m_buckets=(512, 4096, 8192, 16384, 32768) if w_n < 100000 else None,
                         )
                 except Exception:
                     pass
@@ -2659,7 +2697,13 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                 except Exception:
                     a16_clt_elig = False
 
-        if use_t4b or use_t4c or a16_clt_elig:
+        scr_mode = os.environ.get("BLACKWELL_NVFP4_SCREENED_LMHEAD", "0").strip().lower()
+        screened_lm_elig = (
+            n_part >= 100000
+            and scr_mode in ("1", "true", "yes", "on", "auto", "csv_decode")
+            and layer.weight.is_cuda
+        )
+        if use_t4b or use_t4c or a16_clt_elig or screened_lm_elig:
             inc_lm = os.environ.get("MUSE_TURBO_W4A8_INCLUDE_LM_HEAD", "0") == "1"
             t4b_elig = use_t4b and n_part % 64 == 0 and k_part % 128 == 0 and (inc_lm or n_part < 100000)
             t4c_elig = use_t4c and (
@@ -2671,7 +2715,7 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                 or (n_part == 6656 and k_part == 33280)
                 or (n_part >= 100000 and k_part == 6656 and inc_lm)
             )
-            if t4b_elig or t4c_elig or a16_clt_elig:
+            if t4b_elig or t4c_elig or a16_clt_elig or screened_lm_elig:
                 layer._t4b_w = layer.weight.data.clone().contiguous()
                 layer._t4b_ws = layer.weight_scale.data.clone().contiguous()
                 layer._t4b_wgs = (
@@ -2680,6 +2724,68 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                     .clone()
                     .contiguous()
                 )
+            if screened_lm_elig and k_part % 128 == 0 and getattr(layer, "tp_size", 1) == 1:
+                try:
+                    from blackwell_nvfp4.ops.screened_lmhead import (
+                        CSV_DECODE_FAST_MAX_M,
+                        allocate_csv_decode_scratch,
+                        build_csv_clusters_torch,
+                    )
+
+                    v_eff = min(
+                        int(layer._t4b_w.shape[0]),
+                        int(getattr(layer, "org_vocab_size", layer._t4b_w.shape[0]) or layer._t4b_w.shape[0]),
+                    )
+                    num_clusters = max(
+                        1,
+                        min(
+                            v_eff,
+                            int(os.environ.get("BLACKWELL_NVFP4_CSV_CLUSTERS", "256")),
+                        ),
+                    )
+                    max_m_csv = max(
+                        1,
+                        min(
+                            64,
+                            int(
+                                os.environ.get(
+                                    "BLACKWELL_NVFP4_CSV_MAX_M",
+                                    str(CSV_DECODE_FAST_MAX_M),
+                                )
+                            ),
+                        ),
+                    )
+                    csv_tables = build_csv_clusters_torch(
+                        layer._t4b_w[:v_eff].contiguous(),
+                        num_clusters=num_clusters,
+                        is_nvfp4=True,
+                        w_sf=layer._t4b_ws[:v_eff].contiguous(),
+                        w_global_scale=layer._t4b_wgs,
+                    )
+                    layer._bw_csv_w_reordered = csv_tables["w_reordered"]
+                    layer._bw_csv_w_sf_reordered = csv_tables["w_sf_reordered"]
+                    layer._bw_csv_w_global_scale = csv_tables["w_global_scale"]
+                    layer._bw_csv_centroids = csv_tables["centroids"]
+                    layer._bw_csv_radii = csv_tables["cluster_radii"]
+                    layer._bw_csv_offsets = csv_tables["cluster_offsets"]
+                    layer._bw_csv_orig_ids = csv_tables["cluster_orig_ids"]
+                    layer._bw_csv_orig_to_reordered = csv_tables["orig_to_reordered"]
+                    layer._bw_csv_is_nvfp4 = True
+                    layer._bw_csv_vocab_size = v_eff
+                    layer._bw_csv_max_m = max_m_csv
+                    layer._bw_csv_scratch = allocate_csv_decode_scratch(
+                        layer._t4b_w.device,
+                        max_m_csv,
+                        int(csv_tables["centroids"].shape[0]),
+                    )
+                    layer._bw_screened_ready = True
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to build screened CSV-Decode tables for NVFP4A16 lm_head: %s",
+                        exc,
+                    )
             if a16_clt_elig and a16_clt_helpers is not None:
                 _bw_lh, _bw_clt = a16_clt_helpers
                 layer._a16_cublaslt_ws = _bw_lh.swizzle_nvfp4_scale_128x4(layer._t4b_ws)
@@ -2694,6 +2800,7 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                     w_sf_swiz=layer._a16_cublaslt_ws,
                     alpha_or_wgs=layer._t4b_wgs,
                     clt_mod=_bw_clt,
+                    m_buckets=(512, 4096, 8192, 16384, 32768) if n_part < 100000 else None,
                 )
             if t4b_elig:
                 from sglang.srt.models.muse_sm120_t4b import warmup_t4b
