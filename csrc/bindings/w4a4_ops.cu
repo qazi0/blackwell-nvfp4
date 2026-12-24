@@ -609,22 +609,12 @@ const T4ACppScratch& get_t4a_cpp_scratch(int dev_idx, cudaStream_t stream) {
   const bool capturing =
       (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
       (cap_status != cudaStreamCaptureStatusNone);
-  if (capturing) {
-    const cudaStream_t def_stream = c10::cuda::getDefaultCUDAStream(dev_idx).stream();
-    if (def_stream != stream) {
-      auto def_it = gmap.find(StreamKey{dev_idx, def_stream});
-      if (def_it != gmap.end()) {
-        // Capture-safe default-stream fallback (matches workspace.py / muse_sm120_t4b.py):
-        // do not cache under `stream` so future eager runs on `stream` stay isolated.
-        return def_it->second;
-      }
-    }
-    TORCH_CHECK(
-        false,
-        "blackwell_nvfp4 C++ composite W4A4 scratch pool was not pre-allocated for this CUDA "
-        "stream (or the default stream) before graph capture. Call "
-        "torch.ops.blackwell_nvfp4.w4a4_warmup_cpp_scratch(device_index) outside capture first.");
-  }
+  TORCH_CHECK(
+      !capturing,
+      "blackwell_nvfp4 C++ composite W4A4 scratch pool was not pre-allocated for this CUDA "
+      "stream before graph capture. Call "
+      "torch.ops.blackwell_nvfp4.w4a4_warmup_cpp_scratch(device_index) on the capture stream "
+      "outside capture first.");
 
   auto inserted = gmap.emplace(key, allocate_t4a_cpp_scratch(dev_idx));
   tl_cache.emplace_back(key, &inserted.first->second);
@@ -668,21 +658,11 @@ DynAmaxScratch get_dyn_amax_scratch(int dev_idx, cudaStream_t stream) {
   const bool capturing =
       (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
       (cap_status != cudaStreamCaptureStatusNone);
-  if (capturing) {
-    const cudaStream_t def_stream = c10::cuda::getDefaultCUDAStream(dev_idx).stream();
-    if (def_stream != stream) {
-      auto def_it = gmap.find(StreamKey{dev_idx, def_stream});
-      if (def_it != gmap.end()) {
-        return def_it->second;
-      }
-    }
-    TORCH_CHECK(
-        false,
-        "blackwell_nvfp4 dynamic-AMAX quant scratch was not pre-allocated for this CUDA stream "
-        "(or the default stream) before graph capture. Call "
-        "torch.ops.blackwell_nvfp4.w4a4_warmup_cpp_scratch(device_index) or run one eager "
-        "bf16_to_fp4_dynamic_quant call outside capture first.");
-  }
+  TORCH_CHECK(
+      !capturing,
+      "blackwell_nvfp4 dynamic-AMAX quant scratch was not pre-allocated for this CUDA stream "
+      "before graph capture. Call torch.ops.blackwell_nvfp4.w4a4_warmup_cpp_scratch(device_index) "
+      "or run one eager bf16_to_fp4_dynamic_quant call on the capture stream outside capture first.");
 
   const c10::cuda::CUDAGuard device_guard(dev_idx);
   float* ptr = nullptr;
@@ -753,20 +733,9 @@ bool w4a4_is_cpp_scratch_warmed_impl(int64_t device_index) {
   const int dev_idx =
       (device_index >= 0) ? static_cast<int>(device_index) : static_cast<int>(c10::cuda::current_device());
   const cudaStream_t cur_stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
-  const cudaStream_t def_stream = c10::cuda::getDefaultCUDAStream(dev_idx).stream();
   std::lock_guard<std::mutex> lock(cpp_scratch_mutex());
   const auto& gmap = cpp_scratch_global_map();
-  if (gmap.find(StreamKey{dev_idx, cur_stream}) != gmap.end()) {
-    return true;
-  }
-  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-  const bool capturing =
-      (cudaStreamIsCapturing(cur_stream, &cap_status) == cudaSuccess) &&
-      (cap_status != cudaStreamCaptureStatusNone);
-  if (capturing && def_stream != cur_stream) {
-    return gmap.find(StreamKey{dev_idx, def_stream}) != gmap.end();
-  }
-  return false;
+  return gmap.find(StreamKey{dev_idx, cur_stream}) != gmap.end();
 }
 
 at::Tensor w4a4_mlp_postnorm_fused_c_cuda(

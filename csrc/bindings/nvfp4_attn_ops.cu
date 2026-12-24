@@ -134,20 +134,32 @@ inline at::Tensor bind_fp8_prefill_scratch(
     uint32_t total_kv_tiles_ub,
     float* external_k_mean) {
   const size_t sz_cu = align256(static_cast<size_t>(batch_size + 1) * sizeof(int32_t));
+  const size_t sz_kv_off = align256(static_cast<size_t>(batch_size) * sizeof(int32_t));
   const size_t sz_vamax = align256(static_cast<size_t>(batch_size * num_kv_heads) * 128u * sizeof(float));
   const size_t sz_kmean = (external_k_mean == nullptr)
       ? align256(static_cast<size_t>(batch_size * num_kv_heads) * 128u * sizeof(float))
       : 0u;
+  const uint32_t stats_splits = std::min<uint32_t>(
+      32u,
+      std::max<uint32_t>(
+          1u,
+          static_cast<uint32_t>(
+              (static_cast<uint64_t>(total_kv_tiles_ub) + static_cast<uint64_t>(batch_size) - 1u) /
+              static_cast<uint64_t>(batch_size))));
+  const size_t sz_stats_p = align256(
+      static_cast<size_t>(batch_size * num_kv_heads) * static_cast<size_t>(stats_splits) * 128u * sizeof(float));
   const size_t tile_heads = static_cast<size_t>(total_kv_tiles_ub) * static_cast<size_t>(num_kv_heads);
   const size_t sz_kfp8 = align256(tile_heads * 8192u);
   const size_t sz_ksc = align256(tile_heads * 64u * sizeof(float));
   const size_t sz_vfp8 = align256(tile_heads * 8192u);
-  const size_t total_bytes = sz_cu + sz_vamax + sz_kmean + sz_kfp8 + sz_ksc + sz_vfp8;
+  const size_t total_bytes =
+      sz_cu + sz_kv_off + sz_vamax + sz_kmean + 2u * sz_stats_p + sz_kfp8 + sz_ksc + sz_vfp8;
 
   at::Tensor scratch_buf = get_fp8_prefill_scratch_bytes(dev_idx, stream, total_bytes);
   uint8_t* base = reinterpret_cast<uint8_t*>(scratch_buf.data_ptr());
   size_t off = 0u;
   fp.cu_kv_tiles = reinterpret_cast<int32_t*>(base + off); off += sz_cu;
+  fp.kv_tile_offset = reinterpret_cast<int32_t*>(base + off); off += sz_kv_off;
   fp.v_amax = reinterpret_cast<float*>(base + off); off += sz_vamax;
   if (external_k_mean != nullptr) {
     fp.k_mean = external_k_mean;
@@ -155,10 +167,13 @@ inline at::Tensor bind_fp8_prefill_scratch(
     fp.k_mean = reinterpret_cast<float*>(base + off);
     off += sz_kmean;
   }
+  fp.v_amax_partials = reinterpret_cast<float*>(base + off); off += sz_stats_p;
+  fp.k_mean_partials = reinterpret_cast<float*>(base + off); off += sz_stats_p;
   fp.k_fp8 = base + off; off += sz_kfp8;
   fp.k_scale = reinterpret_cast<float*>(base + off); off += sz_ksc;
   fp.v_fp8_T = base + off;
   fp.total_kv_tiles_ub = total_kv_tiles_ub;
+  fp.stats_splits = stats_splits;
   return scratch_buf;
 }
 
@@ -283,8 +298,12 @@ void nvfp4_nope_attn_cuda(
   const int64_t head_dim = q.size(2);
   TORCH_CHECK(head_dim == 128 || head_dim == 256,
               "head_dim must be 128 or 256, got ", head_dim);
-  TORCH_CHECK(q_len >= 1 && q_len <= static_cast<int64_t>(nvfp4_attn::kMaxQLen),
-              "q_len must be in [1, 64], got ", q_len);
+  const int64_t max_v3_q_len =
+      (!custom_mask.has_value() && !causal)
+          ? 2048
+          : static_cast<int64_t>(nvfp4_attn::kMaxQLen);
+  TORCH_CHECK(q_len >= 1 && q_len <= max_v3_q_len,
+              "q_len must be in [1, ", max_v3_q_len, "], got ", q_len);
   TORCH_CHECK(q.size(0) % q_len == 0, "q.size(0) must be divisible by q_len");
   const int64_t batch_size = q.size(0) / q_len;
   const int64_t num_qo_heads = q.size(1);
@@ -325,6 +344,7 @@ void nvfp4_nope_attn_cuda(
   params.block_tables = block_tables.data_ptr<int32_t>();
   params.seq_lens = seq_lens.data_ptr<int32_t>();
   params.out = reinterpret_cast<bf16_t*>(out.data_ptr());
+  params.lse_out = nullptr;
 
   const int64_t packed_dim = head_dim / 2;
   const int64_t sf_dim = head_dim / 16;
@@ -431,7 +451,8 @@ void bf16_swa_attn_cuda(
     int64_t window_left,
     double bmm1_scale,
     double bmm2_scale,
-    bool causal) {
+    bool causal,
+    const std::optional<at::Tensor>& lse_out) {
   TORCH_CHECK(q.is_cuda(), "q must be a CUDA tensor");
   const int dev_idx = q.get_device();
   const c10::cuda::CUDAGuard device_guard(q.device());
@@ -460,8 +481,12 @@ void bf16_swa_attn_cuda(
               "out must be contiguous BF16 matching q shape");
   check_ptr_aligned(out.data_ptr(), 8, "out");
   TORCH_CHECK(q.size(2) == nvfp4_attn::kHeadDim, "head_dim must be 128");
-  TORCH_CHECK(q_len >= 1 && q_len <= static_cast<int64_t>(nvfp4_attn::kMaxQLen),
-              "q_len must be in [1, 64]");
+  const int64_t max_bf16_q_len =
+      (!custom_mask.has_value() && !causal && window_left < 0)
+          ? 2048
+          : static_cast<int64_t>(nvfp4_attn::kMaxQLen);
+  TORCH_CHECK(q_len >= 1 && q_len <= max_bf16_q_len,
+              "q_len must be in [1, ", max_bf16_q_len, "], got ", q_len);
   TORCH_CHECK(q.size(0) % q_len == 0, "q.size(0) must be divisible by q_len");
   const int64_t batch_size = q.size(0) / q_len;
   const int64_t num_qo_heads = q.size(1);
@@ -499,6 +524,16 @@ void bf16_swa_attn_cuda(
   params.block_tables = block_tables.data_ptr<int32_t>();
   params.seq_lens = seq_lens.data_ptr<int32_t>();
   params.out = reinterpret_cast<bf16_t*>(out.data_ptr());
+  if (lse_out.has_value()) {
+    const at::Tensor& lo = *lse_out;
+    check_same_cuda_device(lo, dev_idx, "lse_out");
+    TORCH_CHECK(lo.is_contiguous() && lo.scalar_type() == at::kFloat &&
+                    lo.numel() == batch_size * q_len * num_qo_heads,
+                "lse_out must be contiguous CUDA float32 [B * q_len, num_qo_heads]");
+    params.lse_out = lo.data_ptr<float>();
+  } else {
+    params.lse_out = nullptr;
+  }
 
   if (is_hnd) {
     TORCH_CHECK(k_cache.size(1) == num_kv_heads && k_cache.size(2) == page_size, "HND k_cache shape mismatch");
@@ -615,8 +650,12 @@ void nvfp4_nope_attn_v3_cuda(
   const int64_t head_dim = q.size(2);
   TORCH_CHECK(head_dim == 128 || head_dim == 256,
               "head_dim must be 128 or 256, got ", head_dim);
-  TORCH_CHECK(q_len >= 1 && q_len <= static_cast<int64_t>(nvfp4_attn::kMaxQLen),
-              "q_len must be in [1, 64], got ", q_len);
+  const int64_t max_v3_q_len =
+      (!custom_mask.has_value() && !causal)
+          ? 2048
+          : static_cast<int64_t>(nvfp4_attn::kMaxQLen);
+  TORCH_CHECK(q_len >= 1 && q_len <= max_v3_q_len,
+              "q_len must be in [1, ", max_v3_q_len, "], got ", q_len);
   TORCH_CHECK(q.size(0) % q_len == 0, "q.size(0) must be divisible by q_len");
   const int64_t batch_size = q.size(0) / q_len;
   const int64_t num_qo_heads = q.size(1);
@@ -949,11 +988,13 @@ void fp8_prefill_attn_cuda(
   check_same_cuda_device(cu_seqlens_k, dev_idx, "cu_seqlens_k");
   check_same_cuda_device(out, dev_idx, "out");
 
-  TORCH_CHECK(q.is_contiguous() && q.scalar_type() == at::kBFloat16 && q.dim() == 3 && q.size(2) == 128,
-              "q must be contiguous BF16 [total_q, H_q, 128]");
+  TORCH_CHECK(q.scalar_type() == at::kBFloat16 && q.dim() == 3 && q.size(2) == 128 && q.stride(2) == 1,
+              "q must be 3D BF16 [total_q, H_q, 128] with contiguous head_dim=128");
   TORCH_CHECK(out.is_contiguous() && out.scalar_type() == at::kBFloat16 && out.sizes() == q.sizes(),
               "out must be contiguous BF16 matching q");
   check_ptr_aligned(q.data_ptr(), 8, "q");
+  check_stride_aligned(q.size(0), q.stride(0), 2, 8, "q", "token");
+  check_stride_aligned(q.size(1), q.stride(1), 2, 8, "q", "head");
   check_ptr_aligned(out.data_ptr(), 8, "out");
   check_ptr_aligned(k.data_ptr(), 16, "k");
   check_ptr_aligned(v.data_ptr(), 16, "v");
@@ -968,6 +1009,8 @@ void fp8_prefill_attn_cuda(
 
   fp8_prefill::Fp8PrefillParams fp{};
   fp.q = reinterpret_cast<const bf16_t*>(q.data_ptr());
+  fp.q_stride_tok = q.stride(0);
+  fp.q_stride_head = q.stride(1);
   fp.k = reinterpret_cast<const bf16_t*>(k.data_ptr());
   fp.v = reinterpret_cast<const bf16_t*>(v.data_ptr());
   fp.cu_seqlens_q = cu_seqlens_q.data_ptr<int32_t>();
@@ -1013,12 +1056,16 @@ void fp8_prefill_attn_cuda(
     fp.max_blocks_per_seq = static_cast<uint32_t>(bt.size(1));
     fp.num_pages = static_cast<uint32_t>(k.size(0));
     const int64_t max_seq_ub = bt.size(1) * page_size;
-    total_kv_tiles_ub = static_cast<uint32_t>(std::max<int64_t>(1, batch_size * ((max_seq_ub + 63) / 64)));
+    const int64_t swa_tiles_ub = (window_left >= 0)
+        ? ((max_q_len + window_left + 127) / 64)
+        : ((max_seq_ub + 63) / 64);
+    const int64_t seq_tiles_ub = std::min<int64_t>((max_seq_ub + 63) / 64, swa_tiles_ub);
+    total_kv_tiles_ub = static_cast<uint32_t>(std::max<int64_t>(1, batch_size * seq_tiles_ub));
   } else {
-    TORCH_CHECK(k.is_contiguous() && v.is_contiguous() &&
-                    k.scalar_type() == at::kBFloat16 && v.scalar_type() == at::kBFloat16 &&
-                    k.dim() == 3 && v.dim() == 3 && k.sizes() == v.sizes() && k.size(2) == 128,
-                "ragged k/v must be contiguous BF16 [total_k, H_kv, 128]");
+    TORCH_CHECK(k.scalar_type() == at::kBFloat16 && v.scalar_type() == at::kBFloat16 &&
+                    k.dim() == 3 && v.dim() == 3 && k.sizes() == v.sizes() &&
+                    k.size(2) == 128 && k.stride(2) == 1 && v.stride(2) == 1,
+                "ragged k/v must be 3D BF16 [total_k, H_kv, 128] with contiguous head_dim");
     TORCH_CHECK(cu_seqlens_k.is_contiguous() && cu_seqlens_k.scalar_type() == at::kInt &&
                     cu_seqlens_k.dim() == 1 && cu_seqlens_k.size(0) == batch_size + 1,
                 "ragged cu_seqlens_k must be contiguous int32 [B + 1]");
@@ -1027,6 +1074,10 @@ void fp8_prefill_attn_cuda(
     fp.k_stride_head = k.stride(1);
     fp.v_stride_tok = v.stride(0);
     fp.v_stride_head = v.stride(1);
+    check_stride_aligned(k.size(0), fp.k_stride_tok, 2, 16, "k", "token");
+    check_stride_aligned(num_kv_heads, fp.k_stride_head, 2, 16, "k", "head");
+    check_stride_aligned(v.size(0), fp.v_stride_tok, 2, 16, "v", "token");
+    check_stride_aligned(num_kv_heads, fp.v_stride_head, 2, 16, "v", "head");
     fp.block_tables = nullptr;
     fp.bt_stride_batch = 0;
     fp.page_shift = 0;
@@ -1099,11 +1150,13 @@ void xattn_fp8_prefill_attn_cuda(
   check_same_cuda_device(score_scratch, dev_idx, "score_scratch");
   check_same_cuda_device(out, dev_idx, "out");
 
-  TORCH_CHECK(q.is_contiguous() && q.scalar_type() == at::kBFloat16 && q.dim() == 3 && q.size(2) == 128,
-              "q must be contiguous BF16 [total_q, H_q, 128]");
+  TORCH_CHECK(q.scalar_type() == at::kBFloat16 && q.dim() == 3 && q.size(2) == 128 && q.stride(2) == 1,
+              "q must be 3D BF16 [total_q, H_q, 128] with contiguous head_dim=128");
   TORCH_CHECK(out.is_contiguous() && out.scalar_type() == at::kBFloat16 && out.sizes() == q.sizes(),
               "out must match q");
   check_ptr_aligned(q.data_ptr(), 8, "q");
+  check_stride_aligned(q.size(0), q.stride(0), 2, 8, "q", "token");
+  check_stride_aligned(q.size(1), q.stride(1), 2, 8, "q", "head");
   check_ptr_aligned(out.data_ptr(), 8, "out");
   check_ptr_aligned(k.data_ptr(), 16, "k");
   check_ptr_aligned(v.data_ptr(), 16, "v");
@@ -1128,6 +1181,8 @@ void xattn_fp8_prefill_attn_cuda(
   fp8_prefill::Fp8PrefillParams xp{};
   fp8_prefill::XAttnMaskParams xm{};
   xp.q = reinterpret_cast<const bf16_t*>(q.data_ptr());
+  xp.q_stride_tok = q.stride(0);
+  xp.q_stride_head = q.stride(1);
   xp.k = reinterpret_cast<const bf16_t*>(k.data_ptr());
   xp.v = reinterpret_cast<const bf16_t*>(v.data_ptr());
   xp.cu_seqlens_q = cu_seqlens_q.data_ptr<int32_t>();
@@ -1173,12 +1228,16 @@ void xattn_fp8_prefill_attn_cuda(
     xp.max_blocks_per_seq = static_cast<uint32_t>(bt.size(1));
     xp.num_pages = static_cast<uint32_t>(k.size(0));
     const int64_t max_seq_ub = std::min<int64_t>(bt.size(1) * page_size, max_kv_len);
-    total_kv_tiles_ub = static_cast<uint32_t>(std::max<int64_t>(1, batch_size * ((max_seq_ub + 63) / 64)));
+    const int64_t swa_tiles_ub = (window_left >= 0)
+        ? ((max_q_len + window_left + 127) / 64)
+        : ((max_seq_ub + 63) / 64);
+    const int64_t seq_tiles_ub = std::min<int64_t>((max_seq_ub + 63) / 64, swa_tiles_ub);
+    total_kv_tiles_ub = static_cast<uint32_t>(std::max<int64_t>(1, batch_size * seq_tiles_ub));
   } else {
-    TORCH_CHECK(k.is_contiguous() && v.is_contiguous() &&
-                    k.scalar_type() == at::kBFloat16 && v.scalar_type() == at::kBFloat16 &&
-                    k.dim() == 3 && v.dim() == 3 && k.sizes() == v.sizes() && k.size(2) == 128,
-                "ragged k/v must be contiguous BF16 [total_k, H_kv, 128]");
+    TORCH_CHECK(k.scalar_type() == at::kBFloat16 && v.scalar_type() == at::kBFloat16 &&
+                    k.dim() == 3 && v.dim() == 3 && k.sizes() == v.sizes() &&
+                    k.size(2) == 128 && k.stride(2) == 1 && v.stride(2) == 1,
+                "ragged k/v must be 3D BF16 [total_k, H_kv, 128] with contiguous head_dim");
     TORCH_CHECK(cu_seqlens_k.is_contiguous() && cu_seqlens_k.scalar_type() == at::kInt &&
                     cu_seqlens_k.dim() == 1 && cu_seqlens_k.size(0) == batch_size + 1,
                 "ragged cu_seqlens_k must be contiguous int32 [B + 1]");
@@ -1187,6 +1246,10 @@ void xattn_fp8_prefill_attn_cuda(
     xp.k_stride_head = k.stride(1);
     xp.v_stride_tok = v.stride(0);
     xp.v_stride_head = v.stride(1);
+    check_stride_aligned(k.size(0), xp.k_stride_tok, 2, 16, "k", "token");
+    check_stride_aligned(num_kv_heads, xp.k_stride_head, 2, 16, "k", "head");
+    check_stride_aligned(v.size(0), xp.v_stride_tok, 2, 16, "v", "token");
+    check_stride_aligned(num_kv_heads, xp.v_stride_head, 2, 16, "v", "head");
     xp.block_tables = nullptr;
     xp.bt_stride_batch = 0;
     xp.page_shift = 0;
@@ -1223,6 +1286,8 @@ void xattn_fp8_prefill_attn_cuda(
   xm.block_tables = xp.block_tables;
   xm.block_mask = reinterpret_cast<uint32_t*>(block_mask.data_ptr());
   xm.score_scratch = score_scratch.data_ptr<float>();
+  xm.q_stride_tok = xp.q_stride_tok;
+  xm.q_stride_head = xp.q_stride_head;
   xm.k_stride_page = xp.k_stride_page;
   xm.k_stride_head = xp.k_stride_head;
   xm.k_stride_tok = xp.k_stride_tok;
@@ -1332,7 +1397,7 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "Tensor block_tables, Tensor seq_lens, Tensor? custom_mask, "
       "Tensor(a!) workspace, Tensor(b!) out, "
       "int q_len, int page_size, bool is_hnd, int window_left, "
-      "float bmm1_scale, float bmm2_scale, bool causal) -> ()");
+      "float bmm1_scale, float bmm2_scale, bool causal, Tensor(c!)? lse_out=None) -> ()");
   m.def(
       "nvfp4_nope_attn_v3("
       "Tensor q, Tensor k_cache, Tensor v_cache, "

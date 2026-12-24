@@ -4,6 +4,7 @@
 #include "step_controller.hpp"
 
 #include <cstring>
+#include <limits>
 
 #if !defined(BLACKWELL_NVFP4_WITH_TORCH) && defined(TORCH_API_INCLUDE_EXTENSION_H)
 #define BLACKWELL_NVFP4_WITH_TORCH 1
@@ -104,6 +105,73 @@ inline SpecStepResult fused_spec_step_prepare_impl(
   return {eff_k, bucket_id, qo_acc, kv_acc, swa_acc};
 }
 
+template <typename PrefixT>
+inline VerifyPlanResult fused_verify_plan_prepare_impl(
+    const PrefixT* __restrict prefix_lens,
+    int32_t bs,
+    int32_t verify_width,
+    int32_t eff_window,
+    int32_t* __restrict kv_lens_out,
+    int32_t* __restrict kv_indptr_out,
+    int32_t* __restrict packed_indptr_out) noexcept {
+  if (kv_indptr_out != nullptr) kv_indptr_out[0] = 0;
+  if (packed_indptr_out != nullptr) packed_indptr_out[0] = 0;
+  if (bs <= 0 || prefix_lens == nullptr) {
+    return {0, 0, 0};
+  }
+
+  const int64_t vw = static_cast<int64_t>(verify_width);
+  const int64_t win = static_cast<int64_t>(eff_window);
+  int32_t max_kv = 0;
+  int64_t kv_acc = 0;
+  int64_t packed_acc = 0;
+  constexpr __int128 kI32Min = static_cast<__int128>(std::numeric_limits<int32_t>::min());
+  constexpr __int128 kI32Max = static_cast<__int128>(std::numeric_limits<int32_t>::max());
+  constexpr __int128 kI64Min = static_cast<__int128>(std::numeric_limits<int64_t>::min());
+  constexpr __int128 kI64Max = static_cast<__int128>(std::numeric_limits<int64_t>::max());
+
+  __int128 kv_acc_128 = 0;
+  __int128 packed_acc_128 = 0;
+
+  for (int32_t i = 0; i < bs; ++i) {
+    __int128 p = static_cast<__int128>(prefix_lens[i]);
+    if (win > 0 && p > static_cast<__int128>(win)) {
+      p = static_cast<__int128>(win);
+    }
+    __int128 kv_len_128 = p + static_cast<__int128>(vw);
+    if (kv_len_128 > kI32Max) kv_len_128 = kI32Max;
+    if (kv_len_128 < kI32Min) kv_len_128 = kI32Min;
+    const int32_t kv_len = static_cast<int32_t>(kv_len_128);
+    if (i == 0 || kv_len > max_kv) {
+      max_kv = kv_len;
+    }
+    if (kv_lens_out != nullptr) {
+      kv_lens_out[i] = kv_len;
+    }
+    kv_acc_128 += kv_len_128;
+    if (kv_indptr_out != nullptr) {
+      const __int128 clamped_kv =
+          (kv_acc_128 > kI32Max) ? kI32Max : ((kv_acc_128 < kI32Min) ? kI32Min : kv_acc_128);
+      kv_indptr_out[i + 1] = static_cast<int32_t>(clamped_kv);
+    }
+    if (packed_indptr_out != nullptr) {
+      const __int128 p_bytes = (kv_len_128 > 0 && vw > 0)
+                                   ? ((kv_len_128 * static_cast<__int128>(vw) + 7) >> 3)
+                                   : 0;
+      packed_acc_128 += p_bytes;
+      packed_indptr_out[i + 1] =
+          static_cast<int32_t>(packed_acc_128 > kI32Max ? kI32Max : packed_acc_128);
+    }
+  }
+
+  kv_acc = static_cast<int64_t>(
+      (kv_acc_128 > kI64Max) ? kI64Max : ((kv_acc_128 < kI64Min) ? kI64Min : kv_acc_128));
+  packed_acc = static_cast<int64_t>(
+      (packed_acc_128 > kI64Max) ? kI64Max : ((packed_acc_128 < 0) ? 0 : packed_acc_128));
+
+  return {max_kv, kv_acc, packed_acc};
+}
+
 }  // namespace
 
 SpecStepResult fused_spec_step_prepare_i32(
@@ -176,6 +244,42 @@ SpecStepResult fused_spec_step_prepare_i64_in(
       adaptive_k,
       lens_include_draft,
       max_token_budget);
+}
+
+VerifyPlanResult fused_verify_plan_prepare_i32(
+    const int32_t* __restrict prefix_lens,
+    int32_t bs,
+    int32_t verify_width,
+    int32_t eff_window,
+    int32_t* __restrict kv_lens_out,
+    int32_t* __restrict kv_indptr_out,
+    int32_t* __restrict packed_indptr_out) noexcept {
+  return fused_verify_plan_prepare_impl<int32_t>(
+      prefix_lens,
+      bs,
+      verify_width,
+      eff_window,
+      kv_lens_out,
+      kv_indptr_out,
+      packed_indptr_out);
+}
+
+VerifyPlanResult fused_verify_plan_prepare_i64_in(
+    const int64_t* __restrict prefix_lens,
+    int32_t bs,
+    int32_t verify_width,
+    int32_t eff_window,
+    int32_t* __restrict kv_lens_out,
+    int32_t* __restrict kv_indptr_out,
+    int32_t* __restrict packed_indptr_out) noexcept {
+  return fused_verify_plan_prepare_impl<int64_t>(
+      prefix_lens,
+      bs,
+      verify_width,
+      eff_window,
+      kv_lens_out,
+      kv_indptr_out,
+      packed_indptr_out);
 }
 
 #ifdef BLACKWELL_NVFP4_WITH_TORCH
@@ -359,6 +463,102 @@ fused_spec_step_prepare_impl_alloc(
       qo_indptr, kv_indptr, swa_kv_indptr, positions, std::get<0>(ret), std::get<1>(ret));
 }
 
+std::tuple<int64_t, int64_t, int64_t> fused_verify_plan_prepare_out_impl(
+    const at::Tensor& prefix_lens,
+    int64_t bs,
+    int64_t verify_width,
+    int64_t eff_window,
+    const std::optional<at::Tensor>& kv_lens_out,
+    const std::optional<at::Tensor>& kv_indptr_out,
+    const std::optional<at::Tensor>& packed_indptr_out) {
+  TORCH_CHECK(prefix_lens.device().is_cpu(), "prefix_lens must be a CPU tensor");
+  constexpr int64_t kI32Min = static_cast<int64_t>(std::numeric_limits<int32_t>::min());
+  constexpr int64_t kI32Max = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+  TORCH_CHECK(bs >= 0 && bs <= kI32Max && prefix_lens.numel() >= bs,
+              "bs must be in [0, INT32_MAX] and prefix_lens.numel() >= bs, got bs=", bs);
+  TORCH_CHECK(verify_width >= kI32Min && verify_width <= kI32Max,
+              "verify_width must fit in int32, got ", verify_width);
+  TORCH_CHECK(eff_window >= kI32Min && eff_window <= kI32Max,
+              "eff_window must fit in int32, got ", eff_window);
+
+  int32_t* kv_lens_ptr = nullptr;
+  if (kv_lens_out.has_value() && kv_lens_out->defined()) {
+    check_cpu_i32_out(*kv_lens_out, "kv_lens_out", bs);
+    kv_lens_ptr = kv_lens_out->data_ptr<int32_t>();
+  }
+  int32_t* kv_indptr_ptr = nullptr;
+  if (kv_indptr_out.has_value() && kv_indptr_out->defined()) {
+    check_cpu_i32_out(*kv_indptr_out, "kv_indptr_out", bs + 1);
+    kv_indptr_ptr = kv_indptr_out->data_ptr<int32_t>();
+  }
+  int32_t* packed_indptr_ptr = nullptr;
+  if (packed_indptr_out.has_value() && packed_indptr_out->defined()) {
+    check_cpu_i32_out(*packed_indptr_out, "packed_indptr_out", bs + 1);
+    packed_indptr_ptr = packed_indptr_out->data_ptr<int32_t>();
+  }
+
+  const at::Tensor pref_c = prefix_lens.is_contiguous() ? prefix_lens : prefix_lens.contiguous();
+  auto validate_no_overflow = [&](auto get_p) {
+    int64_t kv_acc = 0;
+    int64_t packed_acc = 0;
+    for (int64_t i = 0; i < bs; ++i) {
+      int64_t p = get_p(i);
+      TORCH_CHECK(p >= kI32Min && p <= kI32Max,
+                  "prefix_lens[", i, "] overflows int32: ", p);
+      if (eff_window > 0 && p > eff_window) {
+        p = eff_window;
+      }
+      const int64_t kv_len_64 = p + verify_width;
+      TORCH_CHECK(kv_len_64 >= kI32Min && kv_len_64 <= kI32Max,
+                  "kv_len overflows int32 at i=", i, " (p=", p, ", vw=", verify_width, ")");
+      kv_acc += kv_len_64;
+      if (kv_indptr_ptr != nullptr) {
+        TORCH_CHECK(kv_acc >= kI32Min && kv_acc <= kI32Max,
+                    "kv_indptr overflows int32 at i=", i);
+      }
+      if (packed_indptr_ptr != nullptr && kv_len_64 > 0 && verify_width > 0) {
+        TORCH_CHECK(kv_len_64 <= (std::numeric_limits<int64_t>::max() - 7) / verify_width,
+                    "packed_indptr bit count overflows int64 at i=", i);
+        const int64_t p_bytes = (kv_len_64 * verify_width + 7) >> 3;
+        TORCH_CHECK(packed_acc <= kI32Max - p_bytes,
+                    "packed_indptr overflows int32 at i=", i);
+        packed_acc += p_bytes;
+      }
+    }
+  };
+  VerifyPlanResult res{};
+  if (pref_c.scalar_type() == at::kInt) {
+    const int32_t* p_ptr = pref_c.data_ptr<int32_t>();
+    validate_no_overflow([p_ptr](int64_t i) { return static_cast<int64_t>(p_ptr[i]); });
+    res = fused_verify_plan_prepare_i32(
+        p_ptr,
+        static_cast<int32_t>(bs),
+        static_cast<int32_t>(verify_width),
+        static_cast<int32_t>(eff_window),
+        kv_lens_ptr,
+        kv_indptr_ptr,
+        packed_indptr_ptr);
+  } else if (pref_c.scalar_type() == at::kLong) {
+    const int64_t* p_ptr = pref_c.data_ptr<int64_t>();
+    validate_no_overflow([p_ptr](int64_t i) { return p_ptr[i]; });
+    res = fused_verify_plan_prepare_i64_in(
+        p_ptr,
+        static_cast<int32_t>(bs),
+        static_cast<int32_t>(verify_width),
+        static_cast<int32_t>(eff_window),
+        kv_lens_ptr,
+        kv_indptr_ptr,
+        packed_indptr_ptr);
+  } else {
+    TORCH_CHECK(false, "prefix_lens must have dtype int32 or int64");
+  }
+
+  return std::make_tuple(
+      static_cast<int64_t>(res.max_kv_len),
+      res.total_kv_tokens,
+      res.packed_total_bytes);
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
@@ -376,11 +576,17 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "int max_kv_len, int bs, int K, int swa_window, "
       "bool adaptive_k=True, bool lens_include_draft=False, "
       "int max_token_budget=192) -> (Tensor, Tensor, Tensor, Tensor, int, int)");
+  m.def(
+      "fused_verify_plan_prepare_out("
+      "Tensor prefix_lens, int bs, int verify_width, int eff_window, "
+      "Tensor(a!)? kv_lens_out=None, Tensor(b!)? kv_indptr_out=None, "
+      "Tensor(c!)? packed_indptr_out=None) -> (int, int, int)");
 }
 
 TORCH_LIBRARY_IMPL(blackwell_nvfp4, CPU, m) {
   m.impl("fused_spec_step_prepare_out", &blackwell_nvfp4::fused_spec_step_prepare_out_impl);
   m.impl("fused_spec_step_prepare", &blackwell_nvfp4::fused_spec_step_prepare_impl_alloc);
+  m.impl("fused_verify_plan_prepare_out", &blackwell_nvfp4::fused_verify_plan_prepare_out_impl);
 }
 #endif  // BLACKWELL_NVFP4_WITH_TORCH
 
@@ -430,6 +636,54 @@ BWNVFP4_STEP_EXPORT void bwnvfp4_fused_spec_step_prepare_i32(
   if (out_k_bucket_id != nullptr) *out_k_bucket_id = r.k_bucket_id;
   if (out_total_qo_tokens != nullptr) *out_total_qo_tokens = r.total_qo_tokens;
   if (out_total_kv_tokens != nullptr) *out_total_kv_tokens = r.total_kv_tokens;
+}
+
+BWNVFP4_STEP_EXPORT void bwnvfp4_fused_verify_plan_prepare_i32(
+    const int32_t* prefix_lens,
+    int32_t bs,
+    int32_t verify_width,
+    int32_t eff_window,
+    int32_t* kv_lens_out,
+    int32_t* kv_indptr_out,
+    int32_t* packed_indptr_out,
+    int32_t* out_max_kv_len,
+    int64_t* out_total_kv_tokens,
+    int64_t* out_packed_total_bytes) noexcept {
+  const blackwell_nvfp4::VerifyPlanResult r = blackwell_nvfp4::fused_verify_plan_prepare_i32(
+      prefix_lens,
+      bs,
+      verify_width,
+      eff_window,
+      kv_lens_out,
+      kv_indptr_out,
+      packed_indptr_out);
+  if (out_max_kv_len != nullptr) *out_max_kv_len = r.max_kv_len;
+  if (out_total_kv_tokens != nullptr) *out_total_kv_tokens = r.total_kv_tokens;
+  if (out_packed_total_bytes != nullptr) *out_packed_total_bytes = r.packed_total_bytes;
+}
+
+BWNVFP4_STEP_EXPORT void bwnvfp4_fused_verify_plan_prepare_i64(
+    const int64_t* prefix_lens,
+    int32_t bs,
+    int32_t verify_width,
+    int32_t eff_window,
+    int32_t* kv_lens_out,
+    int32_t* kv_indptr_out,
+    int32_t* packed_indptr_out,
+    int32_t* out_max_kv_len,
+    int64_t* out_total_kv_tokens,
+    int64_t* out_packed_total_bytes) noexcept {
+  const blackwell_nvfp4::VerifyPlanResult r = blackwell_nvfp4::fused_verify_plan_prepare_i64_in(
+      prefix_lens,
+      bs,
+      verify_width,
+      eff_window,
+      kv_lens_out,
+      kv_indptr_out,
+      packed_indptr_out);
+  if (out_max_kv_len != nullptr) *out_max_kv_len = r.max_kv_len;
+  if (out_total_kv_tokens != nullptr) *out_total_kv_tokens = r.total_kv_tokens;
+  if (out_packed_total_bytes != nullptr) *out_packed_total_bytes = r.packed_total_bytes;
 }
 
 }  // extern "C"

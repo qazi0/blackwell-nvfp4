@@ -1539,6 +1539,244 @@ inline cudaError_t launch_ec_screen_lmhead(
       out_token, out_logit);
 }
 
+// Batched multi-token (M >= 2) union-cluster exact survivor evaluator:
+// Reads each surviving cluster row ONCE per 8-token group (dequantizing NVFP4
+// weights once and reusing across all active tokens in the group whose bit is
+// set in s_act_tokmask), eliminating up to 8x redundant GDDR7 weight reads at
+// M = 8..64 while staying 100% bit-exact with sm120_csv_exact_survivors_kernel.
+template <bool IS_NVFP4, bool PDL>
+__global__ __launch_bounds__(256) void sm120_csv_exact_survivors_batched_kernel(
+    const bf16_t* __restrict__ x,                 // [M, H]
+    const void* __restrict__ w_reordered,         // bf16 [V, H] or fp4 uint8 [V, H/2]
+    const uint8_t* __restrict__ w_sf_reordered,   // optional [V, H/16]
+    const float* __restrict__ w_global_scale_ptr, // optional scalar
+    const int32_t* __restrict__ cluster_offsets,  // [C + 1]
+    const int32_t* __restrict__ cluster_orig_ids, // [V]
+    const uint8_t* __restrict__ active_mask,      // [M, C]
+    uint32_t M,
+    uint32_t C,
+    uint32_t H,
+    int32_t* __restrict__ cluster_best_id,        // [M, C] (slots 0..gridDim.x-1)
+    float* __restrict__ cluster_best_logit) {     // [M, C]
+  constexpr uint32_t kClusterChunk = 512u;
+  const uint32_t b = blockIdx.x;
+  const uint32_t m0 = blockIdx.y << 3;
+  const uint32_t m_count = (m0 + 8u <= M) ? 8u : (M - m0);
+  const uint32_t tid = threadIdx.x;
+  const uint32_t warp = tid >> 5;
+  const uint32_t lane = tid & 31u;
+  const uint64_t evict_first = make_evict_first_policy();
+  const float gscale =
+      (IS_NVFP4 && w_global_scale_ptr != nullptr) ? __ldg(w_global_scale_ptr) : 1.0f;
+
+  __shared__ uint32_t s_act_beg[kClusterChunk];
+  __shared__ uint32_t s_act_pref[kClusterChunk + 1u];
+  __shared__ uint8_t s_act_tokmask[kClusterChunk];
+  __shared__ uint32_t s_num_act;
+  __shared__ float s_wval[8][8];
+  __shared__ int32_t s_wid[8][8];
+
+  PDLWaitPrimary<PDL>();
+
+  bool thread_any_active = false;
+  for (uint32_t c = tid; c < C && !thread_any_active; c += 256u) {
+    for (uint32_t mt = 0u; mt < m_count; ++mt) {
+      if (active_mask[static_cast<size_t>(m0 + mt) * C + c] != 0u) {
+        thread_any_active = true;
+        break;
+      }
+    }
+  }
+  if (__syncthreads_or(thread_any_active) == 0) {
+    if (tid < m_count) {
+      const size_t mb = static_cast<size_t>(m0 + tid) * C;
+      cluster_best_id[mb + b] = -1;
+      cluster_best_logit[mb + b] = -INFINITY;
+    }
+    __syncthreads();
+    PDLTriggerSecondary<PDL>();
+    return;
+  }
+
+  const uint32_t global_warp = (b << 3) + warp;
+  const uint32_t total_warps = gridDim.x << 3;
+  float best_v[8];
+  int32_t best_id[8];
+  #pragma unroll
+  for (uint32_t mt = 0u; mt < 8u; ++mt) {
+    best_v[mt] = -INFINITY;
+    best_id[mt] = INT32_MAX;
+  }
+
+  for (uint32_t c_base = 0u; c_base < C; c_base += kClusterChunk) {
+    if (tid == 0u) {
+      uint32_t n_act = 0u;
+      uint32_t tot_rows = 0u;
+      const uint32_t c_end = (c_base + kClusterChunk < C) ? (c_base + kClusterChunk) : C;
+      for (uint32_t c = c_base; c < c_end; ++c) {
+        uint8_t mask = 0u;
+        for (uint32_t mt = 0u; mt < m_count; ++mt) {
+          if (active_mask[static_cast<size_t>(m0 + mt) * C + c] != 0u) {
+            mask |= static_cast<uint8_t>(1u << mt);
+          }
+        }
+        if (mask != 0u) {
+          const int32_t rb = cluster_offsets[c];
+          const int32_t re = cluster_offsets[c + 1u];
+          if (re > rb) {
+            s_act_beg[n_act] = static_cast<uint32_t>(rb);
+            s_act_pref[n_act] = tot_rows;
+            s_act_tokmask[n_act] = mask;
+            tot_rows += static_cast<uint32_t>(re - rb);
+            ++n_act;
+          }
+        }
+      }
+      s_act_pref[n_act] = tot_rows;
+      s_num_act = n_act;
+    }
+    __syncthreads();
+
+    const uint32_t n_act = s_num_act;
+    const uint32_t tot_rows = s_act_pref[n_act];
+    for (uint32_t pos = global_warp; pos < tot_rows; pos += total_warps) {
+      uint32_t lo = 0u;
+      uint32_t hi = n_act;
+      while (lo + 1u < hi) {
+        const uint32_t mid = (lo + hi) >> 1;
+        if (s_act_pref[mid] <= pos) lo = mid;
+        else hi = mid;
+      }
+      const uint32_t r = s_act_beg[lo] + (pos - s_act_pref[lo]);
+      const uint32_t tok_mask = static_cast<uint32_t>(s_act_tokmask[lo]);
+
+      float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      if constexpr (IS_NVFP4) {
+        const uint8_t* w_fp4_row =
+            static_cast<const uint8_t*>(w_reordered) + static_cast<size_t>(r) * (H >> 1);
+        const uint8_t* w_sf_row = w_sf_reordered + static_cast<size_t>(r) * (H >> 4);
+        const uint32_t num_k32 = H >> 5;
+        for (uint32_t k32 = lane; k32 < num_k32; k32 += 32u) {
+          const uint4 w_bytes = ld_global_16B_evict_first(w_fp4_row + (k32 << 4), evict_first);
+          const uint16_t sf2 = *reinterpret_cast<const uint16_t*>(w_sf_row + (k32 << 1));
+          const float2 sf_f = decode_e4m3x2_to_f32x2(sf2);
+          const float s_lo = sf_f.x * gscale;
+          const float s_hi = sf_f.y * gscale;
+
+          const uint32_t words[4] = {w_bytes.x, w_bytes.y, w_bytes.z, w_bytes.w};
+          float w_deq[32];
+          #pragma unroll
+          for (int widx = 0; widx < 4; ++widx) {
+            const uint32_t wd = words[widx];
+            #pragma unroll
+            for (int b_i = 0; b_i < 4; ++b_i) {
+              const float2 wf =
+                  decode_e2m1x2_to_f32x2(static_cast<uint8_t>((wd >> (b_i << 3)) & 0xffu));
+              w_deq[widx * 8 + b_i * 2] = wf.x;
+              w_deq[widx * 8 + b_i * 2 + 1] = wf.y;
+            }
+          }
+
+          uint32_t tm = tok_mask;
+          while (tm != 0u) {
+            const uint32_t mt = static_cast<uint32_t>(__ffs(static_cast<int>(tm)) - 1);
+            tm &= (tm - 1u);
+            const bf16_t* x_ptr = x + static_cast<size_t>(m0 + mt) * H + (k32 << 5);
+            #pragma unroll
+            for (int widx = 0; widx < 4; ++widx) {
+              const float sc = (widx < 2) ? s_lo : s_hi;
+              const uint4 xv = *reinterpret_cast<const uint4*>(x_ptr + (widx << 3));
+              const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&xv);
+              float block_acc = 0.0f;
+              #pragma unroll
+              for (int b_i = 0; b_i < 4; ++b_i) {
+                const float2 xf = __bfloat1622float2(bx[b_i]);
+                block_acc = fmaf(w_deq[widx * 8 + b_i * 2], xf.x, block_acc);
+                block_acc = fmaf(w_deq[widx * 8 + b_i * 2 + 1], xf.y, block_acc);
+              }
+              acc[mt] = fmaf(block_acc, sc, acc[mt]);
+            }
+          }
+        }
+      } else {
+        const bf16_t* w_bf_row =
+            static_cast<const bf16_t*>(w_reordered) + static_cast<size_t>(r) * H;
+        const uint32_t num_vec8 = H >> 3;
+        for (uint32_t v8 = lane; v8 < num_vec8; v8 += 32u) {
+          const uint4 wv = ld_global_16B_evict_first(w_bf_row + (v8 << 3), evict_first);
+          const __nv_bfloat162* bw = reinterpret_cast<const __nv_bfloat162*>(&wv);
+          const float2 fw0 = __bfloat1622float2(bw[0]);
+          const float2 fw1 = __bfloat1622float2(bw[1]);
+          const float2 fw2 = __bfloat1622float2(bw[2]);
+          const float2 fw3 = __bfloat1622float2(bw[3]);
+          uint32_t tm = tok_mask;
+          while (tm != 0u) {
+            const uint32_t mt = static_cast<uint32_t>(__ffs(static_cast<int>(tm)) - 1);
+            tm &= (tm - 1u);
+            const uint4 xv = *reinterpret_cast<const uint4*>(
+                x + static_cast<size_t>(m0 + mt) * H + (v8 << 3));
+            const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const float2 fx0 = __bfloat1622float2(bx[0]);
+            const float2 fx1 = __bfloat1622float2(bx[1]);
+            const float2 fx2 = __bfloat1622float2(bx[2]);
+            const float2 fx3 = __bfloat1622float2(bx[3]);
+            acc[mt] = fmaf(fw0.x, fx0.x, acc[mt]);
+            acc[mt] = fmaf(fw0.y, fx0.y, acc[mt]);
+            acc[mt] = fmaf(fw1.x, fx1.x, acc[mt]);
+            acc[mt] = fmaf(fw1.y, fx1.y, acc[mt]);
+            acc[mt] = fmaf(fw2.x, fx2.x, acc[mt]);
+            acc[mt] = fmaf(fw2.y, fx2.y, acc[mt]);
+            acc[mt] = fmaf(fw3.x, fx3.x, acc[mt]);
+            acc[mt] = fmaf(fw3.y, fx3.y, acc[mt]);
+          }
+        }
+      }
+
+      const int32_t orig_id = cluster_orig_ids[r];
+      uint32_t tm = tok_mask;
+      while (tm != 0u) {
+        const uint32_t mt = static_cast<uint32_t>(__ffs(static_cast<int>(tm)) - 1);
+        tm &= (tm - 1u);
+        float dot_val = acc[mt];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          dot_val += __shfl_xor_sync(0xffffffffu, dot_val, off);
+        }
+        if (lane == 0u && better_valid(dot_val, orig_id, best_v[mt], best_id[mt])) {
+          best_v[mt] = dot_val;
+          best_id[mt] = orig_id;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (lane == 0u) {
+    for (uint32_t mt = 0u; mt < m_count; ++mt) {
+      s_wval[mt][warp] = best_v[mt];
+      s_wid[mt][warp] = best_id[mt];
+    }
+  }
+  __syncthreads();
+
+  if (tid < m_count) {
+    float bv = -INFINITY;
+    int32_t bid = INT32_MAX;
+    for (int w = 0; w < 8; ++w) {
+      if (better_valid(s_wval[tid][w], s_wid[tid][w], bv, bid)) {
+        bv = s_wval[tid][w];
+        bid = s_wid[tid][w];
+      }
+    }
+    const size_t mb = static_cast<size_t>(m0 + tid) * C;
+    cluster_best_id[mb + b] = (bid == INT32_MAX) ? -1 : bid;
+    cluster_best_logit[mb + b] = bv;
+  }
+  __syncthreads();
+
+  PDLTriggerSecondary<PDL>();
+}
+
 inline cudaError_t launch_csv_decode_lmhead(
     const bf16_t* x,
     const void* w_reordered,
@@ -1565,12 +1803,15 @@ inline cudaError_t launch_csv_decode_lmhead(
     float* out_logit,
     int32_t* num_active_clusters,
     cudaStream_t stream) {
-  // Cap total launched CTAs across M tokens to ~2 waves (376 CTAs on 188 SMs) while
-  // keeping at least 16 CTAs/token (bounded by C) so M=8..64 never over-launches s_x loads.
-  const uint32_t target_ctas = (376u + M - 1u) / M;
-  const uint32_t min_ctas = (target_ctas < 16u) ? 16u : target_ctas;
-  const uint32_t grid_ctas = (C < min_ctas) ? C : min_ctas;
   const uint32_t m_blocks = (M + 7u) >> 3;
+  // For M == 1, keep the single-token SMEM-staged fast path (5.5x vs dense).
+  // For M >= 2, use union-cluster 8-token batched evaluator across ~2 waves (376 CTAs),
+  // capped by C so cluster_best_id[M, C] holds every CTA slot.
+  const uint32_t target_ctas = (376u + M - 1u) / M;
+  const uint32_t batched_target_ctas = (376u + m_blocks - 1u) / m_blocks;
+  const uint32_t eff_target = (M == 1u) ? target_ctas : batched_target_ctas;
+  const uint32_t min_ctas = (eff_target < 32u) ? 32u : eff_target;
+  const uint32_t grid_ctas = (C < min_ctas) ? C : min_ctas;
   auto launch_variant = [&]<bool NVFP4>() -> cudaError_t {
     cudaError_t err = launch_kernel_pdl(
         dim3(M), dim3(256), stream, true,
@@ -1588,13 +1829,23 @@ inline cudaError_t launch_csv_decode_lmhead(
         centroids, cluster_radii, M, C, H, active_mask_scratch);
     if (err != cudaSuccess) return err;
 
-    err = launch_kernel_pdl(
-        dim3(grid_ctas, M), dim3(256), stream, true,
-        sm120_csv_exact_survivors_kernel<NVFP4, true>,
-        x, w_reordered, w_sf_reordered, w_global_scale_ptr,
-        cluster_offsets, cluster_orig_ids,
-        static_cast<const uint8_t*>(active_mask_scratch),
-        C, H, cluster_best_id_scratch, cluster_best_logit_scratch);
+    if (M == 1u) {
+      err = launch_kernel_pdl(
+          dim3(grid_ctas, 1u), dim3(256), stream, true,
+          sm120_csv_exact_survivors_kernel<NVFP4, true>,
+          x, w_reordered, w_sf_reordered, w_global_scale_ptr,
+          cluster_offsets, cluster_orig_ids,
+          static_cast<const uint8_t*>(active_mask_scratch),
+          C, H, cluster_best_id_scratch, cluster_best_logit_scratch);
+    } else {
+      err = launch_kernel_pdl(
+          dim3(grid_ctas, m_blocks), dim3(256), stream, true,
+          sm120_csv_exact_survivors_batched_kernel<NVFP4, true>,
+          x, w_reordered, w_sf_reordered, w_global_scale_ptr,
+          cluster_offsets, cluster_orig_ids,
+          static_cast<const uint8_t*>(active_mask_scratch),
+          M, C, H, cluster_best_id_scratch, cluster_best_logit_scratch);
+    }
     if (err != cudaSuccess) return err;
 
     return launch_kernel_pdl(

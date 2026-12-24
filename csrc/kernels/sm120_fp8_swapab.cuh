@@ -361,11 +361,14 @@ __global__ __launch_bounds__(128, 3) void sm120_fp8_swapab_gemm_kernel(
   constexpr uint32_t BK = 128u;
   constexpr uint32_t M_TILE = NT * 8u;
 
-  struct SmemLayout {
-    alignas(16) uint8_t sW[2][64 * BK];
-    alignas(16) uint8_t sB[2][M_TILE * BK];
-    alignas(16) uint8_t sSFA[2][64][4];
-    alignas(16) uint8_t sSFB[2][M_TILE][4];
+  union SmemLayout {
+    struct {
+      alignas(16) uint8_t sW[2][64 * BK];
+      alignas(16) uint8_t sB[2][M_TILE * BK];
+      alignas(16) uint8_t sSFA[SCALE_MODE == 2 ? 2 : 1][SCALE_MODE == 2 ? 64 : 1][4];
+      alignas(16) uint8_t sSFB[SCALE_MODE == 2 ? 2 : 1][SCALE_MODE == 2 ? M_TILE : 1][4];
+    } main;
+    alignas(16) float epi[M_TILE][64];
   };
   __shared__ SmemLayout smem;
 
@@ -390,7 +393,7 @@ __global__ __launch_bounds__(128, 3) void sm120_fp8_swapab_gemm_kernel(
 
   auto issue_weights = [&](uint32_t k128, uint32_t buf) {
     const size_t k_off = static_cast<size_t>(k128) << 7;
-    const uint32_t sW_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.sW[buf]));
+    const uint32_t sW_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.main.sW[buf]));
     #pragma unroll
     for (uint32_t pass = 0; pass < 4u; ++pass) {
       const uint32_t r = (pass << 4) + ld_row;
@@ -403,7 +406,7 @@ __global__ __launch_bounds__(128, 3) void sm120_fp8_swapab_gemm_kernel(
       if (tid < 64u) {
         const uint8_t* wsf_u8 = static_cast<const uint8_t*>(w_scale);
         const uint32_t k_sf_stride = K >> 5;
-        *reinterpret_cast<uint32_t*>(&smem.sSFA[buf][tid][0]) =
+        *reinterpret_cast<uint32_t*>(&smem.main.sSFA[buf][tid][0]) =
             *reinterpret_cast<const uint32_t*>(
                 wsf_u8 + static_cast<size_t>(n0 + tid) * k_sf_stride + (static_cast<size_t>(k128) << 2));
       }
@@ -412,7 +415,7 @@ __global__ __launch_bounds__(128, 3) void sm120_fp8_swapab_gemm_kernel(
 
   auto issue_acts_and_commit = [&](uint32_t k128, uint32_t buf) {
     const size_t k_off = static_cast<size_t>(k128) << 7;
-    const uint32_t sB_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.sB[buf]));
+    const uint32_t sB_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.main.sB[buf]));
     #pragma unroll
     for (uint32_t r_pass = 0; r_pass < M_TILE; r_pass += 16u) {
       const uint32_t tok = r_pass + ld_row;
@@ -431,7 +434,7 @@ __global__ __launch_bounds__(128, 3) void sm120_fp8_swapab_gemm_kernel(
           v = *reinterpret_cast<const uint32_t*>(
               asf_u8 + static_cast<size_t>(tid) * k_sf_stride + (static_cast<size_t>(k128) << 2));
         }
-        *reinterpret_cast<uint32_t*>(&smem.sSFB[buf][tid][0]) = v;
+        *reinterpret_cast<uint32_t*>(&smem.main.sSFB[buf][tid][0]) = v;
       }
     }
     asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -471,8 +474,8 @@ __global__ __launch_bounds__(128, 3) void sm120_fp8_swapab_gemm_kernel(
     }
     __syncthreads();
 
-    const uint32_t sW_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.sW[buf]));
-    const uint32_t sB_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.sB[buf]));
+    const uint32_t sW_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.main.sW[buf]));
+    const uint32_t sB_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.main.sB[buf]));
 
     if constexpr (SCALE_MODE == 1) {
       float tile_d[NT][4];
@@ -516,13 +519,19 @@ __global__ __launch_bounds__(128, 3) void sm120_fp8_swapab_gemm_kernel(
       for (uint32_t ik = 0; ik < 4u; ++ik) {
         uint32_t a0, a1, a2, a3;
         ldmatrix_x4(a0, a1, a2, a3, sW_base + swizzle_128B(a_row, (ik << 1) + a_col_hi));
-        const uint32_t sfa = (SCALE_MODE == 2) ? static_cast<uint32_t>(smem.sSFA[buf][sfa_row][ik]) : 0x7fu;
+        uint32_t sfa = 0x7fu;
+        if constexpr (SCALE_MODE == 2) {
+          sfa = static_cast<uint32_t>(smem.main.sSFA[buf][sfa_row][ik]);
+        }
         const uint32_t b_col16 = (ik << 1) + b_col_hi;
         #pragma unroll
         for (uint32_t nt = 0; nt < NT; ++nt) {
           uint32_t b0, b1;
           ldmatrix_x2(b0, b1, sB_base + swizzle_128B((nt << 3) + b_tok_in8, b_col16));
-          const uint32_t sfb = (SCALE_MODE == 2) ? static_cast<uint32_t>(smem.sSFB[buf][(nt << 3) + g][ik]) : 0x7fu;
+          uint32_t sfb = 0x7fu;
+          if constexpr (SCALE_MODE == 2) {
+            sfb = static_cast<uint32_t>(smem.main.sSFB[buf][(nt << 3) + g][ik]);
+          }
           mma_mxf8_m16n8k32(
               acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
               a0, a1, a2, a3, b0, b1, sfa, sfb);
@@ -534,31 +543,56 @@ __global__ __launch_bounds__(128, 3) void sm120_fp8_swapab_gemm_kernel(
 
   PDLTriggerSecondary<PDL>();
 
-  const uint32_t row0 = n0 + (warp << 4) + g;
-  const uint32_t row8 = row0 + 8u;
+  // Stage registers into SMEM to emit 100% coalesced vectorized global stores (float4 / uint2).
+  const uint32_t local_col0 = (warp << 4) + g;
+  const uint32_t local_col8 = local_col0 + 8u;
+  #pragma unroll
+  for (uint32_t nt = 0; nt < NT; ++nt) {
+    const uint32_t tok0 = (nt << 3) + (t << 1);
+    const uint32_t tok1 = tok0 + 1u;
+    if (tok0 < M) {
+      smem.epi[tok0][local_col0] = acc[nt][0];
+      smem.epi[tok0][local_col8] = acc[nt][2];
+    }
+    if (tok1 < M) {
+      smem.epi[tok1][local_col0] = acc[nt][1];
+      smem.epi[tok1][local_col8] = acc[nt][3];
+    }
+  }
+  __syncthreads();
+
+  const uint32_t epi_row_in8 = tid >> 4;
+  const uint32_t epi_col4 = (tid & 15u) << 2;
 
   if constexpr (SPLIT_K == 1u) {
     if (out_bf16 != nullptr) {
-      float ws0 = 1.0f, ws8 = 1.0f;
+      float4 ws_vec = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
       if constexpr (SCALE_MODE == 0) {
         const float* ws_f32 = static_cast<const float*>(w_scale);
-        ws0 = w_scale_is_per_channel ? __ldg(ws_f32 + row0) : __ldg(ws_f32);
-        ws8 = w_scale_is_per_channel ? __ldg(ws_f32 + row8) : ws0;
+        if (w_scale_is_per_channel) {
+          ws_vec = *reinterpret_cast<const float4*>(ws_f32 + n0 + epi_col4);
+        } else {
+          const float ws_s = __ldg(ws_f32);
+          ws_vec = make_float4(ws_s, ws_s, ws_s, ws_s);
+        }
       }
       const float* as_f32 = static_cast<const float*>(act_scale);
       #pragma unroll
-      for (uint32_t nt = 0; nt < NT; ++nt) {
-        const uint32_t tok0 = (nt << 3) + (t << 1);
-        const uint32_t tok1 = tok0 + 1u;
-        const float a0s = (SCALE_MODE == 0 && tok0 < M) ? __ldg(as_f32 + tok0) : 1.0f;
-        const float a1s = (SCALE_MODE == 0 && tok1 < M) ? __ldg(as_f32 + tok1) : 1.0f;
-        if (tok0 < M) {
-          out_bf16[static_cast<size_t>(tok0) * N + row0] = __float2bfloat16_rn(acc[nt][0] * a0s * ws0);
-          out_bf16[static_cast<size_t>(tok0) * N + row8] = __float2bfloat16_rn(acc[nt][2] * a0s * ws8);
-        }
-        if (tok1 < M) {
-          out_bf16[static_cast<size_t>(tok1) * N + row0] = __float2bfloat16_rn(acc[nt][1] * a1s * ws0);
-          out_bf16[static_cast<size_t>(tok1) * N + row8] = __float2bfloat16_rn(acc[nt][3] * a1s * ws8);
+      for (uint32_t r_base = 0; r_base < M_TILE; r_base += 8u) {
+        const uint32_t tok = r_base + epi_row_in8;
+        if (tok < M) {
+          float4 v = *reinterpret_cast<const float4*>(&smem.epi[tok][epi_col4]);
+          if constexpr (SCALE_MODE == 0) {
+            const float a_s = __ldg(as_f32 + tok);
+            v.x *= a_s * ws_vec.x;
+            v.y *= a_s * ws_vec.y;
+            v.z *= a_s * ws_vec.z;
+            v.w *= a_s * ws_vec.w;
+          }
+          __nv_bfloat162 o0 = __floats2bfloat162_rn(v.x, v.y);
+          __nv_bfloat162 o1 = __floats2bfloat162_rn(v.z, v.w);
+          *reinterpret_cast<uint2*>(out_bf16 + static_cast<size_t>(tok) * N + n0 + epi_col4) =
+              make_uint2(*reinterpret_cast<uint32_t*>(&o0), *reinterpret_cast<uint32_t*>(&o1));
         }
       }
       return;
@@ -567,16 +601,11 @@ __global__ __launch_bounds__(128, 3) void sm120_fp8_swapab_gemm_kernel(
 
   const size_t sk_base = static_cast<size_t>(sk) * M * N;
   #pragma unroll
-  for (uint32_t nt = 0; nt < NT; ++nt) {
-    const uint32_t tok0 = (nt << 3) + (t << 1);
-    const uint32_t tok1 = tok0 + 1u;
-    if (tok0 < M) {
-      partials[sk_base + static_cast<size_t>(tok0) * N + row0] = acc[nt][0];
-      partials[sk_base + static_cast<size_t>(tok0) * N + row8] = acc[nt][2];
-    }
-    if (tok1 < M) {
-      partials[sk_base + static_cast<size_t>(tok1) * N + row0] = acc[nt][1];
-      partials[sk_base + static_cast<size_t>(tok1) * N + row8] = acc[nt][3];
+  for (uint32_t r_base = 0; r_base < M_TILE; r_base += 8u) {
+    const uint32_t tok = r_base + epi_row_in8;
+    if (tok < M) {
+      const float4 v = *reinterpret_cast<const float4*>(&smem.epi[tok][epi_col4]);
+      *reinterpret_cast<float4*>(partials + sk_base + static_cast<size_t>(tok) * N + n0 + epi_col4) = v;
     }
   }
 }
@@ -928,11 +957,27 @@ inline uint32_t select_split_k(
   auto fits = [&](uint32_t sk) {
     return partials_numel >= static_cast<int64_t>(sk) * M * N;
   };
-  const uint32_t target_slots = 3u * get_sm_count(device_id);
-  if (grid_x * 4u <= target_slots && num_k128 >= 8u && fits(4u)) return 4u;
-  if (grid_x * 3u <= target_slots && num_k128 >= 6u && fits(3u)) return 3u;
-  if (grid_x * 2u <= target_slots && num_k128 >= 4u && fits(2u)) return 2u;
-  return 1u;
+  const uint32_t raw_sm = get_sm_count(device_id);
+  const uint32_t sm_count = (raw_sm > 0u) ? raw_sm : 1u;
+  const uint32_t target_slots = 3u * sm_count;
+  uint32_t best_sk = 1u;
+  uint64_t best_score =
+      static_cast<uint64_t>((grid_x + sm_count - 1u) / sm_count) * num_k128 * 100ull;
+  for (uint32_t sk = 2u; sk <= 4u; ++sk) {
+    if (grid_x * sk > target_slots || num_k128 < 2u * sk || !fits(sk)) {
+      continue;
+    }
+    const uint32_t waves = (grid_x * sk + sm_count - 1u) / sm_count;
+    const uint32_t k_per_cta = (num_k128 + sk - 1u) / sk;
+    // Minimize critical-path K-tiles per SM while accounting for reduce launch and partials traffic.
+    const uint64_t reduce_pen = 100ull + 15ull * sk + (M > 8u ? 20ull * sk : 0ull);
+    const uint64_t score = static_cast<uint64_t>(waves) * k_per_cta * 100ull + reduce_pen;
+    if (score < best_score) {
+      best_score = score;
+      best_sk = sk;
+    }
+  }
+  return best_sk;
 }
 
 inline cudaError_t launch_fp8_rmsnorm_quant(

@@ -120,6 +120,38 @@ SpecStepResult fused_spec_step_prepare_i64_in(
     bool lens_include_draft = false,
     int32_t max_token_budget = kSpecDefaultTokenBudget) noexcept;
 
+struct VerifyPlanResult {
+  int32_t max_kv_len;
+  int64_t total_kv_tokens;
+  int64_t packed_total_bytes;
+};
+
+// Single-pass, zero-allocation FlashInfer verify-plan & draft host metadata
+// builder (int32/int64 prefix_lens -> kv_lens, kv_indptr, packed_indptr).
+//
+// For each row i in [0, bs):
+//   clamped = (eff_window > 0 && prefix_lens[i] > eff_window) ? eff_window : prefix_lens[i]
+//   kv_len  = clamped + verify_width
+//   packed  = (kv_len > 0 && verify_width > 0) ? ((int64_t(kv_len) * verify_width + 7) / 8) : 0
+// Any of `kv_lens_out`, `kv_indptr_out`, `packed_indptr_out` may be nullptr.
+VerifyPlanResult fused_verify_plan_prepare_i32(
+    const int32_t* __restrict prefix_lens,
+    int32_t bs,
+    int32_t verify_width,
+    int32_t eff_window,
+    int32_t* __restrict kv_lens_out,
+    int32_t* __restrict kv_indptr_out,
+    int32_t* __restrict packed_indptr_out) noexcept;
+
+VerifyPlanResult fused_verify_plan_prepare_i64_in(
+    const int64_t* __restrict prefix_lens,
+    int32_t bs,
+    int32_t verify_width,
+    int32_t eff_window,
+    int32_t* __restrict kv_lens_out,
+    int32_t* __restrict kv_indptr_out,
+    int32_t* __restrict packed_indptr_out) noexcept;
+
 }  // namespace blackwell_nvfp4
 
 extern "C" {
@@ -145,5 +177,29 @@ BWNVFP4_STEP_EXPORT void bwnvfp4_fused_spec_step_prepare_i32(
     int32_t* out_k_bucket_id,
     int32_t* out_total_qo_tokens,
     int32_t* out_total_kv_tokens) noexcept;
+
+BWNVFP4_STEP_EXPORT void bwnvfp4_fused_verify_plan_prepare_i32(
+    const int32_t* prefix_lens,
+    int32_t bs,
+    int32_t verify_width,
+    int32_t eff_window,
+    int32_t* kv_lens_out,
+    int32_t* kv_indptr_out,
+    int32_t* packed_indptr_out,
+    int32_t* out_max_kv_len,
+    int64_t* out_total_kv_tokens,
+    int64_t* out_packed_total_bytes) noexcept;
+
+BWNVFP4_STEP_EXPORT void bwnvfp4_fused_verify_plan_prepare_i64(
+    const int64_t* prefix_lens,
+    int32_t bs,
+    int32_t verify_width,
+    int32_t eff_window,
+    int32_t* kv_lens_out,
+    int32_t* kv_indptr_out,
+    int32_t* packed_indptr_out,
+    int32_t* out_max_kv_len,
+    int64_t* out_total_kv_tokens,
+    int64_t* out_packed_total_bytes) noexcept;
 
 }  // extern "C"
