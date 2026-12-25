@@ -528,10 +528,10 @@ class DraftRingSnapshotCache:
         cls,
         ring: Optional[DFlashDraftKVRing],
     ) -> Optional["DraftRingSnapshotCache"]:
-        """Instantiate from `BLACKWELL_NVFP4_DRAFT_RING_SNAPSHOTS=1` (default OFF)."""
-        if ring is None or os.environ.get("BLACKWELL_NVFP4_DRAFT_RING_SNAPSHOTS", "0") != "1":
+        """Instantiate from `BLACKWELL_TURBO_DRAFT_RING_SNAPSHOTS=1` (default OFF)."""
+        if ring is None or os.environ.get("BLACKWELL_TURBO_DRAFT_RING_SNAPSHOTS", "0") != "1":
             return None
-        max_snaps = int(os.environ.get("BLACKWELL_NVFP4_DRAFT_RING_MAX_SNAPSHOTS", "256"))
+        max_snaps = int(os.environ.get("BLACKWELL_TURBO_DRAFT_RING_MAX_SNAPSHOTS", "256"))
         return cls(
             max_snapshots=max_snaps,
             bytes_per_snapshot=cls.estimate_snapshot_bytes(ring),

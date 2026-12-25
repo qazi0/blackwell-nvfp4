@@ -7,7 +7,7 @@ export PATH="/opt/sglang/bin:/usr/local/cuda/bin:${PATH}"
 export HF_HUB_DISABLE_PROGRESS_BARS=1
 export TQDM_DISABLE=1
 
-REPO="/root/blackwell-nvfp4"
+REPO="/root/blackwell-turbo"
 MODELS="/root/models"
 OUT="/root/results_5090"
 mkdir -p "$MODELS" "$OUT" /root/.cache/sglang /root/.cache/flashinfer /root/.cache/huggingface
@@ -109,7 +109,7 @@ python3 "${REPO}/benchmarks/bench_hybrid_spec.py" \
   --out "${OUT}/rtx5090_stock_sglang.json"
 stop_server
 
-echo "=== 4. Install blackwell-nvfp4 SM120a Kernels + Hybrid Overlays ==="
+echo "=== 4. Install blackwell-turbo SM120a Kernels + Hybrid Overlays ==="
 bash "${REPO}/scripts/install_overlays.sh" "${REPO}"
 
 echo "=== 5. Layer-0 Real-Weight MLP Microbenchmark on RTX 5090 (170 SMs) ==="
@@ -351,7 +351,7 @@ cat "${OUT}/rtx5090_layer0_microbench.json"
 T4B_ENABLE="${MUSE_TURBO_SM120_W4A8_T4B:-0}"
 T4B_LM_HEAD="${MUSE_TURBO_W4A8_INCLUDE_LM_HEAD:-0}"
 
-echo "=== 6. Arm 2: blackwell-nvfp4 K=16 (muse-speed) on RTX 5090 (T4B=${T4B_ENABLE}) ==="
+echo "=== 6. Arm 2: blackwell-turbo K=16 (muse-speed) on RTX 5090 (T4B=${T4B_ENABLE}) ==="
 stop_server
 SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
 SM120_NVFP4_MLP=1 SM120_NVFP4_MAX_M=64 \
@@ -368,7 +368,7 @@ python3 "${REPO}/benchmarks/bench_hybrid_spec.py" \
   --out "${OUT}/rtx5090_k16.json"
 stop_server
 
-echo "=== 7. Arm 3: blackwell-nvfp4 muse-turbo (V=32 Tree + K=512 Stage-0) on RTX 5090 (T4B=${T4B_ENABLE}) ==="
+echo "=== 7. Arm 3: blackwell-turbo muse-turbo (V=32 Tree + K=512 Stage-0) on RTX 5090 (T4B=${T4B_ENABLE}) ==="
 stop_server
 SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
 SM120_NVFP4_MLP=1 SM120_NVFP4_MAX_M=64 \

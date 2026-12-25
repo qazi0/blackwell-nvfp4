@@ -32,7 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace moe_glue {
 
 constexpr uint32_t kMaxExperts = 512u;
@@ -309,7 +309,7 @@ __global__ __launch_bounds__(256) void sm120_moe_router_topk_quant_stage1_kernel
       *reinterpret_cast<uint32_t*>(out_quant_bytes + h_row_off + col) = packed;
     }
   } else if constexpr (QUANT_MODE == 2) {
-    // Blackwell NVFP4 E2M1 quantization with 128x4 swizzled E4M3 block-16 scales.
+    // Blackwell Turbo E2M1 quantization with 128x4 swizzled E4M3 block-16 scales.
     // nvfp4_scale_inv_ptr follows ModelOpt input_scale_inv (= 1 / input_global_scale).
     const uint32_t num_g16 = H >> 4;
     const uint32_t K_sf_pad = ((num_g16 + 3u) & ~3u);
@@ -1310,4 +1310,4 @@ inline void init_carveouts() {
 }
 
 }  // namespace moe_glue
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

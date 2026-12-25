@@ -1,6 +1,6 @@
 #pragma once
 // Self-contained CUDA runtime, PDL, carveout, and SM-count utilities for
-// blackwell-nvfp4 SM120a kernels. Zero SGLang or TVM-FFI header dependencies.
+// blackwell-turbo SM120a kernels. Zero SGLang or TVM-FFI header dependencies.
 
 #include <atomic>
 #include <cstdint>
@@ -10,7 +10,7 @@
 #include <cuda_runtime.h>
 #include <mutex>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 using bf16_t = __nv_bfloat16;
 using bf16x2_t = __nv_bfloat162;
@@ -132,4 +132,4 @@ inline cudaError_t launch_kernel_pdl(
   return cudaLaunchKernelEx(&config, kernel, args...);
 }
 
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace {
 
 constexpr int64_t kVocabScratchKeys = 262144;  // 2 MB: covers M*S <= 4096 shards
@@ -161,9 +161,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> logit_softcap_topk64_cuda(
 }
 
 }  // namespace
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def("vocab_topk_warmup(int device_index=-1) -> ()");
   m.def(
       "logit_softcap_topk64_out("
@@ -174,11 +174,11 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "Tensor logits, float softcap=0.0, float logit_scale=1.0) -> (Tensor, Tensor, Tensor)");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m) {
-  m.impl("vocab_topk_warmup", &blackwell_nvfp4::vocab_topk_warmup_impl);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CompositeImplicitAutograd, m) {
+  m.impl("vocab_topk_warmup", &blackwell_turbo::vocab_topk_warmup_impl);
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m) {
-  m.impl("logit_softcap_topk64_out", &blackwell_nvfp4::logit_softcap_topk64_out_cuda);
-  m.impl("logit_softcap_topk64", &blackwell_nvfp4::logit_softcap_topk64_cuda);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m) {
+  m.impl("logit_softcap_topk64_out", &blackwell_turbo::logit_softcap_topk64_out_cuda);
+  m.impl("logit_softcap_topk64", &blackwell_turbo::logit_softcap_topk64_cuda);
 }

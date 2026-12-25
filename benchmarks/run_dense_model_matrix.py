@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible Phase 4 Multi-Model Dense NVFP4 Matrix Benchmark Runner.
 
-Proves zero-overlay `pip install blackwell-nvfp4` (`vllm.general_plugins` and
+Proves zero-overlay `pip install blackwell-turbo` (`vllm.general_plugins` and
 `sglang.srt.plugins`) across late-2026 dense NVFP4 checkpoints on Blackwell SM120a
 (RTX PRO 6000 96 GB @ 600 W).
 
@@ -53,7 +53,7 @@ from typing import Any, Dict, List, Optional, Tuple
 DEFAULT_VLLM_IMAGE = "vllm/vllm-openai:muse-glimmer-15-x86_64-cu130"
 DEFAULT_SGLANG_IMAGE = "lmsysorg/sglang:dev-cu13-muse-glimmer-15"
 DEFAULT_SGLANG_FP4_BACKEND = "flashinfer_cutedsl"
-DEFAULT_WHEEL_DIR = "/tmp/blackwell-nvfp4-wheelhouse"
+DEFAULT_WHEEL_DIR = "/tmp/blackwell-turbo-wheelhouse"
 DEFAULT_OUT_DIR = "benchmarks/results/dense_model_matrix"
 DEFAULT_LOG_DIR = "/tmp/dense_matrix_logs"
 DEFAULT_CACHE_DIR = "/tmp/dense_matrix_cache"
@@ -459,20 +459,20 @@ SYSTEMONE_PARITY_CASES: List[Dict[str, Any]] = [
 ]
 
 DISPATCH_PATTERNS = {
-    "vllm_plugin_registered": re.compile(r"\[blackwell-nvfp4\].*Registered vLLM SM120a general plugin"),
-    "sglang_plugin_registered": re.compile(r"\[blackwell-nvfp4\].*Registered SGLang SM120a plugin hooks"),
-    "vllm_w4a4_ready": re.compile(r"\[blackwell-nvfp4\].*BlackwellNvFp4W4A4LinearKernel armed"),
-    "vllm_w4a16_ready": re.compile(r"\[blackwell-nvfp4\].*BlackwellNvFp4W4A16LinearKernel armed"),
-    "sglang_w4a4_ready": re.compile(r"\[blackwell-nvfp4\].*SGLang W4A4 hook armed"),
-    "vllm_w4a4_linear": re.compile(r"\[blackwell-nvfp4\].*Dispatched torch\.ops\.blackwell_nvfp4\.w4a4_linear in vLLM"),
-    "vllm_w4a4_gemm_prequant": re.compile(r"\[blackwell-nvfp4\].*Dispatched torch\.ops\.blackwell_nvfp4\.w4a4_gemm \(prequant\) in vLLM"),
-    "vllm_w4a16_linear": re.compile(r"\[blackwell-nvfp4\].*Dispatched torch\.ops\.blackwell_nvfp4\.w4a16_linear in vLLM"),
-    "vllm_w4a8_linear": re.compile(r"\[blackwell-nvfp4\].*Dispatched torch\.ops\.blackwell_nvfp4\.w4a8_linear in vLLM"),
-    "sglang_w4a4_linear": re.compile(r"\[blackwell-nvfp4\].*Dispatched torch\.ops\.blackwell_nvfp4\.w4a4_linear in SGLang"),
-    "sglang_w4a4_mlp_prenorm": re.compile(r"\[blackwell-nvfp4\].*Dispatched torch\.ops\.blackwell_nvfp4\.w4a4_mlp_prenorm in SGLang"),
-    "sglang_w4a4_mlp_postnorm": re.compile(r"\[blackwell-nvfp4\].*Dispatched torch\.ops\.blackwell_nvfp4\.w4a4_mlp_postnorm in SGLang"),
-    "sglang_w4a16_linear": re.compile(r"\[blackwell-nvfp4\].*Dispatched torch\.ops\.blackwell_nvfp4\.w4a16_linear in SGLang"),
-    "sglang_w4a8_linear": re.compile(r"\[blackwell-nvfp4\].*Dispatched torch\.ops\.blackwell_nvfp4\.w4a8_linear in SGLang"),
+    "vllm_plugin_registered": re.compile(r"\[blackwell-turbo\].*Registered vLLM SM120a general plugin"),
+    "sglang_plugin_registered": re.compile(r"\[blackwell-turbo\].*Registered SGLang SM120a plugin hooks"),
+    "vllm_w4a4_ready": re.compile(r"\[blackwell-turbo\].*BlackwellTurboW4A4LinearKernel armed"),
+    "vllm_w4a16_ready": re.compile(r"\[blackwell-turbo\].*BlackwellTurboW4A16LinearKernel armed"),
+    "sglang_w4a4_ready": re.compile(r"\[blackwell-turbo\].*SGLang W4A4 hook armed"),
+    "vllm_w4a4_linear": re.compile(r"\[blackwell-turbo\].*Dispatched torch\.ops\.blackwell_turbo\.w4a4_linear in vLLM"),
+    "vllm_w4a4_gemm_prequant": re.compile(r"\[blackwell-turbo\].*Dispatched torch\.ops\.blackwell_turbo\.w4a4_gemm \(prequant\) in vLLM"),
+    "vllm_w4a16_linear": re.compile(r"\[blackwell-turbo\].*Dispatched torch\.ops\.blackwell_turbo\.w4a16_linear in vLLM"),
+    "vllm_w4a8_linear": re.compile(r"\[blackwell-turbo\].*Dispatched torch\.ops\.blackwell_turbo\.w4a8_linear in vLLM"),
+    "sglang_w4a4_linear": re.compile(r"\[blackwell-turbo\].*Dispatched torch\.ops\.blackwell_turbo\.w4a4_linear in SGLang"),
+    "sglang_w4a4_mlp_prenorm": re.compile(r"\[blackwell-turbo\].*Dispatched torch\.ops\.blackwell_turbo\.w4a4_mlp_prenorm in SGLang"),
+    "sglang_w4a4_mlp_postnorm": re.compile(r"\[blackwell-turbo\].*Dispatched torch\.ops\.blackwell_turbo\.w4a4_mlp_postnorm in SGLang"),
+    "sglang_w4a16_linear": re.compile(r"\[blackwell-turbo\].*Dispatched torch\.ops\.blackwell_turbo\.w4a16_linear in SGLang"),
+    "sglang_w4a8_linear": re.compile(r"\[blackwell-turbo\].*Dispatched torch\.ops\.blackwell_turbo\.w4a8_linear in SGLang"),
 }
 
 RUNTIME_OP_KEYS = (
@@ -1219,7 +1219,7 @@ def benchmark_systemone_model(
     on_post_warmup: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
     # Warmup uses >96 tokens (M > 64) so it warms attention/FP8 caches WITHOUT firing
-    # M <= 64 blackwell_nvfp4 dispatch logs during warmup.
+    # M <= 64 blackwell_turbo dispatch logs during warmup.
     long_warm_state = " ".join(
         f"telemetry_line_{i}: node_alpha queue_depth=12 latency_ms=42 status=nominal"
         for i in range(16)
@@ -1375,9 +1375,9 @@ def benchmark_systemone_model(
 
 
 def find_latest_wheel(wheel_dir: str) -> str:
-    wheels = sorted(glob.glob(os.path.join(wheel_dir, "blackwell_nvfp4-*.whl")))
+    wheels = sorted(glob.glob(os.path.join(wheel_dir, "blackwell_turbo-*.whl")))
     if not wheels:
-        raise FileNotFoundError(f"No blackwell_nvfp4-*.whl found in {wheel_dir}")
+        raise FileNotFoundError(f"No blackwell_turbo-*.whl found in {wheel_dir}")
     return wheels[-1]
 
 
@@ -1400,7 +1400,7 @@ def build_docker_command(
 
     image = vllm_image if engine == "vllm" else sglang_image
     env_map: Dict[str, str] = {
-        "BLACKWELL_NVFP4_ENABLE": "1" if mode == "plugin" else "0",
+        "BLACKWELL_TURBO_ENABLE": "1" if mode == "plugin" else "0",
     }
     if engine == "vllm":
         # Required so POST /reset_prefix_cache is active and strictly verifiable.
@@ -1444,7 +1444,7 @@ def build_docker_command(
     if mode == "plugin":
         shell_cmd = (
             "pip install --quiet --root-user-action=ignore --no-deps --force-reinstall "
-            "/whl/blackwell_nvfp4-*.whl && exec " + inner_cmd_str
+            "/whl/blackwell_turbo-*.whl && exec " + inner_cmd_str
         )
     else:
         shell_cmd = "exec " + inner_cmd_str
@@ -1556,7 +1556,7 @@ def parse_dispatch_proof(
     and rejected (`dispatched=False`).
     """
     all_matched = _match_patterns(full_log)
-    bw_lines = [line.strip() for line in full_log.splitlines() if "[blackwell-nvfp4]" in line]
+    bw_lines = [line.strip() for line in full_log.splitlines() if "[blackwell-turbo]" in line]
 
     if ready_offset is not None and post_warmup_offset is not None:
         startup_slice = full_log[:ready_offset]
@@ -1653,13 +1653,13 @@ def compute_comparison(
     s_dp = stock_data.get("dispatch_proof") or {}
     p_dp = plugin_data.get("dispatch_proof") or {}
     if s_dp.get("plugin_registered") or s_dp.get("dispatched"):
-        errors.append("stock baseline contaminated by blackwell-nvfp4 plugin")
+        errors.append("stock baseline contaminated by blackwell-turbo plugin")
     if not p_dp.get("plugin_registered"):
-        errors.append("plugin failed to register [blackwell-nvfp4] entry point")
+        errors.append("plugin failed to register [blackwell-turbo] entry point")
     if p_dp.get("warmup_only_dispatched"):
         errors.append("plugin dispatch detected ONLY in warmup window (rejected)")
     if not p_dp.get("dispatched"):
-        errors.append("plugin_dispatched=False (no blackwell_nvfp4 op dispatched in measured window or CUDA graph)")
+        errors.append("plugin_dispatched=False (no blackwell_turbo op dispatched in measured window or CUDA graph)")
 
     # 3. Throughput cell paired invariants.
     stock_by_c = {int(cell["c"]): cell for cell in stock_data.get("throughput", [])}
@@ -2212,7 +2212,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--modes", default="stock,plugin", help="Comma-separated modes from stock,plugin.")
     ap.add_argument("--gpu", type=int, default=0, help="Target GPU index (strictly checks 0 MiB idle).")
     ap.add_argument("--port", type=int, default=8100, help="Host localhost port for ephemeral server.")
-    ap.add_argument("--wheel-dir", default=DEFAULT_WHEEL_DIR, help="Directory holding blackwell_nvfp4-*.whl.")
+    ap.add_argument("--wheel-dir", default=DEFAULT_WHEEL_DIR, help="Directory holding blackwell_turbo-*.whl.")
     ap.add_argument("--out-dir", default=DEFAULT_OUT_DIR, help="Output directory for JSON receipts.")
     ap.add_argument("--log-dir", default=DEFAULT_LOG_DIR, help="Directory for full server logs.")
     ap.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Persistent kernel cache dir.")

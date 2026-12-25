@@ -36,7 +36,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CSRC_DIR = REPO_ROOT / "csrc"
-OPS_DIR = REPO_ROOT / "python" / "blackwell_nvfp4" / "ops"
+OPS_DIR = REPO_ROOT / "python" / "blackwell_turbo" / "ops"
 
 
 def _load_module_direct(path: Path, name: str) -> types.ModuleType:
@@ -57,8 +57,8 @@ def _load_ops_module(filename: str, pkg_module: str, direct_name: str) -> types.
     return importlib.import_module(pkg_module)
 
 
-COND_MOD = _load_ops_module("cond_graph.py", "blackwell_nvfp4.ops.cond_graph", "_test_cond_graph_mod")
-STEP_MOD = _load_ops_module("step_controller.py", "blackwell_nvfp4.ops.step_controller", "_test_step_controller_mod")
+COND_MOD = _load_ops_module("cond_graph.py", "blackwell_turbo.ops.cond_graph", "_test_cond_graph_mod")
+STEP_MOD = _load_ops_module("step_controller.py", "blackwell_turbo.ops.step_controller", "_test_step_controller_mod")
 
 
 @pytest.fixture(scope="module")
@@ -267,7 +267,7 @@ def test_step_controller_and_cond_graph_real_torch_wrappers() -> None:
     caps = COND_MOD.cond_graph_capabilities()
     has_native_caps = (
         torch.cuda.is_available()
-        and getattr(getattr(torch.ops, "blackwell_nvfp4", None), "cond_graph_capabilities", None)
+        and getattr(getattr(torch.ops, "blackwell_turbo", None), "cond_graph_capabilities", None)
         is not None
     )
     if has_native_caps:
@@ -473,7 +473,7 @@ def test_cond_while_runner_eos_page_boundary_and_switch_transitions() -> None:
             cond_while_poll_ring=_fake_poll_ring,
             cond_while_destroy=lambda eid: None,
         )
-        COND_MOD.torch.ops = types.SimpleNamespace(blackwell_nvfp4=fake_ns)  # type: ignore[assignment]
+        COND_MOD.torch.ops = types.SimpleNamespace(blackwell_turbo=fake_ns)  # type: ignore[assignment]
         try:
             native_cb: List[object] = []
             b_native = runner_native_sim.decode_round(on_round_committed=native_cb.append)
@@ -572,7 +572,7 @@ def test_cond_while_runner_null_stream_and_explicit_stream_capture_ux() -> None:
     fake_torch = types.SimpleNamespace(
         device=lambda kind, idx=0: f"{kind}:{idx}",
         cuda=fake_cuda,
-        ops=types.SimpleNamespace(blackwell_nvfp4=fake_ns),
+        ops=types.SimpleNamespace(blackwell_turbo=fake_ns),
     )
 
     orig_torch = COND_MOD.torch
@@ -759,7 +759,7 @@ def test_cuda13_cond_graph_and_step_controller_contracts() -> None:
         "__threadfence_system()",
         "launch_gen",
         "CUDART_VERSION >= 13000",
-        "TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m)",
+        "TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m)",
         "cond_while_create",
         "cond_while_record_step_control",
         "cond_while_poll_ring",
@@ -789,7 +789,7 @@ def test_cuda13_cond_graph_and_step_controller_contracts() -> None:
 
     step_cpp = step_path.read_text(encoding="utf-8")
     for token in (
-        "TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m)",
+        "TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m)",
         "fused_spec_step_prepare_out",
         "fused_spec_step_prepare",
         "fused_verify_plan_prepare_out",
@@ -1124,10 +1124,10 @@ def test_fast_draft_lmhead_routing_and_softcap_topk64_contract(monkeypatch) -> N
         w4a16_gemm=lambda *a, **kw: None,
         logit_softcap_topk64_out=_fake_topk64_out,
     )
-    monkeypatch.setattr(torch.ops, "blackwell_nvfp4", fake_ns, raising=False)
-    monkeypatch.setenv("BLACKWELL_NVFP4_FAST_DRAFT_LMHEAD", "1")
-    monkeypatch.setenv("BLACKWELL_NVFP4_DRAFT_LMHEAD_BACKEND", "auto")
-    monkeypatch.setenv("BLACKWELL_NVFP4_DRAFT_LMHEAD_CUBLASLT_MIN_M", "33")
+    monkeypatch.setattr(torch.ops, "blackwell_turbo", fake_ns, raising=False)
+    monkeypatch.setenv("BLACKWELL_TURBO_FAST_DRAFT_LMHEAD", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_DRAFT_LMHEAD_BACKEND", "auto")
+    monkeypatch.setenv("BLACKWELL_TURBO_DRAFT_LMHEAD_CUBLASLT_MIN_M", "33")
 
     lm_head = types.SimpleNamespace(
         bias=None,
@@ -1182,7 +1182,7 @@ def test_fast_draft_lmhead_routing_and_softcap_topk64_contract(monkeypatch) -> N
     assert calls == ["cublaslt:M=112:min_m=1"]
 
     # Case 3: disable env var cleanly returns None for compute_candidates fallback.
-    monkeypatch.setenv("BLACKWELL_NVFP4_FAST_DRAFT_LMHEAD", "0")
+    monkeypatch.setenv("BLACKWELL_TURBO_FAST_DRAFT_LMHEAD", "0")
     assert fn(draft_model, h15, top_k=16) is None
 
 
@@ -1207,7 +1207,7 @@ def test_overlay_wiring_and_zero_em_dash_hygiene_all_owned() -> None:
         "_fast_draft_lm_head_logits",
         "_fast_draft_candidates_topk64",
         "_enable_draft_t4c_small_m",
-        "BLACKWELL_NVFP4_DRAFT_DOWN_T4C",
+        "BLACKWELL_TURBO_DRAFT_DOWN_T4C",
         "_prewarm_fast_draft_kernels",
         "_init_fused_kv_fast_nvfp4",
         "_project_target_hidden_fast",
@@ -1294,8 +1294,8 @@ def test_iter3_draft_down_t4c_gated_and_fc_enabled(monkeypatch: pytest.MonkeyPat
         )
 
     monkeypatch.setenv("MUSE_TURBO_SM120_W4A16_T4C", "1")
-    monkeypatch.setenv("BLACKWELL_NVFP4_DRAFT_T4C_SMALL_M", "1")
-    monkeypatch.delenv("BLACKWELL_NVFP4_DRAFT_DOWN_T4C", raising=False)
+    monkeypatch.setenv("BLACKWELL_TURBO_DRAFT_T4C_SMALL_M", "1")
+    monkeypatch.delenv("BLACKWELL_TURBO_DRAFT_DOWN_T4C", raising=False)
 
     downs = [_make_linear(6656, 16384) for _ in range(5)]
     fc = _make_linear(6656, 33280)
@@ -1310,7 +1310,7 @@ def test_iter3_draft_down_t4c_gated_and_fc_enabled(monkeypatch: pytest.MonkeyPat
     for dp in downs:
         assert not hasattr(dp, "_t4c_range")
 
-    monkeypatch.setenv("BLACKWELL_NVFP4_DRAFT_DOWN_T4C", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_DRAFT_DOWN_T4C", "1")
     enable_fn(worker)
     for dp in downs:
         assert getattr(dp, "_t4c_range", None) == (1, 64)
@@ -1897,7 +1897,7 @@ def test_zero_em_dash_hygiene_wave2a() -> None:
 
 def test_verify_plan_overflow_and_cascade_width_guards() -> None:
     """Verify int32 overflow guards in verify_plan_prepare and width guards in cascade attn."""
-    from blackwell_nvfp4.ops import step_controller as sc
+    from blackwell_turbo.ops import step_controller as sc
 
     i32_max = 0x7FFFFFFF
     with pytest.raises(ValueError, match="overflows int32"):
@@ -1912,7 +1912,7 @@ def test_verify_plan_overflow_and_cascade_width_guards() -> None:
         sc.fused_verify_plan_prepare_ref_py([1 << 29], 1, 64, -1, need_packed_indptr=True)
 
     torch_mod = pytest.importorskip("torch")
-    from blackwell_nvfp4.ops import nvfp4_attn as attn_ops
+    from blackwell_turbo.ops import nvfp4_attn as attn_ops
 
     if sc.has_native_verify_plan_controller():
         kv_lens = torch_mod.zeros((2,), dtype=torch_mod.int32)

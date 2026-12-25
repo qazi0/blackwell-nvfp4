@@ -8,10 +8,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import blackwell_nvfp4
+import blackwell_turbo
 
 pytestmark = pytest.mark.skipif(
-    not (blackwell_nvfp4.has_cuda_kernels() and blackwell_nvfp4.is_sm120_device()),
+    not (blackwell_turbo.has_cuda_kernels() and blackwell_turbo.is_sm120_device()),
     reason="Requires SM120a Blackwell GPU with CUDA kernels built",
 )
 
@@ -53,7 +53,7 @@ def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
 @pytest.mark.parametrize("n,k,m", [(1024, 1024, 1), (4096, 2048, 16), (6656, 4096, 32)])
 def test_w4a16_exact_bf16_and_generalized_postnorm_parity(n: int, k: int, m: int):
     dev = torch.device("cuda")
-    blackwell_nvfp4.warmup(dev, include_w4a4=False, include_w4a8=False, include_w4a16=True)
+    blackwell_turbo.warmup(dev, include_w4a4=False, include_w4a8=False, include_w4a16=True)
 
     torch.manual_seed(42)
     x = torch.randn((m, k), dtype=torch.bfloat16, device=dev) * 0.25
@@ -64,7 +64,7 @@ def test_w4a16_exact_bf16_and_generalized_postnorm_parity(n: int, k: int, m: int
 
     w_ref = _dequant_nvfp4_rowmajor(w_fp4, w_sf, wgs)
     y_ref = (x.float() @ w_ref.t()).to(torch.bfloat16)
-    y_got = blackwell_nvfp4.w4a16_linear(x, w_fp4, w_sf, wgs)
+    y_got = blackwell_turbo.w4a16_linear(x, w_fp4, w_sf, wgs)
     assert _cosine(y_got, y_ref) > 0.9999
 
     norm_w = torch.randn((n,), dtype=torch.bfloat16, device=dev) * 0.5 + 1.0
@@ -72,14 +72,14 @@ def test_w4a16_exact_bf16_and_generalized_postnorm_parity(n: int, k: int, m: int
     eps = 1e-5
     rms = torch.rsqrt(y_ref.float().pow(2).mean(dim=-1, keepdim=True) + eps)
     pn_ref = residual + (y_ref.float() * rms * norm_w.float()).to(torch.bfloat16)
-    pn_got = blackwell_nvfp4.w4a16_linear_postnorm_res(x, w_fp4, w_sf, wgs, norm_w, residual, eps)
+    pn_got = blackwell_turbo.w4a16_linear_postnorm_res(x, w_fp4, w_sf, wgs, norm_w, residual, eps)
     assert _cosine(pn_got, pn_ref) > 0.9999
 
 
 @pytest.mark.parametrize("m", [48, 64, 128])
 def test_w4a8_default_and_mxf8_parity(m: int):
     dev = torch.device("cuda")
-    blackwell_nvfp4.warmup(dev, include_w4a4=False, include_w4a8=True, include_w4a16=False)
+    blackwell_turbo.warmup(dev, include_w4a4=False, include_w4a8=True, include_w4a16=False)
 
     torch.manual_seed(7)
     n, k = 1024, 1024
@@ -92,8 +92,8 @@ def test_w4a8_default_and_mxf8_parity(m: int):
     w_ref = _dequant_nvfp4_rowmajor(w_fp4, w_sf, wgs)
     y_ref = (x.float() @ w_ref.t()).to(torch.bfloat16)
 
-    y_f8 = blackwell_nvfp4.w4a8_linear(x, w_fp4, w_sf, wgs, use_mxf8=False)
-    y_mxf8 = blackwell_nvfp4.w4a8_linear(x, w_fp4, w_sf, wgs, use_mxf8=True)
+    y_f8 = blackwell_turbo.w4a8_linear(x, w_fp4, w_sf, wgs, use_mxf8=False)
+    y_mxf8 = blackwell_turbo.w4a8_linear(x, w_fp4, w_sf, wgs, use_mxf8=True)
     assert _cosine(y_f8, y_ref) > 0.998
     assert _cosine(y_mxf8, y_ref) > 0.998
     # Unit-scale mxf8f6f4 and plain f8f6f4 share identical E4M3 operands & RZ FP32 accum.
@@ -103,7 +103,7 @@ def test_w4a8_default_and_mxf8_parity(m: int):
 @pytest.mark.parametrize("m", [16, 65, 96, 128])
 def test_w4a4_linear_and_mlp_parity(m: int):
     dev = torch.device("cuda")
-    blackwell_nvfp4.warmup(dev, include_w4a4=True, include_w4a8=False, include_w4a16=False)
+    blackwell_turbo.warmup(dev, include_w4a4=True, include_w4a8=False, include_w4a16=False)
 
     torch.manual_seed(11 + m)
     h, i_dim = 512, 1024
@@ -117,7 +117,7 @@ def test_w4a4_linear_and_mlp_parity(m: int):
 
     w_ref = _dequant_nvfp4_rowmajor(w_fp4, w_sf_raw, alpha * in_scale_inv)
     y_ref = (x.float() @ w_ref.t()).to(torch.bfloat16)
-    y_got = blackwell_nvfp4.w4a4_linear(x, w_fp4, w_sf_swz, alpha, in_scale_inv)
+    y_got = blackwell_turbo.w4a4_linear(x, w_fp4, w_sf_swz, alpha, in_scale_inv)
     assert _cosine(y_got, y_ref) > 0.985
 
     # Fused pre-norm W4A4 MLP (with and without residual)
@@ -152,13 +152,13 @@ def test_w4a4_linear_and_mlp_parity(m: int):
     mid_ref = F.silu(gu_ref[:, :i_dim]) * gu_ref[:, i_dim:]
     mlp_ref = (mid_ref @ dn_w_ref.t()).to(torch.bfloat16)
 
-    mlp_got = blackwell_nvfp4.w4a4_mlp_prenorm(
+    mlp_got = blackwell_turbo.w4a4_mlp_prenorm(
         x, gu_w, gu_sf_swz, gu_alpha, gu_in_scale_inv, dn_w, dn_sf_swz, dn_alpha, dn_in_scale_inv
     )
     assert _cosine(mlp_got, mlp_ref) > 0.97
 
     residual = torch.randn((m, h), dtype=torch.bfloat16, device=dev) * 0.25
-    mlp_res_got = blackwell_nvfp4.w4a4_mlp_prenorm(
+    mlp_res_got = blackwell_turbo.w4a4_mlp_prenorm(
         x,
         gu_w,
         gu_sf_swz,
@@ -188,7 +188,7 @@ def test_w4a4_linear_and_mlp_parity(m: int):
     )
     post_ref = (x.float() + dn_norm_ref).to(torch.bfloat16)
 
-    post_got = blackwell_nvfp4.w4a4_mlp_postnorm(
+    post_got = blackwell_turbo.w4a4_mlp_postnorm(
         x,
         pre_norm_w,
         pre_eps,
@@ -209,7 +209,7 @@ def test_w4a4_linear_and_mlp_parity(m: int):
 def test_dflash_tree_extractor_invariants():
     dev = torch.device("cuda")
     bs, gamma, topk, V = 2, 15, 16, 32
-    builder = blackwell_nvfp4.ops.DFlashTreeBuilder(max_bs=bs, verify_width=V, device=dev)
+    builder = blackwell_turbo.ops.DFlashTreeBuilder(max_bs=bs, verify_width=V, device=dev)
 
     torch.manual_seed(99)
     anchor_ids = torch.tensor([100, 200], dtype=torch.int64, device=dev)

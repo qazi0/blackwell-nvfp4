@@ -1,9 +1,9 @@
 """Parity, regression, and latency tests for the bare-metal C++20 Stage-0 suffix matcher.
 
 Runs standalone with Python stdlib (`python3 tests/test_suffix_matcher.py`) or pytest.
-If `BLACKWELL_NVFP4_SUFFIX_LIB` is not set, automatically compiles
+If `BLACKWELL_TURBO_SUFFIX_LIB` is not set, automatically compiles
 `csrc/cpu/suffix_matcher.cpp` into a temporary directory with `c++ -O3 -std=c++20`
-and cleans it up on exit. If `torch` and `torch.ops.blackwell_nvfp4` are installed,
+and cleans it up on exit. If `torch` and `torch.ops.blackwell_turbo` are installed,
 also validates the PyTorch custom op backend.
 """
 
@@ -40,8 +40,8 @@ def _load_module(name: str, path: Path):
 
 _OVERLAY_SUFFIX_PATH = OVERLAY_DIR / "muse_suffix_lookup.py"
 _HAS_ENV_SUFFIX_LIB = bool(
-    os.environ.get("BLACKWELL_NVFP4_SUFFIX_LIB")
-    and Path(os.environ["BLACKWELL_NVFP4_SUFFIX_LIB"]).is_file()
+    os.environ.get("BLACKWELL_TURBO_SUFFIX_LIB")
+    and Path(os.environ["BLACKWELL_TURBO_SUFFIX_LIB"]).is_file()
 )
 if not _OVERLAY_SUFFIX_PATH.is_file() or (not CPP_SRC.is_file() and not _HAS_ENV_SUFFIX_LIB):
     try:
@@ -75,7 +75,7 @@ def get_compiled_lib_path() -> str:
     global _TEMP_BUILD_DIR, _COMPILED_LIB_PATH
     if _COMPILED_LIB_PATH is not None:
         return _COMPILED_LIB_PATH
-    env_lib = os.environ.get("BLACKWELL_NVFP4_SUFFIX_LIB")
+    env_lib = os.environ.get("BLACKWELL_TURBO_SUFFIX_LIB")
     if env_lib and Path(env_lib).is_file():
         _COMPILED_LIB_PATH = env_lib
         return _COMPILED_LIB_PATH
@@ -622,9 +622,9 @@ class TestSuffixMatcherParityAndCorrectness(unittest.TestCase):
         self.assertIn("custom_mask=None", runner_src)
 
         # 4) Verify automatic fallback to pure Python when unbuilt (zero crash)
-        old_env = os.environ.get("BLACKWELL_NVFP4_SUFFIX_LIB")
+        old_env = os.environ.get("BLACKWELL_TURBO_SUFFIX_LIB")
         try:
-            os.environ["BLACKWELL_NVFP4_SUFFIX_LIB"] = "/nonexistent/libsuffix_matcher.so"
+            os.environ["BLACKWELL_TURBO_SUFFIX_LIB"] = "/nonexistent/libsuffix_matcher.so"
             fallback_store = MuseSuffixLookup(backend="auto", lib_path="/nonexistent/none.so")
             try:
                 self.assertIn(fallback_store.backend_name, ("torch", "python"))
@@ -635,14 +635,14 @@ class TestSuffixMatcherParityAndCorrectness(unittest.TestCase):
                 fallback_store.close()
         finally:
             if old_env is None:
-                os.environ.pop("BLACKWELL_NVFP4_SUFFIX_LIB", None)
+                os.environ.pop("BLACKWELL_TURBO_SUFFIX_LIB", None)
             else:
-                os.environ["BLACKWELL_NVFP4_SUFFIX_LIB"] = old_env
+                os.environ["BLACKWELL_TURBO_SUFFIX_LIB"] = old_env
 
     def test_optional_torch_ops_backend_if_available(self) -> None:
         torch_mod = muse_suffix_lookup._try_get_torch_ops()
         if torch_mod is None:
-            self.skipTest("torch.ops.blackwell_nvfp4 is not installed in this Python env")
+            self.skipTest("torch.ops.blackwell_turbo is not installed in this Python env")
         py = MuseSuffixLookup(backend="python")
         to = MuseSuffixLookup(backend="torch")
         try:
@@ -654,7 +654,7 @@ class TestSuffixMatcherParityAndCorrectness(unittest.TestCase):
                 to.match("t0", max_draft=8, min_match=3),
                 py.match("t0", max_draft=8, min_match=3),
             )
-            # Zero-copy tensor fast path parity via torch.ops.blackwell_nvfp4
+            # Zero-copy tensor fast path parity via torch.ops.blackwell_turbo
             prev_toks = torch_mod.tensor([[1003, 1004, 0, 0]], dtype=torch_mod.int64)
             prev_lens = torch_mod.tensor([2], dtype=torch_mod.int32)
             prev_modes = torch_mod.tensor([MODE_STAGE0_LINEAR], dtype=torch_mod.int32)
@@ -1229,8 +1229,8 @@ class TestSuffixMatcherParityAndCorrectness(unittest.TestCase):
         pkg_py = REPO_ROOT / "python"
         if str(pkg_py) not in sys.path:
             sys.path.insert(0, str(pkg_py))
-        from blackwell_nvfp4.ops.suffix import SuffixMatcher
-        from blackwell_nvfp4.ops.suffix_shadow import AsyncShadowSeeder
+        from blackwell_turbo.ops.suffix import SuffixMatcher
+        from blackwell_turbo.ops.suffix_shadow import AsyncShadowSeeder
 
         def _pack(views: List[List[int]]) -> List[int]:
             out: List[int] = []
@@ -1412,7 +1412,7 @@ class TestSuffixMatcherParityAndCorrectness(unittest.TestCase):
         pkg_py = REPO_ROOT / "python"
         if str(pkg_py) not in sys.path:
             sys.path.insert(0, str(pkg_py))
-        from blackwell_nvfp4.ops.suffix import SuffixMatcher
+        from blackwell_turbo.ops.suffix import SuffixMatcher
 
         matcher = SuffixMatcher(max_requests=32, max_prompt_tokens=4096, use_native=False)
         try:
@@ -1461,7 +1461,7 @@ class TestSuffixMatcherParityAndCorrectness(unittest.TestCase):
                 self.assertEqual(cont[:2], expected_prefix)
 
             # Verify match_batch and sync_and_match_batch never coerce int 0 -> -1.
-            import blackwell_nvfp4.ops.suffix as suffix_mod
+            import blackwell_turbo.ops.suffix as suffix_mod
 
             suffix_src = Path(suffix_mod.__file__).read_text(encoding="utf-8")
             self.assertNotIn("or -1", suffix_src)
@@ -1581,11 +1581,11 @@ class TestSuffixMatcherParityAndCorrectness(unittest.TestCase):
         pkg_py = REPO_ROOT / "python"
         if str(pkg_py) not in sys.path:
             sys.path.insert(0, str(pkg_py))
-        from blackwell_nvfp4.integrations.sglang.suffix_hooks import (
+        from blackwell_turbo.integrations.sglang.suffix_hooks import (
             _SglangSuffixLifecycleTracker,
         )
-        from blackwell_nvfp4.ops.suffix import SuffixMatcher
-        from blackwell_nvfp4.ops.suffix_shadow import AsyncShadowSeeder
+        from blackwell_turbo.ops.suffix import SuffixMatcher
+        from blackwell_turbo.ops.suffix_shadow import AsyncShadowSeeder
 
         class _QuickProfile:
             def build_shadow_views(self, prompt_ids: Sequence[int], *, max_prompt_tokens: int = 262144):
@@ -1672,11 +1672,11 @@ class TestSuffixMatcherParityAndCorrectness(unittest.TestCase):
         pkg_py = REPO_ROOT / "python"
         if str(pkg_py) not in sys.path:
             sys.path.insert(0, str(pkg_py))
-        from blackwell_nvfp4.integrations.vllm.suffix_proposer import (
+        from blackwell_turbo.integrations.vllm.suffix_proposer import (
             _VllmShadowQueue,
             _resolve_effective_draft_cap,
         )
-        from blackwell_nvfp4.ops.suffix_shadow import AsyncShadowSeeder
+        from blackwell_turbo.ops.suffix_shadow import AsyncShadowSeeder
 
         # --- Part A: Slot reuse during blocked tokenization ---
         entered_a = threading.Event()
@@ -1751,7 +1751,7 @@ class TestSuffixMatcherParityAndCorrectness(unittest.TestCase):
         self.assertEqual(_resolve_effective_draft_cap(31, 16, drafts_width=12), 12)
         self.assertEqual(_resolve_effective_draft_cap(31, -4), 0)
 
-        import blackwell_nvfp4.integrations.vllm.suffix_proposer as suffix_proposer_mod
+        import blackwell_turbo.integrations.vllm.suffix_proposer as suffix_proposer_mod
 
         prop_src = Path(suffix_proposer_mod.__file__).read_text(encoding="utf-8")
         self.assertIn("eff_cap = tl.minimum(tl.maximum(zero64 + max_draft_len, zero64), k64)", prop_src)
@@ -1772,11 +1772,11 @@ class TestSuffixMatcherParityAndCorrectness(unittest.TestCase):
         pkg_py = REPO_ROOT / "python"
         if str(pkg_py) not in sys.path:
             sys.path.insert(0, str(pkg_py))
-        from blackwell_nvfp4.integrations.sglang.suffix_hooks import (
+        from blackwell_turbo.integrations.sglang.suffix_hooks import (
             _SglangSuffixLifecycleTracker,
         )
-        from blackwell_nvfp4.ops.suffix import SuffixMatcher
-        from blackwell_nvfp4.ops.suffix_shadow import AsyncShadowSeeder
+        from blackwell_turbo.ops.suffix import SuffixMatcher
+        from blackwell_turbo.ops.suffix_shadow import AsyncShadowSeeder
 
         class _FakeReq:
             def __init__(self, rid, prompt: List[int], is_finished: bool = False):

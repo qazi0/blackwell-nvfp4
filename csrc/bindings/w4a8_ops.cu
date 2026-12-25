@@ -8,7 +8,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/library.h>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 void init_w4a8_carveouts() {
   w4a8::init_carveouts();
@@ -122,9 +122,9 @@ void w4a8_gemm_1x128_cuda(
 }
 
 }  // namespace
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m) {
-  m.impl("quant_bf16_to_fp8_1x128", &blackwell_nvfp4::quant_bf16_to_fp8_1x128_cuda);
-  m.impl("w4a8_gemm_1x128", &blackwell_nvfp4::w4a8_gemm_1x128_cuda);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m) {
+  m.impl("quant_bf16_to_fp8_1x128", &blackwell_turbo::quant_bf16_to_fp8_1x128_cuda);
+  m.impl("w4a8_gemm_1x128", &blackwell_turbo::w4a8_gemm_1x128_cuda);
 }

@@ -9,7 +9,7 @@
 // - Hard anchor_token_id self-alignment check (-1 disables check).
 // - Exact streak and cooldown state machine matching muse_suffix_lookup.py.
 // - Clean standalone C++20 compilation (zero PyTorch dependency unless
-//   BLACKWELL_NVFP4_WITH_TORCH is defined) plus C-ABI exports for ctypes.
+//   BLACKWELL_TURBO_WITH_TORCH is defined) plus C-ABI exports for ctypes.
 
 #pragma once
 
@@ -27,7 +27,7 @@
 #define BWNVFP4_EXPORT __attribute__((visibility("default")))
 #endif
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 inline constexpr int32_t kSuffixTokenBits = 21;
 inline constexpr uint64_t kSuffixTokenMask = (uint64_t{1} << kSuffixTokenBits) - 1u;
@@ -49,7 +49,7 @@ inline constexpr int32_t kSuffixCursorMinActivateSpan = 16;
 inline constexpr int32_t kSuffixCursorMaxMisses = 2;
 inline constexpr int32_t kSuffixCursorMaxDrift = 128;
 
-// Mode IDs matching the locked torch.ops.blackwell_nvfp4 contract.
+// Mode IDs matching the locked torch.ops.blackwell_turbo contract.
 inline constexpr int32_t kSuffixModeNone = 0;
 inline constexpr int32_t kSuffixModeStage0Linear = 1;
 inline constexpr int32_t kSuffixModeTierBGraft = 2;
@@ -454,7 +454,7 @@ int64_t suffix_store_create_impl(int64_t max_requests, int64_t max_prompt_tokens
 void suffix_store_destroy_impl(int64_t store_id);
 std::shared_ptr<SuffixMatcherEngine> suffix_store_get(int64_t store_id);
 
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
 // Lightweight C-ABI for ctypes loading and standalone native testing.
 extern "C" {

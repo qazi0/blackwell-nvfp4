@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 void init_w4a4_carveouts() {
   w4a4::init_carveouts();
@@ -611,9 +611,9 @@ const T4ACppScratch& get_t4a_cpp_scratch(int dev_idx, cudaStream_t stream) {
       (cap_status != cudaStreamCaptureStatusNone);
   TORCH_CHECK(
       !capturing,
-      "blackwell_nvfp4 C++ composite W4A4 scratch pool was not pre-allocated for this CUDA "
+      "blackwell_turbo C++ composite W4A4 scratch pool was not pre-allocated for this CUDA "
       "stream before graph capture. Call "
-      "torch.ops.blackwell_nvfp4.w4a4_warmup_cpp_scratch(device_index) on the capture stream "
+      "torch.ops.blackwell_turbo.w4a4_warmup_cpp_scratch(device_index) on the capture stream "
       "outside capture first.");
 
   auto inserted = gmap.emplace(key, allocate_t4a_cpp_scratch(dev_idx));
@@ -660,8 +660,8 @@ DynAmaxScratch get_dyn_amax_scratch(int dev_idx, cudaStream_t stream) {
       (cap_status != cudaStreamCaptureStatusNone);
   TORCH_CHECK(
       !capturing,
-      "blackwell_nvfp4 dynamic-AMAX quant scratch was not pre-allocated for this CUDA stream "
-      "before graph capture. Call torch.ops.blackwell_nvfp4.w4a4_warmup_cpp_scratch(device_index) "
+      "blackwell_turbo dynamic-AMAX quant scratch was not pre-allocated for this CUDA stream "
+      "before graph capture. Call torch.ops.blackwell_turbo.w4a4_warmup_cpp_scratch(device_index) "
       "or run one eager bf16_to_fp4_dynamic_quant call on the capture stream outside capture first.");
 
   const c10::cuda::CUDAGuard device_guard(dev_idx);
@@ -1104,9 +1104,9 @@ at::Tensor w4a4_mlp_prenorm_fused_c_cuda(
 }
 
 }  // namespace
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def(
       "bf16_to_fp4_dynamic_quant("
       "Tensor x, Tensor w_global_scale, "
@@ -1152,27 +1152,27 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "Tensor? residual=None) -> Tensor");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m) {
-  m.impl("w4a4_warmup_cpp_scratch", &blackwell_nvfp4::w4a4_warmup_cpp_scratch_impl);
-  m.impl("w4a4_is_cpp_scratch_warmed", &blackwell_nvfp4::w4a4_is_cpp_scratch_warmed_impl);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CompositeImplicitAutograd, m) {
+  m.impl("w4a4_warmup_cpp_scratch", &blackwell_turbo::w4a4_warmup_cpp_scratch_impl);
+  m.impl("w4a4_is_cpp_scratch_warmed", &blackwell_turbo::w4a4_is_cpp_scratch_warmed_impl);
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m) {
-  m.impl("fused_rmsnorm_fp4_quant", &blackwell_nvfp4::fused_rmsnorm_fp4_quant_cuda);
-  m.impl("bf16_to_fp4_quant", &blackwell_nvfp4::bf16_to_fp4_quant_cuda);
-  m.impl("bf16_to_fp4_dynamic_quant", &blackwell_nvfp4::bf16_to_fp4_dynamic_quant_cuda);
-  m.impl("fused_gate_up_swiglu_fp4", &blackwell_nvfp4::fused_gate_up_swiglu_fp4_cuda);
-  m.impl("w4a4_gemm", &blackwell_nvfp4::w4a4_gemm_cuda);
-  m.impl("w4a4_gemm_res", &blackwell_nvfp4::w4a4_gemm_res_cuda);
-  m.impl("w4a4_gemm_postnorm_res", &blackwell_nvfp4::w4a4_gemm_postnorm_res_cuda);
-  m.impl("fused_add_rmsnorm_fp4_quant", &blackwell_nvfp4::fused_add_rmsnorm_fp4_quant_cuda);
-  m.impl("w4a4_gemm_postnorm_res_next_prenorm", &blackwell_nvfp4::w4a4_gemm_postnorm_res_next_prenorm_cuda);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m) {
+  m.impl("fused_rmsnorm_fp4_quant", &blackwell_turbo::fused_rmsnorm_fp4_quant_cuda);
+  m.impl("bf16_to_fp4_quant", &blackwell_turbo::bf16_to_fp4_quant_cuda);
+  m.impl("bf16_to_fp4_dynamic_quant", &blackwell_turbo::bf16_to_fp4_dynamic_quant_cuda);
+  m.impl("fused_gate_up_swiglu_fp4", &blackwell_turbo::fused_gate_up_swiglu_fp4_cuda);
+  m.impl("w4a4_gemm", &blackwell_turbo::w4a4_gemm_cuda);
+  m.impl("w4a4_gemm_res", &blackwell_turbo::w4a4_gemm_res_cuda);
+  m.impl("w4a4_gemm_postnorm_res", &blackwell_turbo::w4a4_gemm_postnorm_res_cuda);
+  m.impl("fused_add_rmsnorm_fp4_quant", &blackwell_turbo::fused_add_rmsnorm_fp4_quant_cuda);
+  m.impl("w4a4_gemm_postnorm_res_next_prenorm", &blackwell_turbo::w4a4_gemm_postnorm_res_next_prenorm_cuda);
   m.impl(
       "w4a4_gemm_postnorm_res_next_prenorm_fp4",
-      &blackwell_nvfp4::w4a4_gemm_postnorm_res_next_prenorm_fp4_cuda);
-  m.impl("w4a4_mlp_postnorm_fused_c", &blackwell_nvfp4::w4a4_mlp_postnorm_fused_c_cuda);
+      &blackwell_turbo::w4a4_gemm_postnorm_res_next_prenorm_fp4_cuda);
+  m.impl("w4a4_mlp_postnorm_fused_c", &blackwell_turbo::w4a4_mlp_postnorm_fused_c_cuda);
   m.impl(
       "w4a4_mlp_postnorm_from_fp4_fused_c",
-      &blackwell_nvfp4::w4a4_mlp_postnorm_from_fp4_fused_c_cuda);
-  m.impl("w4a4_mlp_prenorm_fused_c", &blackwell_nvfp4::w4a4_mlp_prenorm_fused_c_cuda);
+      &blackwell_turbo::w4a4_mlp_postnorm_from_fp4_fused_c_cuda);
+  m.impl("w4a4_mlp_prenorm_fused_c", &blackwell_turbo::w4a4_mlp_prenorm_fused_c_cuda);
 }

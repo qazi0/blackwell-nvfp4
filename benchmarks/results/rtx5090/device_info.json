@@ -1,0 +1,8 @@
+{
+  "torch": "2.15.0+cu134",
+  "cuda": "13.4",
+  "name": "NVIDIA GeForce RTX 5090",
+  "cc": "12.0",
+  "sm_count": 170,
+  "mem_gb": 33.67
+}

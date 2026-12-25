@@ -26,7 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace nvfp4_attn {
 
 constexpr uint32_t kHeadDim = 128u;
@@ -220,7 +220,7 @@ __device__ __forceinline__ uint16_t pack_f32x2_to_e4m3x2(float a, float b) {
 template <bool HAS_SCALE>
 __device__ __forceinline__ void dequant_nvfp4x16_to_bf16x16(
     uint32_t (&dst)[8], uint2 w8, uint8_t sf_byte) {
-#if !defined(BLACKWELL_NVFP4_W4A16_NO_PTX91) && (!defined(CUDART_VERSION) || (CUDART_VERSION >= 13010))
+#if !defined(BLACKWELL_TURBO_W4A16_NO_PTX91) && (!defined(CUDART_VERSION) || (CUDART_VERSION >= 13010))
   if constexpr (HAS_SCALE) {
     uint32_t s_bf16x2;
     const uint16_t sf_dup = static_cast<uint16_t>(sf_byte) * 0x0101u;
@@ -4486,4 +4486,4 @@ inline cudaError_t launch_bf16_swa_attn(
 }
 
 }  // namespace nvfp4_attn
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

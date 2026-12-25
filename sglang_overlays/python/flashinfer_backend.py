@@ -675,24 +675,24 @@ class FlashInferAttnBackend(AttentionBackend):
         # Opt-in SM120a native FP8 E4M3 causal prefill (1:1 FP32-accum TC on PRO 6000),
         # 2-level shared-prefix Cascade attention, and L2-resident sparse KV bounds sync.
         self._sm120_sparse_kv_enabled = (
-            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV", "0") == "1"
+            os.environ.get("BLACKWELL_TURBO_SPARSE_KV", "0") == "1"
         )
         self._sm120_fp8_prefill_enabled = (
-            os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "1").strip().lower()
+            os.environ.get("BLACKWELL_TURBO_FP8_PREFILL", "1").strip().lower()
             not in ("0", "false", "no", "off")
         )
         self._sm120_fp8_prefill_min_len = int(
-            os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL_MIN_LEN", "512")
+            os.environ.get("BLACKWELL_TURBO_FP8_PREFILL_MIN_LEN", "512")
         )
         self._sm120_cascade_enabled = (
-            os.environ.get("BLACKWELL_NVFP4_CASCADE_ATTN", "1").strip().lower()
+            os.environ.get("BLACKWELL_TURBO_CASCADE_ATTN", "1").strip().lower()
             not in ("0", "false", "no", "off")
         )
         self._sm120_cascade_min_bs = int(
-            os.environ.get("BLACKWELL_NVFP4_CASCADE_MIN_BS", "4")
+            os.environ.get("BLACKWELL_TURBO_CASCADE_MIN_BS", "4")
         )
         self._sm120_cascade_min_shared_pages = int(
-            os.environ.get("BLACKWELL_NVFP4_CASCADE_MIN_SHARED_PAGES", "4")
+            os.environ.get("BLACKWELL_TURBO_CASCADE_MIN_SHARED_PAGES", "4")
         )
         self._sm120_fp8_prefill_hits = 0
         self._sm120_fp8_prefill_misses = 0
@@ -704,7 +704,7 @@ class FlashInferAttnBackend(AttentionBackend):
         self._sm120_nvfp4_attn_mod = None
         if self._sm120_fp8_prefill_enabled or self._sm120_cascade_enabled:
             try:
-                from blackwell_nvfp4.ops import nvfp4_attn as _sm120_mod
+                from blackwell_turbo.ops import nvfp4_attn as _sm120_mod
 
                 if _sm120_mod.warmup_nvfp4_attn(self.device):
                     self._sm120_nvfp4_attn_mod = _sm120_mod
@@ -718,7 +718,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 elif self._sm120_fp8_prefill_enabled:
                     logger.warning(
                         "FlashInferAttnBackend SM120 FP8 prefill requested "
-                        "(BLACKWELL_NVFP4_FP8_PREFILL=1) but warmup_nvfp4_attn(%s) returned False.",
+                        "(BLACKWELL_TURBO_FP8_PREFILL=1) but warmup_nvfp4_attn(%s) returned False.",
                         self.device,
                     )
             except Exception as exc:

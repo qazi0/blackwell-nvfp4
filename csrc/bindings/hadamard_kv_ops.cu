@@ -1,5 +1,5 @@
 // PyTorch CUDA bindings for SM120a Hadamard-Rotated NVFP4-K / 2-bit Lloyd-Max V KV.
-// Self-registers via TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) so register_ops.cpp stays untouched.
+// Self-registers via TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) so register_ops.cpp stays untouched.
 
 #include "../kernels/sm120_hadamard_kv.cuh"
 
@@ -13,12 +13,12 @@
 #include <string>
 #include <torch/library.h>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace {
 
 inline bool hadamard_pdl_enabled() {
   static const bool enabled = []() {
-    const char* raw = std::getenv("BLACKWELL_NVFP4_PDL");
+    const char* raw = std::getenv("BLACKWELL_TURBO_PDL");
     if (raw == nullptr || *raw == '\0') {
       return true;
     }
@@ -332,9 +332,9 @@ void hadamard_kv2v_decode_attn_cuda(
 }
 
 }  // namespace
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def(
       "hadamard_transform_d128("
       "Tensor x, Tensor? signs, Tensor(a!) out, bool inverse=False) -> ()");
@@ -356,9 +356,9 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "float bmm1_scale, float bmm2_scale, bool causal, int max_seq_len_hint=0) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m) {
-  m.impl("hadamard_transform_d128", &blackwell_nvfp4::hadamard_transform_d128_cuda);
-  m.impl("hadamard_quantize_kv2v", &blackwell_nvfp4::hadamard_quantize_kv2v_cuda);
-  m.impl("hadamard_dequantize_v2", &blackwell_nvfp4::hadamard_dequantize_v2_cuda);
-  m.impl("hadamard_kv2v_decode_attn", &blackwell_nvfp4::hadamard_kv2v_decode_attn_cuda);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m) {
+  m.impl("hadamard_transform_d128", &blackwell_turbo::hadamard_transform_d128_cuda);
+  m.impl("hadamard_quantize_kv2v", &blackwell_turbo::hadamard_quantize_kv2v_cuda);
+  m.impl("hadamard_dequantize_v2", &blackwell_turbo::hadamard_dequantize_v2_cuda);
+  m.impl("hadamard_kv2v_decode_attn", &blackwell_turbo::hadamard_kv2v_decode_attn_cuda);
 }

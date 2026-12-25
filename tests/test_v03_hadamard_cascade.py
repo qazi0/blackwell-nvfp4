@@ -39,11 +39,11 @@ WAVE2D_FILES = [
     REPO_ROOT / "sglang_overlays" / "python" / "dflash_worker_v2.py",
     REPO_ROOT / "csrc" / "kernels" / "sm120_hadamard_kv.cuh",
     REPO_ROOT / "csrc" / "bindings" / "hadamard_kv_ops.cu",
-    REPO_ROOT / "python" / "blackwell_nvfp4" / "ops" / "hadamard_kv.py",
+    REPO_ROOT / "python" / "blackwell_turbo" / "ops" / "hadamard_kv.py",
     REPO_ROOT / "csrc" / "kernels" / "sm120_fp8_prefill_attn.cuh",
     REPO_ROOT / "csrc" / "kernels" / "sm120_nvfp4_nope_attn.cuh",
     REPO_ROOT / "csrc" / "bindings" / "nvfp4_attn_ops.cu",
-    REPO_ROOT / "python" / "blackwell_nvfp4" / "ops" / "nvfp4_attn.py",
+    REPO_ROOT / "python" / "blackwell_turbo" / "ops" / "nvfp4_attn.py",
     Path(__file__).resolve(),
 ]
 
@@ -154,8 +154,8 @@ def test_wave2d_cuda_hygiene_brace_balance_and_self_registration() -> None:
 
     # Self-registration check for new standalone CUDA binding file.
     had_ops = (REPO_ROOT / "csrc" / "bindings" / "hadamard_kv_ops.cu").read_text(encoding="utf-8")
-    assert "TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m)" in had_ops
-    assert "TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m)" in had_ops
+    assert "TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m)" in had_ops
+    assert "TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m)" in had_ops
     for op_name in (
         "hadamard_transform_d128",
         "hadamard_quantize_kv2v",
@@ -191,20 +191,20 @@ def test_wave2d_cuda_hygiene_brace_balance_and_self_registration() -> None:
 
 
 def test_opt_in_env_flags_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("BLACKWELL_NVFP4_HADAMARD_KV2V", raising=False)
-    monkeypatch.delenv("BLACKWELL_NVFP4_XATTN_PREFILL", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_HADAMARD_KV2V", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_XATTN_PREFILL", raising=False)
 
-    assert os.environ.get("BLACKWELL_NVFP4_HADAMARD_KV2V", "0") == "0"
-    assert os.environ.get("BLACKWELL_NVFP4_XATTN_PREFILL", "0") == "0"
+    assert os.environ.get("BLACKWELL_TURBO_HADAMARD_KV2V", "0") == "0"
+    assert os.environ.get("BLACKWELL_TURBO_XATTN_PREFILL", "0") == "0"
 
     if HAS_TORCH:
-        from blackwell_nvfp4.ops.hadamard_kv import hadamard_kv2v_enabled
-        from blackwell_nvfp4.ops.nvfp4_attn import xattn_fp8_prefill_enabled
+        from blackwell_turbo.ops.hadamard_kv import hadamard_kv2v_enabled
+        from blackwell_turbo.ops.nvfp4_attn import xattn_fp8_prefill_enabled
 
         assert hadamard_kv2v_enabled() is False
         assert xattn_fp8_prefill_enabled() is False
-        monkeypatch.setenv("BLACKWELL_NVFP4_HADAMARD_KV2V", "1")
-        monkeypatch.setenv("BLACKWELL_NVFP4_XATTN_PREFILL", "1")
+        monkeypatch.setenv("BLACKWELL_TURBO_HADAMARD_KV2V", "1")
+        monkeypatch.setenv("BLACKWELL_TURBO_XATTN_PREFILL", "1")
         assert hadamard_kv2v_enabled() is True
         assert xattn_fp8_prefill_enabled() is True
 
@@ -223,7 +223,7 @@ def _build_sylvester_hadamard(n: int) -> "torch.Tensor":
 
 @requires_torch
 def test_wht_d128_orthogonality_and_sylvester_exact_match() -> None:
-    from blackwell_nvfp4.ops.hadamard_kv import (
+    from blackwell_turbo.ops.hadamard_kv import (
         hadamard_transform_d128,
         hadamard_transform_d128_ref,
         make_rademacher_signs,
@@ -265,7 +265,7 @@ def test_wht_d128_orthogonality_and_sylvester_exact_match() -> None:
 
 @requires_torch
 def test_lloyd_max_2bit_footprint_pack_unpack_and_gaussian_snr() -> None:
-    from blackwell_nvfp4.ops.hadamard_kv import (
+    from blackwell_turbo.ops.hadamard_kv import (
         BITS_PER_ELEM_COMBINED,
         hadamard_dequantize_v2,
         hadamard_kv2v_quantize_ref,
@@ -331,7 +331,7 @@ def test_lloyd_max_2bit_footprint_pack_unpack_and_gaussian_snr() -> None:
 
 @requires_torch
 def test_hadamard_kv2v_decode_attention_niah_and_accuracy() -> None:
-    from blackwell_nvfp4.ops.hadamard_kv import (
+    from blackwell_turbo.ops.hadamard_kv import (
         hadamard_kv2v_attn_ref,
         hadamard_kv2v_quantize_ref,
         make_rademacher_signs,
@@ -372,7 +372,7 @@ def test_hadamard_kv2v_decode_attention_niah_and_accuracy() -> None:
     )
 
     # Verify rotated NVFP4-K preserves 100% top-1 needle recall on all needle-aligned heads.
-    from blackwell_nvfp4.ops.hadamard_kv import _dequantize_nvfp4_block16_ref, hadamard_transform_d128_ref
+    from blackwell_turbo.ops.hadamard_kv import _dequantize_nvfp4_block16_ref, hadamard_transform_d128_ref
 
     q_rot = hadamard_transform_d128_ref(qf, signs=signs, inverse=False)
     k_rot = _dequantize_nvfp4_block16_ref(k_fp4, k_sf).transpose(0, 1).repeat_interleave(gqa, dim=0)
@@ -413,7 +413,7 @@ def _exact_attn_with_lse(
 @pytest.mark.parametrize("lse_is_log2", [True, False])
 @pytest.mark.parametrize("batch_size", [1, 16, 45])
 def test_cascade_prefix_merge_exact_vs_monolithic(lse_is_log2: bool, batch_size: int) -> None:
-    from blackwell_nvfp4.ops.nvfp4_attn import nvfp4_cascade_prefix_merge
+    from blackwell_turbo.ops.nvfp4_attn import nvfp4_cascade_prefix_merge
 
     gen = torch.Generator().manual_seed(100 + batch_size + (1 if lse_is_log2 else 0))
     h_q, d, prefix_len = 8, 128, 192
@@ -479,7 +479,7 @@ def test_cascade_prefix_merge_exact_vs_monolithic(lse_is_log2: bool, batch_size:
 
 @requires_torch
 def test_cascade_prefix_merge_edge_cases_and_3level_associativity() -> None:
-    from blackwell_nvfp4.ops.nvfp4_attn import nvfp4_cascade_prefix_merge
+    from blackwell_turbo.ops.nvfp4_attn import nvfp4_cascade_prefix_merge
 
     gen = torch.Generator().manual_seed(77)
     o1 = torch.randn((4, 8, 128), generator=gen, dtype=torch.float32)
@@ -524,7 +524,7 @@ def test_cascade_prefix_merge_edge_cases_and_3level_associativity() -> None:
 @requires_torch
 @pytest.mark.parametrize("stride_s", [8, 16])
 def test_xattn_stride_mask_sinks_local_needle_and_dense_fallback(stride_s: int) -> None:
-    from blackwell_nvfp4.ops.nvfp4_attn import xattn_score_and_mask_ref
+    from blackwell_turbo.ops.nvfp4_attn import xattn_score_and_mask_ref
 
     gen = torch.Generator().manual_seed(31415 + stride_s)
     # 68 KV blocks of BN=64 (4,352 tokens), Q_len=256 (2 Q-tiles of BM=128).
@@ -615,8 +615,8 @@ def test_xattn_stride_mask_sinks_local_needle_and_dense_fallback(stride_s: int) 
 def test_fix_pass2_cascade_nan_safe_v_scale_dtype_and_single_token_xattn_needle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from blackwell_nvfp4.ops import hadamard_kv as hadamard_kv_ops
-    from blackwell_nvfp4.ops.nvfp4_attn import (
+    from blackwell_turbo.ops import hadamard_kv as hadamard_kv_ops
+    from blackwell_turbo.ops.nvfp4_attn import (
         nvfp4_cascade_prefix_merge,
         xattn_score_and_mask_ref,
     )

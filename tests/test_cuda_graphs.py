@@ -1,4 +1,4 @@
-"""CUDA Graph capture and replay verification for `blackwell-nvfp4` SM120a ops.
+"""CUDA Graph capture and replay verification for `blackwell-turbo` SM120a ops.
 
 Verifies:
   1. Zero driver faults (`cudaFuncSetAttribute` carveouts pre-registered before capture).
@@ -11,10 +11,10 @@ from __future__ import annotations
 import pytest
 import torch
 
-import blackwell_nvfp4
+import blackwell_turbo
 
 pytestmark = pytest.mark.skipif(
-    not (blackwell_nvfp4.has_cuda_kernels() and blackwell_nvfp4.is_sm120_device()),
+    not (blackwell_turbo.has_cuda_kernels() and blackwell_turbo.is_sm120_device()),
     reason="Requires SM120a Blackwell GPU with CUDA kernels built",
 )
 
@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("m", [1, 4, 8, 16, 32, 64, 96, 128])
 def test_w4a4_mlp_cuda_graph_capture_replay(m: int):
     dev = torch.device("cuda")
-    blackwell_nvfp4.warmup(dev, include_w4a4=True, include_w4a8=False, include_w4a16=False)
+    blackwell_turbo.warmup(dev, include_w4a4=True, include_w4a8=False, include_w4a16=False)
 
     h, i_dim = 1024, 2048
     x_static = torch.randn((m, h), dtype=torch.bfloat16, device=dev) * 0.2
@@ -35,16 +35,16 @@ def test_w4a4_mlp_cuda_graph_capture_replay(m: int):
     s1 = torch.ones((1,), dtype=torch.float32, device=dev)
 
     # Warmup stream
-    ref_pre = blackwell_nvfp4.w4a4_mlp_prenorm(x_static, gu_w, gu_sf, s1, s1, dn_w, dn_sf, s1, s1)
-    ref_post = blackwell_nvfp4.w4a4_mlp_postnorm(
+    ref_pre = blackwell_turbo.w4a4_mlp_prenorm(x_static, gu_w, gu_sf, s1, s1, dn_w, dn_sf, s1, s1)
+    ref_post = blackwell_turbo.w4a4_mlp_postnorm(
         x_static, pre_nw, 1e-5, gu_w, gu_sf, s1, s1, dn_w, dn_sf, s1, s1, post_nw, 1e-5
     )
     torch.cuda.synchronize()
 
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        out_pre = blackwell_nvfp4.w4a4_mlp_prenorm(x_static, gu_w, gu_sf, s1, s1, dn_w, dn_sf, s1, s1)
-        out_post = blackwell_nvfp4.w4a4_mlp_postnorm(
+        out_pre = blackwell_turbo.w4a4_mlp_prenorm(x_static, gu_w, gu_sf, s1, s1, dn_w, dn_sf, s1, s1)
+        out_post = blackwell_turbo.w4a4_mlp_postnorm(
             x_static, pre_nw, 1e-5, gu_w, gu_sf, s1, s1, dn_w, dn_sf, s1, s1, post_nw, 1e-5
         )
 
@@ -57,7 +57,7 @@ def test_w4a4_mlp_cuda_graph_capture_replay(m: int):
 @pytest.mark.parametrize("use_mxf8", [False, True])
 def test_w4a8_and_w4a16_cuda_graph_capture_replay(use_mxf8: bool):
     dev = torch.device("cuda")
-    blackwell_nvfp4.warmup(dev, include_w4a4=False, include_w4a8=True, include_w4a16=True)
+    blackwell_turbo.warmup(dev, include_w4a4=False, include_w4a8=True, include_w4a16=True)
 
     n, k = 1024, 1024
     w_fp4 = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device=dev)
@@ -69,18 +69,18 @@ def test_w4a8_and_w4a16_cuda_graph_capture_replay(use_mxf8: bool):
     res16 = torch.randn((16, n), dtype=torch.bfloat16, device=dev) * 0.2
     x64 = torch.randn((64, k), dtype=torch.bfloat16, device=dev) * 0.2
 
-    ref_a16 = blackwell_nvfp4.w4a16_linear(x16, w_fp4, w_sf, wgs)
-    ref_a16_pn = blackwell_nvfp4.w4a16_linear_postnorm_res(x16, w_fp4, w_sf, wgs, norm_w, res16, 1e-5)
-    ref_a8 = blackwell_nvfp4.w4a8_linear(x64, w_fp4, w_sf, wgs, use_mxf8=use_mxf8)
+    ref_a16 = blackwell_turbo.w4a16_linear(x16, w_fp4, w_sf, wgs)
+    ref_a16_pn = blackwell_turbo.w4a16_linear_postnorm_res(x16, w_fp4, w_sf, wgs, norm_w, res16, 1e-5)
+    ref_a8 = blackwell_turbo.w4a8_linear(x64, w_fp4, w_sf, wgs, use_mxf8=use_mxf8)
     torch.cuda.synchronize()
 
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        cg_a16 = blackwell_nvfp4.w4a16_linear(x16, w_fp4, w_sf, wgs)
-        cg_a16_pn = blackwell_nvfp4.w4a16_linear_postnorm_res(
+        cg_a16 = blackwell_turbo.w4a16_linear(x16, w_fp4, w_sf, wgs)
+        cg_a16_pn = blackwell_turbo.w4a16_linear_postnorm_res(
             x16, w_fp4, w_sf, wgs, norm_w, res16, 1e-5
         )
-        cg_a8 = blackwell_nvfp4.w4a8_linear(x64, w_fp4, w_sf, wgs, use_mxf8=use_mxf8)
+        cg_a8 = blackwell_turbo.w4a8_linear(x64, w_fp4, w_sf, wgs, use_mxf8=use_mxf8)
 
     g.replay()
     torch.cuda.synchronize()

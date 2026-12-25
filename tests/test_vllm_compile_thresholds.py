@@ -2,7 +2,7 @@
 
 Covers:
   1. `torch.compile(dynamic=True)` across `M in [1, 32, 33, 48, 64, 65]` for both
-     `blackwell_nvfp4::vllm_w4a4_linear` and `blackwell_nvfp4::vllm_w4a16_linear`
+     `blackwell_turbo::vllm_w4a4_linear` and `blackwell_turbo::vllm_w4a16_linear`
      (verifying dynamic-M dispatch threshold switching with zero specialization errors
      or graph-break regressions; runs on CPU with mocked backend ops and runs real
      SM120a CUDA op dispatch when executed on Blackwell GPU).
@@ -102,7 +102,7 @@ def _restore_modules(saved):
 
 def test_vllm_w4a4_and_w4a16_torch_compile_dynamic_thresholds():
     """Verify dynamic-M torch.compile switches cleanly across M in [1, 32, 33, 48, 64, 65]."""
-    import blackwell_nvfp4.integrations.vllm.linear_kernel as lk
+    import blackwell_turbo.integrations.vllm.linear_kernel as lk
 
     calls: List[str] = []
     saved = _install_fake_vllm_modules(calls)
@@ -149,7 +149,7 @@ def test_vllm_w4a4_and_w4a16_torch_compile_dynamic_thresholds():
             patch.object(lk, "_can_run_w4a4_prequant", fake_can_w4a4_prequant),
             patch.object(lk, "w4a4_linear", fake_w4a4),
             patch.object(lk, "get_t4a_scratch", fake_get_scratch),
-            patch.object(torch.ops.blackwell_nvfp4, "w4a4_gemm", fake_w4a4_gemm, create=True),
+            patch.object(torch.ops.blackwell_turbo, "w4a4_gemm", fake_w4a4_gemm, create=True),
             patch.object(lk, "can_run_w4a16_linear", fake_can_w4a16),
             patch.object(lk, "w4a16_linear", fake_w4a16),
             patch.object(lk, "can_run_w4a8_linear", fake_can_w4a8),
@@ -159,15 +159,15 @@ def test_vllm_w4a4_and_w4a16_torch_compile_dynamic_thresholds():
             n_dim = 128
 
             def run_w4a4(x, w, ws, alpha, isi):
-                return torch.ops.blackwell_nvfp4.vllm_w4a4_linear(x, w, ws, alpha, isi, n_dim, 64, None, False, False)
+                return torch.ops.blackwell_turbo.vllm_w4a4_linear(x, w, ws, alpha, isi, n_dim, 64, None, False, False)
 
             def run_w4a4_prequant(x_fp4, x_sf, w, ws, alpha):
-                return torch.ops.blackwell_nvfp4.vllm_w4a4_prequant_linear(
+                return torch.ops.blackwell_turbo.vllm_w4a4_prequant_linear(
                     x_fp4, x_sf, w, ws, alpha, n_dim, 64, None, False, False
                 )
 
             def run_w4a16(x, rw, rws, rwgs, mw, mws, mwgs, use_w4a8):
-                return torch.ops.blackwell_nvfp4.vllm_w4a16_linear(
+                return torch.ops.blackwell_turbo.vllm_w4a16_linear(
                     x, rw, rws, rwgs, mw, mws, mwgs, n_dim, k_dim, 32, use_w4a8, 48, None
                 )
 
@@ -219,7 +219,7 @@ def test_vllm_w4a4_and_w4a16_torch_compile_dynamic_thresholds():
 
             # Verify max_m=128 dynamic routing (M=65..128 hits ours, M=129 falls back to CUTLASS).
             def run_w4a4_pq_128(x_fp4, x_sf, w, ws, alpha):
-                return torch.ops.blackwell_nvfp4.vllm_w4a4_prequant_linear(
+                return torch.ops.blackwell_turbo.vllm_w4a4_prequant_linear(
                     x_fp4, x_sf, w, ws, alpha, n_dim, 128, None, False, False
                 )
 
@@ -247,32 +247,32 @@ def _is_sm120_vllm_available() -> bool:
         return False
     try:
         import vllm._custom_ops  # noqa: F401
-        import blackwell_nvfp4
+        import blackwell_turbo
 
-        return blackwell_nvfp4.has_cuda_kernels()
+        return blackwell_turbo.has_cuda_kernels()
     except Exception:
         return False
 
 
 @pytest.mark.skipif(
     not _is_sm120_vllm_available(),
-    reason="Requires SM120a GPU with stock vLLM and compiled blackwell_nvfp4 CUDA kernels.",
+    reason="Requires SM120a GPU with stock vLLM and compiled blackwell_turbo CUDA kernels.",
 )
 def test_vllm_real_sm120_cuda_compile_thresholds():
     """Real SM120a GPU test of torch.compile(dynamic=True) across M in [1, 32, 33, 48, 64, 65].
 
-    Exercises real `blackwell_nvfp4` W4A4/W4A16/W4A8 CUDA kernels and real vLLM CUTLASS/Marlin
+    Exercises real `blackwell_turbo` W4A4/W4A16/W4A8 CUDA kernels and real vLLM CUTLASS/Marlin
     fallback paths including N > 12288 (`N=24576`) without specialization or graph-break errors.
     """
-    import blackwell_nvfp4
-    import blackwell_nvfp4.integrations.vllm.linear_kernel as lk
+    import blackwell_turbo
+    import blackwell_turbo.integrations.vllm.linear_kernel as lk
     from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
         prepare_fp4_layer_for_marlin,
     )
     from vllm.model_executor.layers.quantization.utils.nvfp4_utils import swizzle_blockscale
 
     device = torch.device("cuda:0")
-    blackwell_nvfp4.warmup(device, include_w4a4=True, include_w4a8=True, include_w4a16=True)
+    blackwell_turbo.warmup(device, include_w4a4=True, include_w4a8=True, include_w4a16=True)
     lk._ensure_vllm_dispatch_op()
     lk._ensure_vllm_w4a16_dispatch_op()
 
@@ -301,12 +301,12 @@ def test_vllm_real_sm120_cuda_compile_thresholds():
     prepare_fp4_layer_for_marlin(dummy_layer)
 
     def run_w4a4(x):
-        return torch.ops.blackwell_nvfp4.vllm_w4a4_linear(
+        return torch.ops.blackwell_turbo.vllm_w4a4_linear(
             x, raw_w, w_sf_swizzled, alpha, scale_inv, n_dim, 64, None, False
         )
 
     def run_w4a16(x):
-        return torch.ops.blackwell_nvfp4.vllm_w4a16_linear(
+        return torch.ops.blackwell_turbo.vllm_w4a16_linear(
             x,
             raw_w,
             raw_ws,
@@ -353,7 +353,7 @@ def test_vllm_real_sm120_cuda_compile_thresholds():
         for m_pq in (1, 4, 8, 16, 32, 64, 65):
             x_bf16 = torch.randn((m_pq, k_pq), dtype=torch.bfloat16, device=device) * 0.25
             x_fp4, x_sf = scaled_fp4_quant(x_bf16, isi_pq, is_sf_swizzled_layout=True, padded_n=k_pq)
-            y_bw = torch.ops.blackwell_nvfp4.vllm_w4a4_prequant_linear(
+            y_bw = torch.ops.blackwell_turbo.vllm_w4a4_prequant_linear(
                 x_fp4, x_sf, rw_pq, wsf_pq, alpha_pq, n_pq, 64, None, False, True
             )
             y_fi = flashinfer_scaled_fp4_mm(
@@ -492,10 +492,10 @@ def test_matrix_contamination_gates_reject_fake_speedup():
 
     # Case 2: Warmup-only dispatch MUST be rejected.
     log_startup = "Server ready"
-    log_warmup = "\n[blackwell-nvfp4] Dispatched torch.ops.blackwell_nvfp4.w4a4_linear in vLLM (M=1, K=256, N=128).\n"
+    log_warmup = "\n[blackwell-turbo] Dispatched torch.ops.blackwell_turbo.w4a4_linear in vLLM (M=1, K=256, N=128).\n"
     log_measured = "\nMeasured requests ran without dispatch.\n"
-    full_log = "[blackwell-nvfp4] Registered vLLM SM120a general plugin\n" + log_startup + log_warmup + log_measured
-    ready_off = len("[blackwell-nvfp4] Registered vLLM SM120a general plugin\n" + log_startup)
+    full_log = "[blackwell-turbo] Registered vLLM SM120a general plugin\n" + log_startup + log_warmup + log_measured
+    ready_off = len("[blackwell-turbo] Registered vLLM SM120a general plugin\n" + log_startup)
     warm_off = ready_off + len(log_warmup)
     dp = mod.parse_dispatch_proof(full_log, ready_offset=ready_off, post_warmup_offset=warm_off, cuda_graph_captured=False)
     assert dp["warmup_only_dispatched"] is True
@@ -623,9 +623,9 @@ def test_matrix_contamination_gates_reject_fake_speedup():
 
 def test_w4a4_shape_aware_m128_default_policy(monkeypatch):
     """Verify silicon-proven M=65..128 Go/No-Go defaults (N<=8192 & MLP -> 128, wide N>8192 -> 64)."""
-    import blackwell_nvfp4.ops.w4a4 as w4a4_ops
+    import blackwell_turbo.ops.w4a4 as w4a4_ops
 
-    for var in ("BLACKWELL_NVFP4_MAX_M", "SM120_NVFP4_MAX_M", "MUSE_TURBO_T4A_MAX_M"):
+    for var in ("BLACKWELL_TURBO_MAX_M", "SM120_NVFP4_MAX_M", "MUSE_TURBO_T4A_MAX_M"):
         monkeypatch.delenv(var, raising=False)
 
     assert w4a4_ops._default_max_m() == 128
@@ -638,7 +638,7 @@ def test_w4a4_shape_aware_m128_default_policy(monkeypatch):
     assert w4a4_ops._default_linear_max_m(34816) == 64
     assert w4a4_ops._default_linear_max_m(51200) == 64
 
-    monkeypatch.setenv("BLACKWELL_NVFP4_MAX_M", "64")
+    monkeypatch.setenv("BLACKWELL_TURBO_MAX_M", "64")
     assert w4a4_ops._default_max_m() == 64
     assert w4a4_ops._default_linear_max_m(5120) == 64
     assert w4a4_ops._default_linear_max_m(34816) == 64

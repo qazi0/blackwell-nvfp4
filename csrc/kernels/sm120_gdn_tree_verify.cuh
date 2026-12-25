@@ -31,7 +31,7 @@
 #include <cuda_runtime.h>
 #include <mutex>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 static constexpr int kGdnMaxTreeV = 64;
 static constexpr int kGdnMaxDk = 256;
@@ -726,4 +726,4 @@ inline cudaError_t launch_gdn_tree_commit(
   }
 }
 
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

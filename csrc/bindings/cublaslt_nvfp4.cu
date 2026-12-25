@@ -26,7 +26,7 @@
 #include <utility>
 #include <vector>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace {
 
 // ============================================================================
@@ -989,7 +989,7 @@ PrefillDynAmaxScratch get_prefill_dyn_amax_scratch(int dev_idx, cudaStream_t str
       (cap_status != cudaStreamCaptureStatusNone);
   TORCH_CHECK(
       !capturing,
-      "blackwell_nvfp4 prefill dynamic-AMAX scratch was not pre-allocated for this "
+      "blackwell_turbo prefill dynamic-AMAX scratch was not pre-allocated for this "
       "CUDA stream before graph capture. Call cublaslt_nvfp4_warmup(device_index) on "
       "the capture stream outside capture first.");
   const c10::cuda::CUDAGuard device_guard(dev_idx);
@@ -1037,7 +1037,7 @@ struct CachedAlgo {
 
 inline bool cublaslt_autotune_enabled() {
   static const bool enabled = []() {
-    const char* raw = std::getenv("BLACKWELL_NVFP4_CUBLASLT_AUTOTUNE");
+    const char* raw = std::getenv("BLACKWELL_TURBO_CUBLASLT_AUTOTUNE");
     if (raw == nullptr || raw[0] == '\0') return true;
     return !(raw[0] == '0' && raw[1] == '\0');
   }();
@@ -1046,7 +1046,7 @@ inline bool cublaslt_autotune_enabled() {
 
 inline bool cublaslt_autotune_log_enabled() {
   static const bool enabled = []() {
-    const char* raw = std::getenv("BLACKWELL_NVFP4_CUBLASLT_AUTOTUNE_LOG");
+    const char* raw = std::getenv("BLACKWELL_TURBO_CUBLASLT_AUTOTUNE_LOG");
     return raw != nullptr && raw[0] == '1';
   }();
   return enabled;
@@ -1120,8 +1120,8 @@ CublasLtDeviceState& get_cublaslt_state(int dev_idx, cudaStream_t stream) {
       (cap_status != cudaStreamCaptureStatusNone);
   TORCH_CHECK(
       !capturing,
-      "blackwell_nvfp4 cuBLASLt NVFP4 handle was not pre-initialized before CUDA graph "
-      "capture. Call torch.ops.blackwell_nvfp4.cublaslt_nvfp4_warmup(device_index) outside "
+      "blackwell_turbo cuBLASLt NVFP4 handle was not pre-initialized before CUDA graph "
+      "capture. Call torch.ops.blackwell_turbo.cublaslt_nvfp4_warmup(device_index) outside "
       "capture first.");
 
   std::lock_guard<std::mutex> lock(init_mtx);
@@ -1158,8 +1158,8 @@ void* get_cublaslt_stream_workspace(int dev_idx, cudaStream_t stream) {
       (cap_status != cudaStreamCaptureStatusNone);
   TORCH_CHECK(
       !capturing,
-      "blackwell_nvfp4 cuBLASLt NVFP4 per-stream workspace was not pre-allocated for this "
-      "CUDA stream before graph capture. Call torch.ops.blackwell_nvfp4.cublaslt_nvfp4_warmup"
+      "blackwell_turbo cuBLASLt NVFP4 per-stream workspace was not pre-allocated for this "
+      "CUDA stream before graph capture. Call torch.ops.blackwell_turbo.cublaslt_nvfp4_warmup"
       "(device_index) on the capture stream outside capture first.");
 
   const c10::cuda::CUDAGuard device_guard(dev_idx);
@@ -1472,7 +1472,7 @@ inline int select_best_cublaslt_algo_from_heurs(
     if (cublaslt_autotune_log_enabled() && std::isfinite(best_ms) && first_ms > 0.0f) {
       std::fprintf(
           stderr,
-          "[blackwell-nvfp4] cuBLASLt autotune (M=%lld, N=%lld, K=%lld): winner=%d/%d "
+          "[blackwell-turbo] cuBLASLt autotune (M=%lld, N=%lld, K=%lld): winner=%d/%d "
           "best=%.3f ms vs heur0=%.3f ms (%.2fx)\n",
           static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K),
           best_idx, returned_results, best_ms / static_cast<float>(timed_reps),
@@ -1864,7 +1864,7 @@ void cublaslt_nvfp4_gemm_cuda(
   if (!found || (want_autotune && !tuned)) {
     TORCH_CHECK(
         !capturing,
-        "blackwell_nvfp4 cuBLASLt NVFP4 heuristic cache miss during CUDA graph capture for "
+        "blackwell_turbo cuBLASLt NVFP4 heuristic cache miss during CUDA graph capture for "
         "M=", M, ", N=", N, ", K=", K,
         ". Run one eager warmup call for this shape outside graph capture first.");
 
@@ -2523,7 +2523,7 @@ void fused_sigmoid_mul_dyn_fp4_quant_cuda(
 //   (100% bit-exact match for BF16 and FP16, int32 and int64 indices, CUDA-graph safe).
 // ============================================================================
 __device__ __forceinline__ float2 emb_decode_e2m1x2_f32(uint8_t byte_val) {
-#if !defined(BLACKWELL_NVFP4_W4A16_NO_PTX91) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (!defined(CUDART_VERSION) || (CUDART_VERSION >= 13010))
+#if !defined(BLACKWELL_TURBO_W4A16_NO_PTX91) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (!defined(CUDART_VERSION) || (CUDART_VERSION >= 13010))
   uint32_t bf2_raw;
   const uint16_t b16 = static_cast<uint16_t>(byte_val);
   asm("{\n"
@@ -2724,9 +2724,9 @@ void nvfp4_embedding_gather_cuda(
 }
 
 }  // namespace
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def("cublaslt_nvfp4_warmup(int device_index=-1) -> ()");
   m.def("cublaslt_nvfp4_prewarm_shapes(int device_index, int[] ms, int[] ns, int[] ks) -> int");
   m.def(
@@ -2761,19 +2761,19 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "Tensor(a!) out) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m) {
-  m.impl("cublaslt_nvfp4_warmup", &blackwell_nvfp4::cublaslt_nvfp4_warmup_impl);
-  m.impl("cublaslt_nvfp4_prewarm_shapes", &blackwell_nvfp4::cublaslt_nvfp4_prewarm_shapes_impl);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CompositeImplicitAutograd, m) {
+  m.impl("cublaslt_nvfp4_warmup", &blackwell_turbo::cublaslt_nvfp4_warmup_impl);
+  m.impl("cublaslt_nvfp4_prewarm_shapes", &blackwell_turbo::cublaslt_nvfp4_prewarm_shapes_impl);
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m) {
-  m.impl("cublaslt_nvfp4_gemm", &blackwell_nvfp4::cublaslt_nvfp4_gemm_cuda);
-  m.impl("swiglu_to_nvfp4_swizzled", &blackwell_nvfp4::swiglu_to_nvfp4_swizzled_cuda);
-  m.impl("fused_postnorm_add_rmsnorm_fp4_quant", &blackwell_nvfp4::fused_postnorm_add_rmsnorm_fp4_quant_cuda);
-  m.impl("fused_postnorm_add", &blackwell_nvfp4::fused_postnorm_add_cuda);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m) {
+  m.impl("cublaslt_nvfp4_gemm", &blackwell_turbo::cublaslt_nvfp4_gemm_cuda);
+  m.impl("swiglu_to_nvfp4_swizzled", &blackwell_turbo::swiglu_to_nvfp4_swizzled_cuda);
+  m.impl("fused_postnorm_add_rmsnorm_fp4_quant", &blackwell_turbo::fused_postnorm_add_rmsnorm_fp4_quant_cuda);
+  m.impl("fused_postnorm_add", &blackwell_turbo::fused_postnorm_add_cuda);
   m.impl(
       "fused_postnorm_add_rmsnorm_dyn_fp4_quant",
-      &blackwell_nvfp4::fused_postnorm_add_rmsnorm_dyn_fp4_quant_cuda);
-  m.impl("fused_sigmoid_mul_dyn_fp4_quant", &blackwell_nvfp4::fused_sigmoid_mul_dyn_fp4_quant_cuda);
-  m.impl("nvfp4_embedding_gather", &blackwell_nvfp4::nvfp4_embedding_gather_cuda);
+      &blackwell_turbo::fused_postnorm_add_rmsnorm_dyn_fp4_quant_cuda);
+  m.impl("fused_sigmoid_mul_dyn_fp4_quant", &blackwell_turbo::fused_sigmoid_mul_dyn_fp4_quant_cuda);
+  m.impl("nvfp4_embedding_gather", &blackwell_turbo::nvfp4_embedding_gather_cuda);
 }

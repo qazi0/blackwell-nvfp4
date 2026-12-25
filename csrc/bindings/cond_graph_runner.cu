@@ -15,7 +15,7 @@
 //      or rounds_remaining == 0.
 //   5. Clean compile and runtime capability guards (`CUDART_VERSION >= 12040` for
 //      While, `>= 12080` for Switch, CUDA 13.0+ 6-arg `cudaGraphAddNode`).
-//   6. Registers all ops via `TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m)`.
+//   6. Registers all ops via `TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m)`.
 
 #include "../common/sm120_common.cuh"
 
@@ -34,7 +34,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace cond_graph {
 
 inline constexpr int32_t kMaxCondBatch = 16;
@@ -611,7 +611,7 @@ int64_t cond_while_create_impl(
   }
   return id;
 #else
-  TORCH_CHECK(false, "blackwell_nvfp4 was built with CUDA < 12.4; cudaGraphCondTypeWhile unavailable.");
+  TORCH_CHECK(false, "blackwell_turbo was built with CUDA < 12.4; cudaGraphCondTypeWhile unavailable.");
 #endif
 }
 
@@ -1049,9 +1049,9 @@ cond_while_poll_ring_impl(int64_t exec_id, int64_t last_seq) {
 }
 
 }  // namespace cond_graph
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def("cond_graph_capabilities() -> (bool, bool, int)");
   m.def(
       "cond_while_create("
@@ -1086,27 +1086,27 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "(Tensor, Tensor, Tensor, Tensor, int, int, int)");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m) {
-  m.impl("cond_graph_capabilities", &blackwell_nvfp4::cond_graph::cond_graph_capabilities_impl);
-  m.impl("cond_while_create", &blackwell_nvfp4::cond_graph::cond_while_create_impl);
-  m.impl("cond_while_destroy", &blackwell_nvfp4::cond_graph::cond_while_destroy_impl);
-  m.impl("cond_while_begin_body_capture", &blackwell_nvfp4::cond_graph::cond_while_begin_body_capture_impl);
-  m.impl("cond_while_end_body_capture", &blackwell_nvfp4::cond_graph::cond_while_end_body_capture_impl);
-  m.impl("cond_while_begin_branch_capture", &blackwell_nvfp4::cond_graph::cond_while_begin_branch_capture_impl);
-  m.impl("cond_while_end_branch_capture", &blackwell_nvfp4::cond_graph::cond_while_end_branch_capture_impl);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CompositeImplicitAutograd, m) {
+  m.impl("cond_graph_capabilities", &blackwell_turbo::cond_graph::cond_graph_capabilities_impl);
+  m.impl("cond_while_create", &blackwell_turbo::cond_graph::cond_while_create_impl);
+  m.impl("cond_while_destroy", &blackwell_turbo::cond_graph::cond_while_destroy_impl);
+  m.impl("cond_while_begin_body_capture", &blackwell_turbo::cond_graph::cond_while_begin_body_capture_impl);
+  m.impl("cond_while_end_body_capture", &blackwell_turbo::cond_graph::cond_while_end_body_capture_impl);
+  m.impl("cond_while_begin_branch_capture", &blackwell_turbo::cond_graph::cond_while_begin_branch_capture_impl);
+  m.impl("cond_while_end_branch_capture", &blackwell_turbo::cond_graph::cond_while_end_branch_capture_impl);
   m.impl(
       "cond_while_begin_post_switch_capture",
-      &blackwell_nvfp4::cond_graph::cond_while_begin_post_switch_capture_impl);
+      &blackwell_turbo::cond_graph::cond_while_begin_post_switch_capture_impl);
   m.impl(
       "cond_while_end_post_switch_capture",
-      &blackwell_nvfp4::cond_graph::cond_while_end_post_switch_capture_impl);
-  m.impl("cond_while_launch", &blackwell_nvfp4::cond_graph::cond_while_launch_impl);
-  m.impl("cond_while_poll_ring", &blackwell_nvfp4::cond_graph::cond_while_poll_ring_impl);
+      &blackwell_turbo::cond_graph::cond_while_end_post_switch_capture_impl);
+  m.impl("cond_while_launch", &blackwell_turbo::cond_graph::cond_while_launch_impl);
+  m.impl("cond_while_poll_ring", &blackwell_turbo::cond_graph::cond_while_poll_ring_impl);
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m) {
+TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m) {
   m.impl(
       "cond_while_record_step_control",
-      &blackwell_nvfp4::cond_graph::cond_while_record_step_control_cuda);
-  m.impl("cond_while_instantiate", &blackwell_nvfp4::cond_graph::cond_while_instantiate_cuda);
+      &blackwell_turbo::cond_graph::cond_while_record_step_control_cuda);
+  m.impl("cond_while_instantiate", &blackwell_turbo::cond_graph::cond_while_instantiate_cuda);
 }

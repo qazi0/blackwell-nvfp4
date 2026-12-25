@@ -1,27 +1,27 @@
 # SM120a CUDA architecture validation, PTX ISA 9.1 detection, and ccache setup
-# for blackwell-nvfp4.
+# for blackwell-turbo.
 
 include_guard(GLOBAL)
 
-function(blackwell_nvfp4_setup_ccache)
-  option(BLACKWELL_NVFP4_ENABLE_CCACHE "Enable ccache compiler launcher when available" ON)
-  if(BLACKWELL_NVFP4_ENABLE_CCACHE)
+function(blackwell_turbo_setup_ccache)
+  option(BLACKWELL_TURBO_ENABLE_CCACHE "Enable ccache compiler launcher when available" ON)
+  if(BLACKWELL_TURBO_ENABLE_CCACHE)
     find_program(BW_CCACHE_PROGRAM ccache)
     if(BW_CCACHE_PROGRAM)
-      message(STATUS "[blackwell-nvfp4] Using ccache: ${BW_CCACHE_PROGRAM}")
+      message(STATUS "[blackwell-turbo] Using ccache: ${BW_CCACHE_PROGRAM}")
       set(CMAKE_CXX_COMPILER_LAUNCHER "${BW_CCACHE_PROGRAM}" PARENT_SCOPE)
       set(CMAKE_CUDA_COMPILER_LAUNCHER "${BW_CCACHE_PROGRAM}" PARENT_SCOPE)
     endif()
   endif()
 endfunction()
 
-function(blackwell_nvfp4_configure_cuda_flags OUT_GEMM_FLAGS OUT_SPEC_FLAGS)
+function(blackwell_turbo_configure_cuda_flags OUT_GEMM_FLAGS OUT_SPEC_FLAGS)
   find_package(CUDAToolkit REQUIRED)
-  message(STATUS "[blackwell-nvfp4] Detected CUDAToolkit version: ${CUDAToolkit_VERSION}")
+  message(STATUS "[blackwell-turbo] Detected CUDAToolkit version: ${CUDAToolkit_VERSION}")
 
   if(CUDAToolkit_VERSION VERSION_LESS "12.8")
     message(FATAL_ERROR
-      "[blackwell-nvfp4] CUDA Toolkit >= 12.8 is required for sm_120a Blackwell "
+      "[blackwell-turbo] CUDA Toolkit >= 12.8 is required for sm_120a Blackwell "
       "block-scaled FP4 PTX instructions (mma.sync.aligned.kind::mxf4nvf4.block_scale). "
       "Found CUDA ${CUDAToolkit_VERSION}."
     )
@@ -34,7 +34,7 @@ function(blackwell_nvfp4_configure_cuda_flags OUT_GEMM_FLAGS OUT_SPEC_FLAGS)
   if(NOT CMAKE_CUDA_FLAGS MATCHES "sm_120a")
     list(APPEND _gencode_flags "-gencode=arch=compute_120a,code=sm_120a")
   endif()
-  if(BLACKWELL_NVFP4_INCLUDE_PTX AND NOT CMAKE_CUDA_FLAGS MATCHES "code=compute_120a")
+  if(BLACKWELL_TURBO_INCLUDE_PTX AND NOT CMAKE_CUDA_FLAGS MATCHES "code=compute_120a")
     list(APPEND _gencode_flags "-gencode=arch=compute_120a,code=compute_120a")
   endif()
 
@@ -43,15 +43,15 @@ function(blackwell_nvfp4_configure_cuda_flags OUT_GEMM_FLAGS OUT_SPEC_FLAGS)
   set(_ptx91_defs "")
   if(CUDAToolkit_VERSION VERSION_LESS "13.1")
     message(STATUS
-      "[blackwell-nvfp4] CUDA ${CUDAToolkit_VERSION} < 13.1: enabling exact FP16->BF16 "
-      "fallback for W4A16 e2m1 dequant (BLACKWELL_NVFP4_W4A16_NO_PTX91=1)."
+      "[blackwell-turbo] CUDA ${CUDAToolkit_VERSION} < 13.1: enabling exact FP16->BF16 "
+      "fallback for W4A16 e2m1 dequant (BLACKWELL_TURBO_W4A16_NO_PTX91=1)."
     )
-    list(APPEND _ptx91_defs "-DBLACKWELL_NVFP4_W4A16_NO_PTX91=1")
+    list(APPEND _ptx91_defs "-DBLACKWELL_TURBO_W4A16_NO_PTX91=1")
   else()
-    message(STATUS "[blackwell-nvfp4] CUDA ${CUDAToolkit_VERSION} >= 13.1: native PTX 9.1 cvt.rn.bf16x2.e2m1x2 enabled.")
+    message(STATUS "[blackwell-turbo] CUDA ${CUDAToolkit_VERSION} >= 13.1: native PTX 9.1 cvt.rn.bf16x2.e2m1x2 enabled.")
   endif()
 
-  set(_nvcc_threads "${BLACKWELL_NVFP4_NVCC_THREADS}")
+  set(_nvcc_threads "${BLACKWELL_TURBO_NVCC_THREADS}")
   if(NOT _nvcc_threads)
     set(_nvcc_threads "4")
   endif()

@@ -14,9 +14,9 @@ from typing import Dict, List
 import pytest
 import torch
 
-from blackwell_nvfp4.integrations.sglang import hybrid_spec as sgl_hybrid
-from blackwell_nvfp4.integrations.vllm import mtp_hybrid_proposer as vllm_mtp
-from blackwell_nvfp4.ops.gdn_tree import (
+from blackwell_turbo.integrations.sglang import hybrid_spec as sgl_hybrid
+from blackwell_turbo.integrations.vllm import mtp_hybrid_proposer as vllm_mtp
+from blackwell_turbo.ops.gdn_tree import (
     MagicDecSelfDraftController,
     MoESelfDraftController,
     adaptive_spec_t0_tree_accept,
@@ -604,13 +604,13 @@ def test_vllm_mtp_hybrid_registration_and_proposer_core(monkeypatch: pytest.Monk
 
 
 def test_env_resolvers_and_cuda_contracts(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("BLACKWELL_NVFP4_ADAPTIVE_SPEC_MARGIN", raising=False)
-    monkeypatch.delenv("BLACKWELL_NVFP4_MOE_SPEC_BUDGET", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_ADAPTIVE_SPEC_MARGIN", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_MOE_SPEC_BUDGET", raising=False)
     assert resolve_adaptive_spec_margin() == 0.0
     assert resolve_moe_spec_budget() == 0
 
-    monkeypatch.setenv("BLACKWELL_NVFP4_ADAPTIVE_SPEC_MARGIN", "0.85")
-    monkeypatch.setenv("BLACKWELL_NVFP4_MOE_SPEC_BUDGET", "12")
+    monkeypatch.setenv("BLACKWELL_TURBO_ADAPTIVE_SPEC_MARGIN", "0.85")
+    monkeypatch.setenv("BLACKWELL_TURBO_MOE_SPEC_BUDGET", "12")
     assert abs(resolve_adaptive_spec_margin() - 0.85) < 1e-6
     assert resolve_moe_spec_budget() == 12
 
@@ -628,7 +628,7 @@ def test_env_resolvers_and_cuda_contracts(monkeypatch: pytest.MonkeyPatch):
             assert sym in cuh, f"Missing {sym} in sm120_gdn_tree_verify.cuh"
 
         cu = (REPO_ROOT / "csrc" / "bindings" / "mtp_gdn_ops.cu").read_text(encoding="utf-8")
-        assert "TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m)" in cu
+        assert "TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m)" in cu
         for op in ("init_gdn_tree_carveouts", "gdn_tree_verify", "gdn_tree_commit"):
             assert op in cu, f"Missing {op} in mtp_gdn_ops.cu"
 
@@ -639,9 +639,9 @@ def test_no_em_dashes_in_wave2b_owned_files():
     owned = [
         "csrc/kernels/sm120_gdn_tree_verify.cuh",
         "csrc/bindings/mtp_gdn_ops.cu",
-        "python/blackwell_nvfp4/ops/gdn_tree.py",
-        "python/blackwell_nvfp4/integrations/sglang/hybrid_spec.py",
-        "python/blackwell_nvfp4/integrations/vllm/mtp_hybrid_proposer.py",
+        "python/blackwell_turbo/ops/gdn_tree.py",
+        "python/blackwell_turbo/integrations/sglang/hybrid_spec.py",
+        "python/blackwell_turbo/integrations/vllm/mtp_hybrid_proposer.py",
         "tests/test_v03_mtp_gdn.py",
     ]
     for rel in owned:
@@ -757,11 +757,11 @@ def test_fixpass2_gdn_carveouts_reset_state_and_oob_ctok_guards():
 def test_phase4d_vllm_auto_registration_and_sglang_suffix_hooks(monkeypatch: pytest.MonkeyPatch):
     """Verify Phase 4D vLLM auto-registration (MTP hybrid + MLP fusion + cuBLASLt prewarm)
     and SGLang multi-model AgSpec 3-tier suffix / boot-safety contracts."""
-    import blackwell_nvfp4
-    from blackwell_nvfp4.integrations import vllm as vllm_plugin
-    from blackwell_nvfp4.integrations.sglang import suffix_hooks as sgl_suf
-    from blackwell_nvfp4.integrations.vllm import linear_kernel as vllm_lk
-    from blackwell_nvfp4.ops.suffix import SuffixMatcher
+    import blackwell_turbo
+    from blackwell_turbo.integrations import vllm as vllm_plugin
+    from blackwell_turbo.integrations.sglang import suffix_hooks as sgl_suf
+    from blackwell_turbo.integrations.vllm import linear_kernel as vllm_lk
+    from blackwell_turbo.ops.suffix import SuffixMatcher
 
     # 1) vLLM register_vllm_mlp_fusion_pass attaches VllmInductorPass-compatible wrapper idempotently
     fake_pm_mod = types.ModuleType("vllm.compilation.pass_manager")
@@ -784,15 +784,15 @@ def test_phase4d_vllm_auto_registration_and_sglang_suffix_hooks(monkeypatch: pyt
     monkeypatch.setitem(sys.modules, "vllm.compilation", fake_comp_pkg)
     monkeypatch.setitem(sys.modules, "vllm.compilation.pass_manager", fake_pm_mod)
     monkeypatch.setattr(vllm_plugin, "_MLP_FUSION_REGISTERED", False)
-    monkeypatch.setenv("BLACKWELL_NVFP4_VLLM_MLP_FUSION", "1")
-    monkeypatch.setenv("BLACKWELL_NVFP4_MLP", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_VLLM_MLP_FUSION", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_MLP", "1")
 
     assert vllm_plugin.register_vllm_mlp_fusion_pass() is True
     pm = _FakePostGradPassManager()
     pm.configure({"model": "qwen3-32b"})
     assert len(pm.passes) == 1
     p0 = pm.passes[0]
-    assert p0.uuid() == "blackwell_nvfp4.mlp_fusion_pass.v0_3"
+    assert p0.uuid() == "blackwell_turbo.mlp_fusion_pass.v0_3"
     assert p0.is_applicable_for_range((1, 128)) is True
     # Re-configuring must not append a duplicate pass
     pm.configure({"model": "qwen3-32b"})
@@ -801,7 +801,7 @@ def test_phase4d_vllm_auto_registration_and_sglang_suffix_hooks(monkeypatch: pyt
     # 2) vLLM register() invokes both register_vllm_mlp_fusion_pass and register_vllm_mtp_hybrid_proposer
     calls: List[str] = []
     monkeypatch.setattr(vllm_plugin, "_REGISTERED", False)
-    monkeypatch.setattr(blackwell_nvfp4, "has_cuda_kernels", lambda: True)
+    monkeypatch.setattr(blackwell_turbo, "has_cuda_kernels", lambda: True)
     monkeypatch.setattr(vllm_plugin, "_mark_frontend_neutral", lambda: calls.append("neutral"))
     monkeypatch.setattr(
         vllm_plugin,
@@ -809,7 +809,7 @@ def test_phase4d_vllm_auto_registration_and_sglang_suffix_hooks(monkeypatch: pyt
         lambda: (calls.append("mlp_fusion") or True),
     )
 
-    from blackwell_nvfp4.integrations.vllm import (
+    from blackwell_turbo.integrations.vllm import (
         quant_config as vllm_qc,
         suffix_proposer as vllm_sp,
     )
@@ -875,7 +875,7 @@ def test_phase4d_vllm_auto_registration_and_sglang_suffix_hooks(monkeypatch: pyt
     assert ml_sess == 3 and cont_sess[:2] == [903, 904]
 
     # 5) register_suffix_hooks fails open with zero crash when SGLang is absent
-    monkeypatch.setenv("BLACKWELL_NVFP4_SGLANG_SUFFIX", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_SGLANG_SUFFIX", "1")
     monkeypatch.setattr(sgl_suf, "_PATCHED", False)
     monkeypatch.setitem(sys.modules, "sglang.srt.speculative.ngram_worker", None)
     spec_pkg = sys.modules.get("sglang.srt.speculative")

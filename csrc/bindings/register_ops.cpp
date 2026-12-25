@@ -1,27 +1,27 @@
 // PyTorch TORCH_LIBRARY schema declarations and CPython Stable ABI (_C) module
-// entry point for blackwell-nvfp4.
+// entry point for blackwell-turbo.
 //
-// Uses TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) so csrc/cpu/suffix_matcher.cpp
+// Uses TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) so csrc/cpu/suffix_matcher.cpp
 // can register the 8 CPU suffix_store_* ops in its own fragment without
 // duplicate-library conflicts.
 
 #include <Python.h>
 #include <torch/library.h>
 
-#if defined(BLACKWELL_NVFP4_STABLE_ABI) && __has_include(<torch/csrc/stable/library.h>)
+#if defined(BLACKWELL_TURBO_STABLE_ABI) && __has_include(<torch/csrc/stable/library.h>)
 #include <torch/csrc/stable/library.h>
 #endif
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
-#if !defined(BLACKWELL_NVFP4_CPU_ONLY)
+#if !defined(BLACKWELL_TURBO_CPU_ONLY)
 void init_w4a4_carveouts();
 void init_w4a8_carveouts();
 void init_w4a16_carveouts();
 #endif
 
 bool has_cuda_kernels_impl() {
-#if defined(BLACKWELL_NVFP4_CPU_ONLY)
+#if defined(BLACKWELL_TURBO_CPU_ONLY)
   return false;
 #else
   return true;
@@ -29,16 +29,16 @@ bool has_cuda_kernels_impl() {
 }
 
 void init_carveouts_impl() {
-#if !defined(BLACKWELL_NVFP4_CPU_ONLY)
+#if !defined(BLACKWELL_TURBO_CPU_ONLY)
   init_w4a4_carveouts();
   init_w4a8_carveouts();
   init_w4a16_carveouts();
 #endif
 }
 
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   // Lifecycle & capability queries (no tensor arguments).
   m.def("has_cuda_kernels() -> bool");
   m.def("init_carveouts() -> ()");
@@ -103,23 +103,23 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "Tensor(e!) out_next_sibling, Tensor(f!) out_local_mask) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m) {
-  m.impl("has_cuda_kernels", &blackwell_nvfp4::has_cuda_kernels_impl);
-  m.impl("init_carveouts", &blackwell_nvfp4::init_carveouts_impl);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CompositeImplicitAutograd, m) {
+  m.impl("has_cuda_kernels", &blackwell_turbo::has_cuda_kernels_impl);
+  m.impl("init_carveouts", &blackwell_turbo::init_carveouts_impl);
 }
 
 namespace {
 
-static PyMethodDef kBlackwellNvfp4Methods[] = {
+static PyMethodDef kBlackwellTurboMethods[] = {
     {nullptr, nullptr, 0, nullptr},
 };
 
-static struct PyModuleDef kBlackwellNvfp4Module = {
+static struct PyModuleDef kBlackwellTurboModule = {
     PyModuleDef_HEAD_INIT,
     "_C",
-    "Native C++/CUDA extension for blackwell-nvfp4 (registers torch.ops.blackwell_nvfp4.*).",
+    "Native C++/CUDA extension for blackwell-turbo (registers torch.ops.blackwell_turbo.*).",
     -1,
-    kBlackwellNvfp4Methods,
+    kBlackwellTurboMethods,
     nullptr,
     nullptr,
     nullptr,
@@ -129,5 +129,5 @@ static struct PyModuleDef kBlackwellNvfp4Module = {
 }  // namespace
 
 PyMODINIT_FUNC PyInit__C(void) {
-  return PyModule_Create(&kBlackwellNvfp4Module);
+  return PyModule_Create(&kBlackwellTurboModule);
 }

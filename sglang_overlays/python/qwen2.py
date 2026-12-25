@@ -468,7 +468,7 @@ class Qwen2Model(nn.Module):
             if (
                 i == last_global_idx
                 and self.pp_group.is_last_rank
-                and os.environ.get("BLACKWELL_NVFP4_SPARSE_LAST_LAYER", "0") == "1"
+                and os.environ.get("BLACKWELL_TURBO_SPARSE_LAST_LAYER", "0") == "1"
             ):
                 sparse_out = self._try_sparse_last_layer(
                     self.layers[i],
@@ -515,7 +515,7 @@ class Qwen2Model(nn.Module):
     ) -> Optional[torch.Tensor]:
         """Lossless Exact Sparse Final Layer (L=last) execution for Qwen2/Qwen3 prefill."""
         try:
-            from blackwell_nvfp4.ops.nvfp4_attn import (
+            from blackwell_turbo.ops.nvfp4_attn import (
                 IdentityResidualNorm,
                 build_dense_kv_prefix_reader,
                 is_standard_rotary_emb_safe,

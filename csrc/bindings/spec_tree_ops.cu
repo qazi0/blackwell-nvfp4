@@ -2,7 +2,7 @@
 // Zero Entropy (ZE / MZE / DICE) tree verification, and < 2 MB GPU Token Recycling.
 //
 // Preserves 100% backward compatibility with v0.2.0 `extract_dflash_tree` while
-// registering all new v0.3 ops via TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m).
+// registering all new v0.3 ops via TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m).
 
 #include "../kernels/sm120_dflash_tree.cuh"
 
@@ -17,12 +17,12 @@
 #include <string>
 #include <torch/library.h>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace {
 
 inline bool spec_tree_pdl_enabled() {
   static const bool enabled = []() {
-    const char* raw = std::getenv("BLACKWELL_NVFP4_PDL");
+    const char* raw = std::getenv("BLACKWELL_TURBO_PDL");
     if (raw == nullptr || *raw == '\0') {
       return true;
     }
@@ -775,9 +775,9 @@ void token_recycling_draft_tree_cuda(
 }
 
 }  // namespace
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def(
       "extract_dflash_tree_v3("
       "Tensor anchor_ids, Tensor? candidate_ids, Tensor? scores, "
@@ -820,13 +820,13 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "Tensor(g!) out_valid_nodes) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m) {
-  m.impl("extract_dflash_tree", &blackwell_nvfp4::extract_dflash_tree_cuda);
-  m.impl("extract_dflash_tree_v3", &blackwell_nvfp4::extract_dflash_tree_v3_cuda);
-  m.impl("ze_mze_tree_accept_topk", &blackwell_nvfp4::ze_mze_tree_accept_topk_cuda);
-  m.impl("ze_mze_tree_accept", &blackwell_nvfp4::ze_mze_tree_accept_cuda);
-  m.impl("token_recycling_update", &blackwell_nvfp4::token_recycling_update_cuda);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m) {
+  m.impl("extract_dflash_tree", &blackwell_turbo::extract_dflash_tree_cuda);
+  m.impl("extract_dflash_tree_v3", &blackwell_turbo::extract_dflash_tree_v3_cuda);
+  m.impl("ze_mze_tree_accept_topk", &blackwell_turbo::ze_mze_tree_accept_topk_cuda);
+  m.impl("ze_mze_tree_accept", &blackwell_turbo::ze_mze_tree_accept_cuda);
+  m.impl("token_recycling_update", &blackwell_turbo::token_recycling_update_cuda);
   m.impl("token_recycling_draft_linear_chain",
-         &blackwell_nvfp4::token_recycling_draft_linear_chain_cuda);
-  m.impl("token_recycling_draft_tree", &blackwell_nvfp4::token_recycling_draft_tree_cuda);
+         &blackwell_turbo::token_recycling_draft_linear_chain_cuda);
+  m.impl("token_recycling_draft_tree", &blackwell_turbo::token_recycling_draft_tree_cuda);
 }

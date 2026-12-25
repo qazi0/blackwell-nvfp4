@@ -1,7 +1,7 @@
 // PyTorch CUDA bindings for Opt-In Layer 12 TEAL Block-16/64 Activation Sparsity
 // and 100% Lossless Layer 8 TEAL-50% Self-Drafting Mask Generation on SM120a.
 //
-// Self-registers via TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m).
+// Self-registers via TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m).
 
 #include "../kernels/sm120_teal_sparse.cuh"
 
@@ -12,7 +12,7 @@
 #include <optional>
 #include <torch/library.h>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 void init_teal_carveouts() {
   teal::init_carveouts();
@@ -290,9 +290,9 @@ void teal_sparse_w4a4_gemm_cuda(
 }
 
 }  // namespace
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def("init_teal_carveouts() -> ()");
   m.def(
       "teal_block_mask_and_quant("
@@ -316,13 +316,13 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "Tensor(a!) partials, Tensor(b!) out) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m) {
-  m.impl("init_teal_carveouts", &blackwell_nvfp4::init_teal_carveouts);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CompositeImplicitAutograd, m) {
+  m.impl("init_teal_carveouts", &blackwell_turbo::init_teal_carveouts);
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m) {
-  m.impl("teal_block_mask_and_quant", &blackwell_nvfp4::teal_block_mask_and_quant_cuda);
-  m.impl("teal_self_draft_mask", &blackwell_nvfp4::teal_self_draft_mask_cuda);
-  m.impl("teal_self_draft_mask_and_quant", &blackwell_nvfp4::teal_self_draft_mask_and_quant_cuda);
-  m.impl("teal_sparse_w4a4_gemm", &blackwell_nvfp4::teal_sparse_w4a4_gemm_cuda);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m) {
+  m.impl("teal_block_mask_and_quant", &blackwell_turbo::teal_block_mask_and_quant_cuda);
+  m.impl("teal_self_draft_mask", &blackwell_turbo::teal_self_draft_mask_cuda);
+  m.impl("teal_self_draft_mask_and_quant", &blackwell_turbo::teal_self_draft_mask_and_quant_cuda);
+  m.impl("teal_sparse_w4a4_gemm", &blackwell_turbo::teal_sparse_w4a4_gemm_cuda);
 }

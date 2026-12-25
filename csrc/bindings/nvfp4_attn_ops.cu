@@ -1,5 +1,5 @@
 // PyTorch CUDA bindings for SM120a PTX 9.1 NVFP4 Global NoPE Split-KV FlashAttention.
-// Uses its own TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) so register_ops.cpp stays untouched.
+// Uses its own TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) so register_ops.cpp stays untouched.
 
 #include "../kernels/sm120_nvfp4_nope_attn.cuh"
 #include "../kernels/sm120_sparse_page_score.cuh"
@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 void init_nvfp4_attn_carveouts() {
   nvfp4_attn::init_carveouts();
@@ -41,7 +41,7 @@ namespace {
 
 inline bool attn_pdl_enabled() {
   static const bool enabled = []() {
-    const char* raw = std::getenv("BLACKWELL_NVFP4_PDL");
+    const char* raw = std::getenv("BLACKWELL_TURBO_PDL");
     if (raw == nullptr || *raw == '\0') {
       return true;
     }
@@ -1379,9 +1379,9 @@ void nvfp4_cascade_prefix_merge_cuda(
 }
 
 }  // namespace
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def("init_nvfp4_attn_carveouts() -> ()");
   m.def(
       "nvfp4_nope_attn("
@@ -1440,17 +1440,17 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "Tensor(a!) out, Tensor(b!)? lse_out=None, bool lse_is_log2=True) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m) {
-  m.impl("init_nvfp4_attn_carveouts", &blackwell_nvfp4::init_nvfp4_attn_carveouts);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CompositeImplicitAutograd, m) {
+  m.impl("init_nvfp4_attn_carveouts", &blackwell_turbo::init_nvfp4_attn_carveouts);
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m) {
-  m.impl("nvfp4_nope_attn", &blackwell_nvfp4::nvfp4_nope_attn_cuda);
-  m.impl("bf16_swa_attn", &blackwell_nvfp4::bf16_swa_attn_cuda);
-  m.impl("nvfp4_nope_attn_v3", &blackwell_nvfp4::nvfp4_nope_attn_v3_cuda);
-  m.impl("update_kv_page_bounds_fp8", &blackwell_nvfp4::update_kv_page_bounds_fp8_cuda);
-  m.impl("sparse_page_score_topk", &blackwell_nvfp4::sparse_page_score_topk_cuda);
-  m.impl("fp8_prefill_attn", &blackwell_nvfp4::fp8_prefill_attn_cuda);
-  m.impl("xattn_fp8_prefill_attn", &blackwell_nvfp4::xattn_fp8_prefill_attn_cuda);
-  m.impl("nvfp4_cascade_prefix_merge", &blackwell_nvfp4::nvfp4_cascade_prefix_merge_cuda);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m) {
+  m.impl("nvfp4_nope_attn", &blackwell_turbo::nvfp4_nope_attn_cuda);
+  m.impl("bf16_swa_attn", &blackwell_turbo::bf16_swa_attn_cuda);
+  m.impl("nvfp4_nope_attn_v3", &blackwell_turbo::nvfp4_nope_attn_v3_cuda);
+  m.impl("update_kv_page_bounds_fp8", &blackwell_turbo::update_kv_page_bounds_fp8_cuda);
+  m.impl("sparse_page_score_topk", &blackwell_turbo::sparse_page_score_topk_cuda);
+  m.impl("fp8_prefill_attn", &blackwell_turbo::fp8_prefill_attn_cuda);
+  m.impl("xattn_fp8_prefill_attn", &blackwell_turbo::xattn_fp8_prefill_attn_cuda);
+  m.impl("nvfp4_cascade_prefix_merge", &blackwell_turbo::nvfp4_cascade_prefix_merge_cuda);
 }

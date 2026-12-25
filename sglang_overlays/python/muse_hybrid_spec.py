@@ -69,7 +69,7 @@ from sglang.srt.speculative.muse_tree_graph_runner import (
 )
 
 try:
-    from blackwell_nvfp4.ops.tree import (
+    from blackwell_turbo.ops.tree import (
         ACCEPT_MODE_MZE as _BW_ACCEPT_MODE_MZE,
         ACCEPT_MODE_ZE as _BW_ACCEPT_MODE_ZE,
         TREE_SCORE_DICE as _BW_TREE_SCORE_DICE,
@@ -80,13 +80,13 @@ try:
         resolve_spec_mode as _bw_resolve_spec_mode,
         resolve_ze_beta as _bw_resolve_ze_beta,
     )
-    from blackwell_nvfp4.ops.suffix import (
+    from blackwell_turbo.ops.suffix import (
         compute_proportional_graft_cap as _bw_compute_graft_cap,
     )
-    from blackwell_nvfp4.ops.suffix_shadow import (
+    from blackwell_turbo.ops.suffix_shadow import (
         ForcedTokenExtractor as _BWForcedTokenExtractor,
     )
-    from blackwell_nvfp4.ops.step_controller import (
+    from blackwell_turbo.ops.step_controller import (
         PinnedSpecStepController as _BWPinnedSpecStepController,
         fused_verify_plan_prepare_out as _bw_fused_verify_plan_prepare_out,
     )
@@ -105,17 +105,17 @@ except Exception:  # pragma: no cover - standalone overlay fallback
     _bw_fused_verify_plan_prepare_out = None  # type: ignore[assignment]
 
     def _bw_resolve_spec_mode() -> str:
-        raw = os.environ.get("BLACKWELL_NVFP4_SPEC_MODE", "ze").strip().lower()
+        raw = os.environ.get("BLACKWELL_TURBO_SPEC_MODE", "ze").strip().lower()
         return raw if raw in ("standard", "ze", "mze", "dice") else "ze"
 
     def _bw_resolve_ze_beta() -> float:
         try:
-            return float(os.environ.get("BLACKWELL_NVFP4_ZE_BETA", "0.25"))
+            return float(os.environ.get("BLACKWELL_TURBO_ZE_BETA", "0.25"))
         except Exception:
             return 0.25
 
     def _bw_resolve_adaptive_k() -> bool:
-        return os.environ.get("BLACKWELL_NVFP4_ADAPTIVE_K", "1").strip().lower() in (
+        return os.environ.get("BLACKWELL_TURBO_ADAPTIVE_K", "1").strip().lower() in (
             "1",
             "true",
             "yes",
@@ -304,7 +304,7 @@ class MuseHybridSpecController:
         self._shadow_seeder = None
         if self.suffix_lookup is not None:
             try:
-                from blackwell_nvfp4.ops.suffix_shadow import (
+                from blackwell_turbo.ops.suffix_shadow import (
                     AsyncShadowSeeder,
                     load_shadow_profile,
                     shadow_enabled,
@@ -714,7 +714,7 @@ class MuseHybridSpecController:
             return 0, None
         backend = getattr(self.suffix_lookup, "_backend", None)
         store_id = int(getattr(backend, "store_id", 0) or 0)
-        ns = getattr(torch.ops, "blackwell_nvfp4", None)
+        ns = getattr(torch.ops, "blackwell_turbo", None)
         return store_id, ns
 
     @staticmethod
@@ -1031,7 +1031,7 @@ class MuseHybridSpecController:
         self._reap_prefill_orphans(cur_rids)
 
         # Zero-copy native tensor fast path: pass already-allocated pinned CPU
-        # tensors straight into torch.ops.blackwell_nvfp4.suffix_store_sync_and_match_batch
+        # tensors straight into torch.ops.blackwell_turbo.suffix_store_sync_and_match_batch
         # (or ctypes C-ABI via data_ptr()) and write continuations directly into a
         # 2-slot pinned output ring with zero `.tolist()` round-trip.
         if self.suffix_lookup.is_native:
@@ -2098,7 +2098,7 @@ class MuseHybridSpecController:
         Eliminates 7-9 redundant per-round `cudaMemcpyAsync` H2D copies in steady-state
         T=1.0 ZE/MZE decode while preserving bit-exact outputs and fallback parity.
         """
-        ns = getattr(torch.ops, "blackwell_nvfp4", None)
+        ns = getattr(torch.ops, "blackwell_turbo", None)
         can_direct = (
             getattr(self, "_is_cuda_device", torch.device(self.device).type == "cuda")
             and ns is not None
@@ -2316,7 +2316,7 @@ class MuseHybridSpecController:
 
         Eliminates 4 redundant H2D `cudaMemcpyAsync` calls per round on steady-state T=1.0.
         """
-        ns = getattr(torch.ops, "blackwell_nvfp4", None)
+        ns = getattr(torch.ops, "blackwell_turbo", None)
         can_direct = (
             getattr(self, "_is_cuda_device", torch.device(self.device).type == "cuda")
             and ns is not None
@@ -3024,7 +3024,7 @@ class MuseHybridSpecController:
                 ze_logits_arg = logits
                 logits_2d = logits.view(bs * V, -1)
                 vocab_n = int(logits_2d.shape[-1])
-                bw_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+                bw_ns = getattr(torch.ops, "blackwell_turbo", None)
                 if (
                     logits_2d.is_cuda
                     and logits_2d.dtype == torch.bfloat16

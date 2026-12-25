@@ -6,7 +6,7 @@ Qwen3.8-27B, Qwen3.5-9B, Gemma-4-31B) across stock SGLang and stock vLLM:
 
   1. `stock_ar`         : Stock autoregressive decode (no speculation, no plugin)
   2. `stock_suffix`     : Stock built-in NGRAM (SGLang) / Suffix (vLLM), no plugin
-  3. `blackwell_suffix` : `blackwell-nvfp4` 256K C++20 suffix plugin + SM120a
+  3. `blackwell_suffix` : `blackwell-turbo` 256K C++20 suffix plugin + SM120a
                           `M <= 64` W4A4 verify kernels (zero overlays)
 
 Workloads:

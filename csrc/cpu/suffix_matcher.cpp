@@ -1,5 +1,5 @@
 // Bare-metal C++20 Stage-0 suffix / prompt-lookup matcher implementation,
-// C-ABI exports, and PyTorch torch.ops.blackwell_nvfp4 registration.
+// C-ABI exports, and PyTorch torch.ops.blackwell_turbo registration.
 
 #include "suffix_matcher.hpp"
 
@@ -8,16 +8,16 @@
 #include <cstring>
 #include <unordered_map>
 
-#if !defined(BLACKWELL_NVFP4_WITH_TORCH) && defined(TORCH_API_INCLUDE_EXTENSION_H)
-#define BLACKWELL_NVFP4_WITH_TORCH 1
+#if !defined(BLACKWELL_TURBO_WITH_TORCH) && defined(TORCH_API_INCLUDE_EXTENSION_H)
+#define BLACKWELL_TURBO_WITH_TORCH 1
 #endif
 
-#ifdef BLACKWELL_NVFP4_WITH_TORCH
+#ifdef BLACKWELL_TURBO_WITH_TORCH
 #include <ATen/ATen.h>
 #include <torch/library.h>
 #endif
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 // ---------------------------------------------------------------------------
 // FlatGram3Map
@@ -1899,7 +1899,7 @@ std::shared_ptr<SuffixMatcherEngine> suffix_store_get(int64_t store_id) {
   return it->second;
 }
 
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
 // ---------------------------------------------------------------------------
 // C-ABI Exports
@@ -1909,21 +1909,21 @@ extern "C" {
 
 BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_create(int64_t max_requests,
                                                    int64_t max_prompt_tokens) {
-  return blackwell_nvfp4::suffix_store_create_impl(max_requests, max_prompt_tokens);
+  return blackwell_turbo::suffix_store_create_impl(max_requests, max_prompt_tokens);
 }
 
 BWNVFP4_EXPORT void bwnvfp4_suffix_store_destroy(int64_t store_id) {
-  blackwell_nvfp4::suffix_store_destroy_impl(store_id);
+  blackwell_turbo::suffix_store_destroy_impl(store_id);
 }
 
 BWNVFP4_EXPORT void bwnvfp4_suffix_store_clear(int64_t store_id) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->clear();
   }
 }
 
 BWNVFP4_EXPORT void bwnvfp4_suffix_store_erase(int64_t store_id, int64_t req_key) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->erase(req_key);
   }
 }
@@ -1931,7 +1931,7 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_erase(int64_t store_id, int64_t req_key
 BWNVFP4_EXPORT void bwnvfp4_suffix_store_seed_i64(int64_t store_id, int64_t req_key,
                                                   const int64_t* tokens,
                                                   int64_t num_tokens) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->seed_i64(req_key, tokens, num_tokens);
   }
 }
@@ -1939,7 +1939,7 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_seed_i64(int64_t store_id, int64_t req_
 BWNVFP4_EXPORT void bwnvfp4_suffix_store_seed_i32(int64_t store_id, int64_t req_key,
                                                   const int32_t* tokens,
                                                   int64_t num_tokens) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->seed_i32(req_key, tokens, num_tokens);
   }
 }
@@ -1948,7 +1948,7 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_seed_shadow_i64(int64_t store_id,
                                                          int64_t req_key,
                                                          const int64_t* tokens,
                                                          int64_t num_tokens) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->seed_shadow_i64(req_key, tokens, num_tokens);
   }
 }
@@ -1957,7 +1957,7 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_seed_shadow_i32(int64_t store_id,
                                                          int64_t req_key,
                                                          const int32_t* tokens,
                                                          int64_t num_tokens) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->seed_shadow_i32(req_key, tokens, num_tokens);
   }
 }
@@ -1969,7 +1969,7 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_configure_markers(
     const int32_t* divider_lens, int64_t num_dividers,
     const int64_t* newline_ids, int64_t num_newline_ids,
     const int64_t* newline_pairs, int64_t num_newline_pairs) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->configure_markers(json_open_flat, json_open_flat_len, json_open_lens,
                            num_json_open, divider_flat, divider_flat_len, divider_lens,
                            num_dividers, newline_ids, num_newline_ids, newline_pairs,
@@ -1980,7 +1980,7 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_configure_markers(
 BWNVFP4_EXPORT void bwnvfp4_suffix_store_append_i64(int64_t store_id, int64_t req_key,
                                                     const int64_t* tokens,
                                                     int64_t num_tokens) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->append_i64(req_key, tokens, num_tokens);
   }
 }
@@ -1988,7 +1988,7 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_append_i64(int64_t store_id, int64_t re
 BWNVFP4_EXPORT void bwnvfp4_suffix_store_append_i32(int64_t store_id, int64_t req_key,
                                                     const int32_t* tokens,
                                                     int64_t num_tokens) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->append_i32(req_key, tokens, num_tokens);
   }
 }
@@ -1998,7 +1998,7 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_record_outcome(int64_t store_id,
                                                         int32_t mode_id,
                                                         int32_t match_len,
                                                         int32_t accept_len) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->record_outcome(req_key, mode_id, match_len, accept_len);
   }
 }
@@ -2007,7 +2007,7 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_match_batch(
     int64_t store_id, int64_t batch_size, const int64_t* req_keys,
     const int64_t* anchor_ids, int32_t max_draft, int32_t min_match,
     int64_t* out_cont_tokens, int32_t* out_meta) {
-  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  auto eng = blackwell_turbo::suffix_store_get(store_id);
   if (!eng) {
     if (out_meta != nullptr && batch_size > 0) {
       std::memset(out_meta, 0, static_cast<size_t>(batch_size) * 5u * sizeof(int32_t));
@@ -2024,7 +2024,7 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_sync_and_match_batch(
     const int32_t* prev_mode_ids, const int32_t* prev_match_lens,
     const int64_t* anchor_ids, int32_t max_draft, int32_t min_match,
     int64_t* out_cont_tokens, int32_t* out_meta) {
-  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  auto eng = blackwell_turbo::suffix_store_get(store_id);
   if (!eng) {
     if (out_meta != nullptr && batch_size > 0) {
       std::memset(out_meta, 0, static_cast<size_t>(batch_size) * 5u * sizeof(int32_t));
@@ -2037,25 +2037,25 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_sync_and_match_batch(
 }
 
 BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_active_requests(int64_t store_id) {
-  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  auto eng = blackwell_turbo::suffix_store_get(store_id);
   return eng ? eng->active_requests() : 0;
 }
 
 BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_request_len(int64_t store_id,
                                                         int64_t req_key) {
-  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  auto eng = blackwell_turbo::suffix_store_get(store_id);
   return eng ? eng->request_len(req_key) : -1;
 }
 
 BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_shadow_count(int64_t store_id,
                                                          int64_t req_key) {
-  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  auto eng = blackwell_turbo::suffix_store_get(store_id);
   return eng ? eng->shadow_arena_count(req_key) : 0;
 }
 
 BWNVFP4_EXPORT void bwnvfp4_suffix_store_bind_session(int64_t store_id, int64_t req_key,
                                                       int64_t session_key) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->bind_session(req_key, session_key);
   }
 }
@@ -2064,7 +2064,7 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_session_append_i64(int64_t store_id,
                                                             int64_t session_key,
                                                             const int64_t* tokens,
                                                             int64_t num_tokens) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->session_append_i64(session_key, tokens, num_tokens);
   }
 }
@@ -2073,21 +2073,21 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_session_seed_shadow_i64(int64_t store_i
                                                                  int64_t session_key,
                                                                  const int64_t* tokens,
                                                                  int64_t num_tokens) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->session_seed_shadow_i64(session_key, tokens, num_tokens);
   }
 }
 
 BWNVFP4_EXPORT void bwnvfp4_suffix_store_session_erase(int64_t store_id,
                                                        int64_t session_key) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->session_erase(session_key);
   }
 }
 
 BWNVFP4_EXPORT void bwnvfp4_suffix_store_bind_workspace(int64_t store_id, int64_t req_key,
                                                         int64_t workspace_key) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->bind_workspace(req_key, workspace_key);
   }
 }
@@ -2096,14 +2096,14 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_workspace_seed_i64(int64_t store_id,
                                                             int64_t workspace_key,
                                                             const int64_t* tokens,
                                                             int64_t num_tokens) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->workspace_seed_i64(workspace_key, tokens, num_tokens);
   }
 }
 
 BWNVFP4_EXPORT void bwnvfp4_suffix_store_workspace_erase(int64_t store_id,
                                                          int64_t workspace_key) {
-  if (auto eng = blackwell_nvfp4::suffix_store_get(store_id)) {
+  if (auto eng = blackwell_turbo::suffix_store_get(store_id)) {
     eng->workspace_erase(workspace_key);
   }
 }
@@ -2111,35 +2111,35 @@ BWNVFP4_EXPORT void bwnvfp4_suffix_store_workspace_erase(int64_t store_id,
 BWNVFP4_EXPORT int32_t bwnvfp4_suffix_store_graft_cap(int64_t store_id, int64_t req_key,
                                                       int32_t match_len,
                                                       int32_t max_graft) {
-  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  auto eng = blackwell_turbo::suffix_store_get(store_id);
   return eng ? eng->compute_graft_cap(req_key, match_len, max_graft) : 0;
 }
 
 BWNVFP4_EXPORT float bwnvfp4_suffix_store_get_graft_alpha(int64_t store_id,
                                                           int64_t req_key) {
-  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
-  return eng ? eng->get_graft_alpha(req_key) : blackwell_nvfp4::kSuffixDefaultGraftAlpha;
+  auto eng = blackwell_turbo::suffix_store_get(store_id);
+  return eng ? eng->get_graft_alpha(req_key) : blackwell_turbo::kSuffixDefaultGraftAlpha;
 }
 
 BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_active_sessions(int64_t store_id) {
-  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  auto eng = blackwell_turbo::suffix_store_get(store_id);
   return eng ? eng->active_sessions() : 0;
 }
 
 BWNVFP4_EXPORT int64_t bwnvfp4_suffix_store_active_workspaces(int64_t store_id) {
-  auto eng = blackwell_nvfp4::suffix_store_get(store_id);
+  auto eng = blackwell_turbo::suffix_store_get(store_id);
   return eng ? eng->active_workspaces() : 0;
 }
 
 }  // extern "C"
 
 // ---------------------------------------------------------------------------
-// PyTorch Custom Op Registration (torch.ops.blackwell_nvfp4.suffix_store_*)
+// PyTorch Custom Op Registration (torch.ops.blackwell_turbo.suffix_store_*)
 // ---------------------------------------------------------------------------
 
-#ifdef BLACKWELL_NVFP4_WITH_TORCH
+#ifdef BLACKWELL_TURBO_WITH_TORCH
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace {
 
 int64_t torch_suffix_store_create(int64_t max_requests, int64_t max_prompt_tokens) {
@@ -2480,9 +2480,9 @@ double torch_suffix_store_get_graft_alpha(int64_t store_id, int64_t req_key) {
 }
 
 }  // namespace
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def("suffix_store_create(int max_requests, int max_prompt_tokens) -> int");
   m.def("suffix_store_destroy(int store_id) -> ()");
   m.def("suffix_store_clear(int store_id) -> ()");
@@ -2528,39 +2528,39 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
   m.def("suffix_store_get_graft_alpha(int store_id, int req_key) -> float");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m) {
-  m.impl("suffix_store_create", &blackwell_nvfp4::torch_suffix_store_create);
-  m.impl("suffix_store_destroy", &blackwell_nvfp4::torch_suffix_store_destroy);
-  m.impl("suffix_store_clear", &blackwell_nvfp4::torch_suffix_store_clear);
-  m.impl("suffix_store_erase", &blackwell_nvfp4::torch_suffix_store_erase);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CompositeImplicitAutograd, m) {
+  m.impl("suffix_store_create", &blackwell_turbo::torch_suffix_store_create);
+  m.impl("suffix_store_destroy", &blackwell_turbo::torch_suffix_store_destroy);
+  m.impl("suffix_store_clear", &blackwell_turbo::torch_suffix_store_clear);
+  m.impl("suffix_store_erase", &blackwell_turbo::torch_suffix_store_erase);
   m.impl("suffix_store_record_outcome",
-         &blackwell_nvfp4::torch_suffix_store_record_outcome);
-  m.impl("suffix_store_bind_session", &blackwell_nvfp4::torch_suffix_store_bind_session);
-  m.impl("suffix_store_session_erase", &blackwell_nvfp4::torch_suffix_store_session_erase);
+         &blackwell_turbo::torch_suffix_store_record_outcome);
+  m.impl("suffix_store_bind_session", &blackwell_turbo::torch_suffix_store_bind_session);
+  m.impl("suffix_store_session_erase", &blackwell_turbo::torch_suffix_store_session_erase);
   m.impl("suffix_store_bind_workspace",
-         &blackwell_nvfp4::torch_suffix_store_bind_workspace);
+         &blackwell_turbo::torch_suffix_store_bind_workspace);
   m.impl("suffix_store_workspace_erase",
-         &blackwell_nvfp4::torch_suffix_store_workspace_erase);
-  m.impl("suffix_store_graft_cap", &blackwell_nvfp4::torch_suffix_store_graft_cap);
+         &blackwell_turbo::torch_suffix_store_workspace_erase);
+  m.impl("suffix_store_graft_cap", &blackwell_turbo::torch_suffix_store_graft_cap);
   m.impl("suffix_store_get_graft_alpha",
-         &blackwell_nvfp4::torch_suffix_store_get_graft_alpha);
+         &blackwell_turbo::torch_suffix_store_get_graft_alpha);
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CPU, m) {
-  m.impl("suffix_store_seed", &blackwell_nvfp4::torch_suffix_store_seed);
-  m.impl("suffix_store_seed_shadow", &blackwell_nvfp4::torch_suffix_store_seed_shadow);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CPU, m) {
+  m.impl("suffix_store_seed", &blackwell_turbo::torch_suffix_store_seed);
+  m.impl("suffix_store_seed_shadow", &blackwell_turbo::torch_suffix_store_seed_shadow);
   m.impl("suffix_store_configure_markers",
-         &blackwell_nvfp4::torch_suffix_store_configure_markers);
-  m.impl("suffix_store_append", &blackwell_nvfp4::torch_suffix_store_append);
-  m.impl("suffix_store_match_batch", &blackwell_nvfp4::torch_suffix_store_match_batch);
+         &blackwell_turbo::torch_suffix_store_configure_markers);
+  m.impl("suffix_store_append", &blackwell_turbo::torch_suffix_store_append);
+  m.impl("suffix_store_match_batch", &blackwell_turbo::torch_suffix_store_match_batch);
   m.impl("suffix_store_sync_and_match_batch",
-         &blackwell_nvfp4::torch_suffix_store_sync_and_match_batch);
+         &blackwell_turbo::torch_suffix_store_sync_and_match_batch);
   m.impl("suffix_store_session_append",
-         &blackwell_nvfp4::torch_suffix_store_session_append);
+         &blackwell_turbo::torch_suffix_store_session_append);
   m.impl("suffix_store_session_seed_shadow",
-         &blackwell_nvfp4::torch_suffix_store_session_seed_shadow);
+         &blackwell_turbo::torch_suffix_store_session_seed_shadow);
   m.impl("suffix_store_workspace_seed",
-         &blackwell_nvfp4::torch_suffix_store_workspace_seed);
+         &blackwell_turbo::torch_suffix_store_workspace_seed);
 }
 
-#endif  // BLACKWELL_NVFP4_WITH_TORCH
+#endif  // BLACKWELL_TURBO_WITH_TORCH

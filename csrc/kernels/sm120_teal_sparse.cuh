@@ -24,7 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace teal {
 
 constexpr uint32_t kMaxTealM = 16u;
@@ -996,4 +996,4 @@ inline void init_carveouts() {
 }
 
 }  // namespace teal
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

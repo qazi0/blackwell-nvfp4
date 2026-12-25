@@ -6,16 +6,16 @@ requires = [
 build-backend = "scikit_build_core.build"
 
 [project]
-name = "blackwell-nvfp4"
+name = "blackwell-turbo"
 version = "0.3.0"
-description = "SM120a Blackwell Dense NVFP4 (W4A4/W4A8/W4A16) PTX Kernels And Hybrid Speculative Ops"
+description = "SM120a Blackwell CUDA/PTX Kernels (NVFP4, FP8, INT8), Split-KV Attention, And Hybrid Speculative Decoding"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
 authors = [
-    { name = "blackwell-nvfp4 Contributors" },
+    { name = "Blackwell Turbo Contributors" },
 ]
-keywords = ["cuda", "blackwell", "sm120", "nvfp4", "pytorch", "sglang", "vllm", "speculative-decoding"]
+keywords = ["cuda", "blackwell", "sm120", "nvfp4", "fp8", "int8", "pytorch", "sglang", "vllm", "speculative-decoding"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -43,18 +43,18 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/qazi0/blackwell-nvfp4"
-Repository = "https://github.com/qazi0/blackwell-nvfp4"
-Issues = "https://github.com/qazi0/blackwell-nvfp4/issues"
+Homepage = "https://github.com/qazi0/blackwell-turbo"
+Repository = "https://github.com/qazi0/blackwell-turbo"
+Issues = "https://github.com/qazi0/blackwell-turbo/issues"
 
 [project.scripts]
-blackwell-nvfp4 = "blackwell_nvfp4.cli:main"
+blackwell-turbo = "blackwell_turbo.cli:main"
 
 [project.entry-points."sglang.srt.plugins"]
-blackwell_nvfp4 = "blackwell_nvfp4.integrations.sglang:register"
+blackwell_turbo = "blackwell_turbo.integrations.sglang:register"
 
 [project.entry-points."vllm.general_plugins"]
-blackwell_nvfp4 = "blackwell_nvfp4.integrations.vllm:register"
+blackwell_turbo = "blackwell_turbo.integrations.vllm:register"
 
 [tool.scikit-build]
 cmake.build-type = "Release"
@@ -62,17 +62,17 @@ cmake.version = ">=3.26"
 ninja.version = ">=1.11"
 minimum-version = "build-system.requires"
 wheel.py-api = "cp311"
-wheel.packages = ["python/blackwell_nvfp4"]
+wheel.packages = ["python/blackwell_turbo"]
 wheel.license-files = ["LICENSE"]
 build-dir = "build/{wheel_tag}"
 editable.mode = "redirect"
 editable.rebuild = true
 
 [tool.scikit-build.cmake.define]
-BLACKWELL_NVFP4_CPU_ONLY = { env = "BLACKWELL_NVFP4_CPU_ONLY", default = "OFF" }
-BLACKWELL_NVFP4_INCLUDE_PTX = { env = "BLACKWELL_NVFP4_INCLUDE_PTX", default = "OFF" }
-BLACKWELL_NVFP4_USE_STABLE_ABI = { env = "BLACKWELL_NVFP4_USE_STABLE_ABI", default = "OFF" }
-BLACKWELL_NVFP4_NVCC_THREADS = { env = "BLACKWELL_NVFP4_NVCC_THREADS", default = "4" }
+BLACKWELL_TURBO_CPU_ONLY = { env = "BLACKWELL_TURBO_CPU_ONLY", default = "OFF" }
+BLACKWELL_TURBO_INCLUDE_PTX = { env = "BLACKWELL_TURBO_INCLUDE_PTX", default = "OFF" }
+BLACKWELL_TURBO_USE_STABLE_ABI = { env = "BLACKWELL_TURBO_USE_STABLE_ABI", default = "OFF" }
+BLACKWELL_TURBO_NVCC_THREADS = { env = "BLACKWELL_TURBO_NVCC_THREADS", default = "4" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

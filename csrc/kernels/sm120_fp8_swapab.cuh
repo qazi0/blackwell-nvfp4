@@ -22,7 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace fp8 {
 
 __device__ __forceinline__ float rcp_approx(float x) {
@@ -1143,4 +1143,4 @@ inline void init_carveouts() {
 }
 
 }  // namespace fp8
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

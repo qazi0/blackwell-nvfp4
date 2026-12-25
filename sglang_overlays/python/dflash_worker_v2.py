@@ -112,7 +112,7 @@ from sglang.srt.speculative.dflash_utils import (
 )
 
 try:
-    from blackwell_nvfp4.ops.tree import (
+    from blackwell_turbo.ops.tree import (
         ACCEPT_MODE_MZE as _BW_ACCEPT_MODE_MZE,
         ACCEPT_MODE_ZE as _BW_ACCEPT_MODE_ZE,
         resolve_adaptive_k_enabled as _bw_resolve_adaptive_k,
@@ -125,17 +125,17 @@ except Exception:  # pragma: no cover - standalone overlay fallback
     _BW_ACCEPT_MODE_MZE = 1
 
     def _bw_resolve_spec_mode() -> str:
-        raw = os.environ.get("BLACKWELL_NVFP4_SPEC_MODE", "ze").strip().lower()
+        raw = os.environ.get("BLACKWELL_TURBO_SPEC_MODE", "ze").strip().lower()
         return raw if raw in ("standard", "ze", "mze", "dice") else "ze"
 
     def _bw_resolve_ze_beta() -> float:
         try:
-            return float(os.environ.get("BLACKWELL_NVFP4_ZE_BETA", "0.25"))
+            return float(os.environ.get("BLACKWELL_TURBO_ZE_BETA", "0.25"))
         except Exception:
             return 0.25
 
     def _bw_resolve_adaptive_k() -> bool:
-        return os.environ.get("BLACKWELL_NVFP4_ADAPTIVE_K", "1").strip().lower() in (
+        return os.environ.get("BLACKWELL_TURBO_ADAPTIVE_K", "1").strip().lower() in (
             "1",
             "true",
             "yes",
@@ -165,7 +165,7 @@ except Exception:  # pragma: no cover - standalone overlay fallback
         return max(1, min(raw, max(1, int(max_token_budget) // b))), use_tree
 
 try:
-    from blackwell_nvfp4.ops.step_controller import (
+    from blackwell_turbo.ops.step_controller import (
         PinnedSpecStepController as _BWPinnedSpecStepController,
         fused_verify_plan_prepare_out as _bw_fused_verify_plan_prepare_out,
     )
@@ -174,7 +174,7 @@ except Exception:  # pragma: no cover - standalone overlay fallback
     _bw_fused_verify_plan_prepare_out = None  # type: ignore[assignment]
 
 try:
-    from blackwell_nvfp4.ops.cond_graph import (
+    from blackwell_turbo.ops.cond_graph import (
         STOP_NONE as _BW_STOP_NONE,
         CondWhileDeviceBuffers as _BWCondWhileDeviceBuffers,
         RingPollBatch as _BWRingPollBatch,
@@ -192,7 +192,7 @@ except Exception:  # pragma: no cover - standalone overlay fallback
 
 
 try:
-    from blackwell_nvfp4.ops.vocab_topk import (
+    from blackwell_turbo.ops.vocab_topk import (
         vocab_topk_warmup as _bw_vocab_topk_warmup,
     )
 except Exception:  # pragma: no cover - standalone overlay fallback
@@ -234,7 +234,7 @@ def _fast_draft_lm_head_logits(
     mode = (
         backend
         if backend is not None
-        else os.environ.get("BLACKWELL_NVFP4_DRAFT_LMHEAD_BACKEND", "auto")
+        else os.environ.get("BLACKWELL_TURBO_DRAFT_LMHEAD_BACKEND", "auto")
     ).strip().lower()
     if mode in ("0", "off", "false", "marlin", "disabled"):
         return None
@@ -242,7 +242,7 @@ def _fast_draft_lm_head_logits(
     if cublaslt_min_m is None:
         try:
             min_m_clt = max(
-                1, int(os.environ.get("BLACKWELL_NVFP4_DRAFT_LMHEAD_CUBLASLT_MIN_M", "33"))
+                1, int(os.environ.get("BLACKWELL_TURBO_DRAFT_LMHEAD_CUBLASLT_MIN_M", "33"))
             )
         except ValueError:
             min_m_clt = 33
@@ -261,7 +261,7 @@ def _fast_draft_lm_head_logits(
         runner = getattr(lm_head, "_a16_cublaslt_runner", None)
         if runner is None:
             try:
-                from blackwell_nvfp4.integrations.sglang.linear_hooks import (
+                from blackwell_turbo.integrations.sglang.linear_hooks import (
                     run_a16_dynamic_cublaslt_nvfp4 as runner,
                 )
 
@@ -273,7 +273,7 @@ def _fast_draft_lm_head_logits(
     def _try_t4c() -> Optional[torch.Tensor]:
         if m > 64 or (n % 64) != 0 or (k % 128) != 0:
             return None
-        op_ns = getattr(getattr(torch, "ops", None), "blackwell_nvfp4", None)
+        op_ns = getattr(getattr(torch, "ops", None), "blackwell_turbo", None)
         if op_ns is None or not hasattr(op_ns, "w4a16_gemm"):
             return None
         try:
@@ -313,7 +313,7 @@ def _fast_draft_candidates_topk64(
     captured DFlash-2 draft CUDA graph. Returns `(candidate_ids_i64[M, top_k],
     unary_logits_f32[M, top_k])` or `None` to fall back to `compute_candidates`.
     """
-    if os.environ.get("BLACKWELL_NVFP4_FAST_DRAFT_LMHEAD", "1").strip().lower() in (
+    if os.environ.get("BLACKWELL_TURBO_FAST_DRAFT_LMHEAD", "1").strip().lower() in (
         "0",
         "false",
         "no",
@@ -363,7 +363,7 @@ def _fast_draft_candidates_topk64(
         logits = logits[:, :org_vocab].contiguous()
 
     m, vocab_n = int(logits.shape[0]), int(logits.shape[1])
-    bw_ns = getattr(getattr(torch, "ops", None), "blackwell_nvfp4", None)
+    bw_ns = getattr(getattr(torch, "ops", None), "blackwell_turbo", None)
     if (
         vocab_n >= 64
         and logits.dtype == torch.bfloat16
@@ -533,7 +533,7 @@ class _DraftBlockPrepGraphRunner:
     def __init__(self, worker) -> None:
         self.worker = worker
         self.enabled = (
-            os.environ.get("BLACKWELL_NVFP4_DRAFT_PREP_GRAPH", "1")
+            os.environ.get("BLACKWELL_TURBO_DRAFT_PREP_GRAPH", "1")
             .strip()
             .lower()
             not in ("0", "false", "no", "off")
@@ -835,7 +835,7 @@ class _DraftBlockPrepGraphRunner:
 class _DFlashCondWhileRuntime:
     """Steady-state CUDA 13.4 `While` + `PinnedTokenRing` runtime adapter for DFlashWorkerV2.
 
-    Wires `blackwell_nvfp4.ops.cond_graph.SGLangCondWhileAdapter` and C++20
+    Wires `blackwell_turbo.ops.cond_graph.SGLangCondWhileAdapter` and C++20
     `PinnedSpecStepController` directly into `DFlashWorkerV2` for steady-state decode
     (`c=1` and `c<=16`). Enforces KV page-table boundaries via `kv_page_capacity`
     so multi-round device loops never write past allocated KV slots, and automatically
@@ -854,7 +854,7 @@ class _DFlashCondWhileRuntime:
         force_eager_fallback: bool = False,
     ) -> None:
         if _BWSGLangCondWhileAdapter is None:
-            raise RuntimeError("blackwell_nvfp4.ops.cond_graph is unavailable")
+            raise RuntimeError("blackwell_turbo.ops.cond_graph is unavailable")
         self.adapter = _BWSGLangCondWhileAdapter(
             max_rounds=max_rounds,
             max_bs=max_bs,
@@ -1935,7 +1935,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._adaptive_k_enabled = _bw_resolve_adaptive_k()
         try:
             self._adaptive_k_max_budget = max(
-                16, int(os.environ.get("BLACKWELL_NVFP4_ADAPTIVE_K_BUDGET", "192"))
+                16, int(os.environ.get("BLACKWELL_TURBO_ADAPTIVE_K_BUDGET", "192"))
             )
         except Exception:
             self._adaptive_k_max_budget = 192
@@ -2064,7 +2064,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._cond_while_runtime: Optional[_DFlashCondWhileRuntime] = None
         if (
-            os.environ.get("BLACKWELL_NVFP4_COND_WHILE_DECODE", "0")
+            os.environ.get("BLACKWELL_TURBO_COND_WHILE_DECODE", "0")
             .strip()
             .lower()
             in ("1", "true", "yes", "on")
@@ -2079,7 +2079,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                             8,
                             int(
                                 os.environ.get(
-                                    "BLACKWELL_NVFP4_COND_WHILE_ROUNDS", "1"
+                                    "BLACKWELL_TURBO_COND_WHILE_ROUNDS", "1"
                                 )
                             ),
                         ),
@@ -2090,7 +2090,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                             16,
                             int(
                                 os.environ.get(
-                                    "BLACKWELL_NVFP4_COND_WHILE_MAX_BS", "16"
+                                    "BLACKWELL_TURBO_COND_WHILE_MAX_BS", "16"
                                 )
                             ),
                         ),
@@ -2581,11 +2581,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         Live CUPTI showed draft `fc` (`run_t4c_gemm_rmsnorm`) is a net win while
         5x draft `down_proj` is 19.2 us faster per layer in Marlin than T4C SK=7
         at M=16 (`0.278 ms` vs `0.374 ms`). Keep draft `fc` enabled by default and
-        gate draft `down_proj` behind `BLACKWELL_NVFP4_DRAFT_DOWN_T4C=1`.
+        gate draft `down_proj` behind `BLACKWELL_TURBO_DRAFT_DOWN_T4C=1`.
         """
         if not is_cuda():
             return
-        if os.environ.get("BLACKWELL_NVFP4_DRAFT_T4C_SMALL_M", "1").strip().lower() in (
+        if os.environ.get("BLACKWELL_TURBO_DRAFT_T4C_SMALL_M", "1").strip().lower() in (
             "0",
             "false",
             "no",
@@ -2598,7 +2598,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if t4c_max_m < 1:
             return
         enable_down_t4c = os.environ.get(
-            "BLACKWELL_NVFP4_DRAFT_DOWN_T4C", "0"
+            "BLACKWELL_TURBO_DRAFT_DOWN_T4C", "0"
         ).strip().lower() in ("1", "true", "yes", "on")
         patched_down = 0
         if enable_down_t4c:
@@ -2660,8 +2660,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             lm_head, "_a16_cublaslt_ws"
         ):
             try:
-                from blackwell_nvfp4.integrations.sglang import linear_hooks as _bw_lh
-                from blackwell_nvfp4.ops import cublaslt_nvfp4 as _bw_clt
+                from blackwell_turbo.integrations.sglang import linear_hooks as _bw_lh
+                from blackwell_turbo.ops import cublaslt_nvfp4 as _bw_clt
 
                 decode_bs = list(get_exec().graph.cuda_graph_config.decode.bs or ())
                 gamma = max(1, int(self.block_size) - 1)
@@ -2696,8 +2696,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if self._fused_kv_t4c_w is not None and self._fused_kv_clt_ws is not None:
             try:
-                from blackwell_nvfp4.integrations.sglang import linear_hooks as _bw_lh
-                from blackwell_nvfp4.ops import cublaslt_nvfp4 as _bw_clt
+                from blackwell_turbo.integrations.sglang import linear_hooks as _bw_lh
+                from blackwell_turbo.ops import cublaslt_nvfp4 as _bw_clt
 
                 n_kv = int(self._fused_kv_t4c_w.shape[0])
                 k_kv = int(self._fused_kv_t4c_w.shape[1]) * 2
@@ -2721,8 +2721,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             and hasattr(fc_layer, "_a16_cublaslt_ws")
         ):
             try:
-                from blackwell_nvfp4.integrations.sglang import linear_hooks as _bw_lh
-                from blackwell_nvfp4.ops import cublaslt_nvfp4 as _bw_clt
+                from blackwell_turbo.integrations.sglang import linear_hooks as _bw_lh
+                from blackwell_turbo.ops import cublaslt_nvfp4 as _bw_clt
 
                 n_fc = int(fc_layer._t4b_w.shape[0])
                 k_fc = int(fc_layer._t4b_w.shape[1]) * 2
@@ -3276,7 +3276,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             return
         if not getattr(self._fused_kv_helper, "_is_nvfp4_marlin", False):
             return
-        if os.environ.get("BLACKWELL_NVFP4_FAST_DRAFT_KV", "1").strip().lower() in (
+        if os.environ.get("BLACKWELL_TURBO_FAST_DRAFT_KV", "1").strip().lower() in (
             "0",
             "false",
             "no",
@@ -3321,7 +3321,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 [max_gscale], dtype=torch.float32, device=stacked_w.device
             )
             try:
-                from blackwell_nvfp4.integrations.sglang.linear_hooks import (
+                from blackwell_turbo.integrations.sglang.linear_hooks import (
                     swizzle_nvfp4_scale_128x4,
                 )
 
@@ -3349,7 +3349,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         m, k = int(target_hidden.shape[0]), int(target_hidden.shape[1])
         if m < 1 or m > 64 or (k % 256) != 0:
             return None
-        if os.environ.get("BLACKWELL_NVFP4_DRAFT_T4C_SMALL_M", "1").strip().lower() in (
+        if os.environ.get("BLACKWELL_TURBO_DRAFT_T4C_SMALL_M", "1").strip().lower() in (
             "0",
             "false",
             "no",
@@ -3939,7 +3939,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         bs, block = candidates.shape
         gamma = block - 1
         vocab = int(next_token_logits.shape[-1])
-        ns = getattr(torch.ops, "blackwell_nvfp4", None)
+        ns = getattr(torch.ops, "blackwell_turbo", None)
         # Exact ZE requires the draft proposal to share the exact same SplitMix64
         # exponential-race stream `u(seed, pos, vocab)` as verification; otherwise
         # uncoupled ZE acceptance drops from sum min(p, q) to sum p*q. The V=64
@@ -4217,7 +4217,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             (num_tokens,), dtype=torch.long, device=hidden_states.device
         )
         num_org = int(getattr(lm_head, "org_vocab_size", 0)) or None
-        bw_ns = getattr(getattr(torch, "ops", None), "blackwell_nvfp4", None)
+        bw_ns = getattr(getattr(torch, "ops", None), "blackwell_turbo", None)
 
         for start in range(0, num_tokens, int(chunk_size)):
             end = min(num_tokens, start + int(chunk_size))
@@ -4233,7 +4233,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 and hasattr(bw_ns, "csv_decode_lmhead")
             ):
                 try:
-                    from blackwell_nvfp4.ops.screened_lmhead import csv_decode_lmhead
+                    from blackwell_turbo.ops.screened_lmhead import csv_decode_lmhead
 
                     argmax_ids, _ = csv_decode_lmhead(
                         hs_chunk,
@@ -5039,7 +5039,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     proj_out_2d = None
             elif self._fused_kv_clt_ws is not None:
                 try:
-                    from blackwell_nvfp4.integrations.sglang.linear_hooks import (
+                    from blackwell_turbo.integrations.sglang.linear_hooks import (
                         run_a16_dynamic_cublaslt_nvfp4,
                     )
 
@@ -5579,7 +5579,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             tail_cap_enabled = (
                 self.corrector is None
                 and target_hidden is not None
-                and os.environ.get("BLACKWELL_NVFP4_DRAFT_PREFILL_TAIL_CAP", "1") != "0"
+                and os.environ.get("BLACKWELL_TURBO_DRAFT_PREFILL_TAIL_CAP", "1") != "0"
             )
             if self.draft_kv_ring is not None:
                 if self._draft_ring_snapshots is not None:
@@ -5646,13 +5646,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
                 # Non-ring all-SWA tail cap: safe unconditionally when the draft pool itself
                 # is an SWA pool (`_draft_writes_window_kv`), and opt-in for full radix pools
-                # via BLACKWELL_NVFP4_DRAFT_PREFILL_TAIL_CAP_FULL_POOL=1 so shared short
+                # via BLACKWELL_TURBO_DRAFT_PREFILL_TAIL_CAP_FULL_POOL=1 so shared short
                 # prefixes on RadixCache never observe unmaterialized draft KV.
                 all_swa_win = self._draft_all_swa_window_left() if tail_cap_enabled else 0
                 allow_non_ring_cap = all_swa_win > 0 and (
                     self._draft_writes_window_kv()
                     or os.environ.get(
-                        "BLACKWELL_NVFP4_DRAFT_PREFILL_TAIL_CAP_FULL_POOL", "0"
+                        "BLACKWELL_TURBO_DRAFT_PREFILL_TAIL_CAP_FULL_POOL", "0"
                     )
                     .strip()
                     .lower()

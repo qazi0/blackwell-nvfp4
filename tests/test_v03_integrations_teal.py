@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
-from blackwell_nvfp4.ops import teal
+from blackwell_turbo.ops import teal
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -39,10 +39,10 @@ class TestTealSparsity:
         with patch.dict(os.environ, {}, clear=True):
             assert teal.get_teal_sparsity_target() == 0.0
             assert teal.is_teal_enabled() is False
-        with patch.dict(os.environ, {"BLACKWELL_NVFP4_TEAL_SPARSITY": "0.40"}, clear=True):
+        with patch.dict(os.environ, {"BLACKWELL_TURBO_TEAL_SPARSITY": "0.40"}, clear=True):
             assert teal.get_teal_sparsity_target() == pytest.approx(0.40)
             assert teal.is_teal_enabled() is True
-        with patch.dict(os.environ, {"BLACKWELL_NVFP4_TEAL_SPARSITY": "0.99"}, clear=True):
+        with patch.dict(os.environ, {"BLACKWELL_TURBO_TEAL_SPARSITY": "0.99"}, clear=True):
             # Safety clamp to 0.95 max sparsity.
             assert teal.get_teal_sparsity_target() == pytest.approx(0.95)
 
@@ -161,7 +161,7 @@ class TestSglangAndVllmWiring:
         stub_torch.Tensor = object
         stub_torch.device = lambda s: types.SimpleNamespace(type="cpu", index=None)
         stub_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
-        stub_torch.ops = types.SimpleNamespace(blackwell_nvfp4=types.SimpleNamespace())
+        stub_torch.ops = types.SimpleNamespace(blackwell_turbo=types.SimpleNamespace())
 
         sgl_srt = types.ModuleType("sglang.srt")
         sgl_plugins = types.ModuleType("sglang.srt.plugins")
@@ -169,33 +169,33 @@ class TestSglangAndVllmWiring:
         sgl_hreg.HookRegistry = _HookRegistry
         sgl_hreg.HookType = _HookType
 
-        if not (REPO_ROOT / "python/blackwell_nvfp4/integrations/sglang/linear_hooks.py").exists():
+        if not (REPO_ROOT / "python/blackwell_turbo/integrations/sglang/linear_hooks.py").exists():
             pytest.skip("python/ source tree unavailable in clean-wheel test")
-        bw_pkg = types.ModuleType("blackwell_nvfp4")
-        bw_pkg.__path__ = [str(REPO_ROOT / "python" / "blackwell_nvfp4")]
-        bw_ops = types.ModuleType("blackwell_nvfp4.ops")
-        bw_ops.__path__ = [str(REPO_ROOT / "python" / "blackwell_nvfp4" / "ops")]
-        bw_w4a4 = types.ModuleType("blackwell_nvfp4.ops.w4a4")
+        bw_pkg = types.ModuleType("blackwell_turbo")
+        bw_pkg.__path__ = [str(REPO_ROOT / "python" / "blackwell_turbo")]
+        bw_ops = types.ModuleType("blackwell_turbo.ops")
+        bw_ops.__path__ = [str(REPO_ROOT / "python" / "blackwell_turbo" / "ops")]
+        bw_w4a4 = types.ModuleType("blackwell_turbo.ops.w4a4")
         bw_w4a4.w4a4_linear = lambda *a, **kw: None
         bw_w4a4.w4a4_mlp_prenorm = lambda *a, **kw: None
         bw_w4a4.w4a4_mlp_postnorm = lambda *a, **kw: None
         bw_w4a4.can_run_w4a4_mlp_prenorm = lambda *a, **kw: False
         bw_w4a4.can_run_w4a4_mlp_postnorm = lambda *a, **kw: False
-        bw_w4a8 = types.ModuleType("blackwell_nvfp4.ops.w4a8")
+        bw_w4a8 = types.ModuleType("blackwell_turbo.ops.w4a8")
         bw_w4a8.w4a8_linear = lambda *a, **kw: None
-        bw_w4a16 = types.ModuleType("blackwell_nvfp4.ops.w4a16")
+        bw_w4a16 = types.ModuleType("blackwell_turbo.ops.w4a16")
         bw_w4a16.w4a16_linear = lambda *a, **kw: None
         bw_w4a16.can_run_w4a16_postnorm_res = lambda *a, **kw: False
         bw_w4a16.w4a16_linear_postnorm_res = lambda *a, **kw: None
-        bw_ws = types.ModuleType("blackwell_nvfp4.workspace")
+        bw_ws = types.ModuleType("blackwell_turbo.workspace")
         bw_ws.T4A_MAX_K = 32768
         bw_ws.T4A_MAX_M = 128
         bw_ws.is_sm120_device = lambda dev=None: True
         bw_ws.warmup = lambda *a, **kw: None
-        bw_int = types.ModuleType("blackwell_nvfp4.integrations")
-        bw_int.__path__ = [str(REPO_ROOT / "python" / "blackwell_nvfp4" / "integrations")]
-        bw_sgl = types.ModuleType("blackwell_nvfp4.integrations.sglang")
-        bw_sgl.__path__ = [str(REPO_ROOT / "python" / "blackwell_nvfp4" / "integrations" / "sglang")]
+        bw_int = types.ModuleType("blackwell_turbo.integrations")
+        bw_int.__path__ = [str(REPO_ROOT / "python" / "blackwell_turbo" / "integrations")]
+        bw_sgl = types.ModuleType("blackwell_turbo.integrations.sglang")
+        bw_sgl.__path__ = [str(REPO_ROOT / "python" / "blackwell_turbo" / "integrations" / "sglang")]
 
         mods = {
             "torch": stub_torch,
@@ -203,25 +203,25 @@ class TestSglangAndVllmWiring:
             "sglang.srt": sgl_srt,
             "sglang.srt.plugins": sgl_plugins,
             "sglang.srt.plugins.hook_registry": sgl_hreg,
-            "blackwell_nvfp4": bw_pkg,
-            "blackwell_nvfp4.ops": bw_ops,
-            "blackwell_nvfp4.ops.w4a4": bw_w4a4,
-            "blackwell_nvfp4.ops.w4a8": bw_w4a8,
-            "blackwell_nvfp4.ops.w4a16": bw_w4a16,
-            "blackwell_nvfp4.workspace": bw_ws,
-            "blackwell_nvfp4.integrations": bw_int,
-            "blackwell_nvfp4.integrations.sglang": bw_sgl,
+            "blackwell_turbo": bw_pkg,
+            "blackwell_turbo.ops": bw_ops,
+            "blackwell_turbo.ops.w4a4": bw_w4a4,
+            "blackwell_turbo.ops.w4a8": bw_w4a8,
+            "blackwell_turbo.ops.w4a16": bw_w4a16,
+            "blackwell_turbo.workspace": bw_ws,
+            "blackwell_turbo.integrations": bw_int,
+            "blackwell_turbo.integrations.sglang": bw_sgl,
         }
         saved = {k: sys.modules.get(k) for k in mods}
         sys.modules.update(mods)
         try:
             lh = _load_module(
-                "blackwell_nvfp4.integrations.sglang.linear_hooks",
-                REPO_ROOT / "python/blackwell_nvfp4/integrations/sglang/linear_hooks.py",
+                "blackwell_turbo.integrations.sglang.linear_hooks",
+                REPO_ROOT / "python/blackwell_turbo/integrations/sglang/linear_hooks.py",
             )
             mh = _load_module(
-                "blackwell_nvfp4.integrations.sglang.mlp_hooks",
-                REPO_ROOT / "python/blackwell_nvfp4/integrations/sglang/mlp_hooks.py",
+                "blackwell_turbo.integrations.sglang.mlp_hooks",
+                REPO_ROOT / "python/blackwell_turbo/integrations/sglang/mlp_hooks.py",
             )
             with patch.dict(os.environ, {}, clear=True):
                 lh.register_linear_hooks()
@@ -267,9 +267,9 @@ class TestSglangAndVllmWiring:
             with patch.dict(
                 os.environ,
                 {
-                    "BLACKWELL_NVFP4_W4A16": "0",
-                    "BLACKWELL_NVFP4_W4A8": "0",
-                    "BLACKWELL_NVFP4_A16_CUBLASLT_PREFILL": "0",
+                    "BLACKWELL_TURBO_W4A16": "0",
+                    "BLACKWELL_TURBO_W4A8": "0",
+                    "BLACKWELL_TURBO_A16_CUBLASLT_PREFILL": "0",
                 },
                 clear=True,
             ):
@@ -280,8 +280,8 @@ class TestSglangAndVllmWiring:
             assert "sglang.srt.layers.quantization.w8a8_int8.W8A8Int8LinearMethod.apply" in registered
             assert "sglang.srt.layers.quantization.modelopt_quant.ModelOptNvFp4A16LinearMethod.apply" not in registered
         finally:
-            sys.modules.pop("blackwell_nvfp4.integrations.sglang.linear_hooks", None)
-            sys.modules.pop("blackwell_nvfp4.integrations.sglang.mlp_hooks", None)
+            sys.modules.pop("blackwell_turbo.integrations.sglang.linear_hooks", None)
+            sys.modules.pop("blackwell_turbo.integrations.sglang.mlp_hooks", None)
             for k, v in saved.items():
                 if v is None:
                     sys.modules.pop(k, None)
@@ -291,9 +291,9 @@ class TestSglangAndVllmWiring:
     def test_sglang_p0_regressions_cublaslt_fp8_square_int8_bf16_and_lmhead(self) -> None:
         """Regression suite for #44 P0 #1, #3, #9, #10 and P1 #15 on real PyTorch tensors."""
         torch = pytest.importorskip("torch")
-        from blackwell_nvfp4.integrations.sglang import linear_hooks as lh
-        from blackwell_nvfp4.integrations.sglang import mlp_hooks as mh
-        from blackwell_nvfp4.integrations.vllm import linear_kernel as vlk
+        from blackwell_turbo.integrations.sglang import linear_hooks as lh
+        from blackwell_turbo.integrations.sglang import mlp_hooks as mh
+        from blackwell_turbo.integrations.vllm import linear_kernel as vlk
 
         class _CudaBox(torch.Tensor):
             @property
@@ -336,7 +336,7 @@ class TestSglangAndVllmWiring:
         )
         hidden = torch.randn(4, 256, dtype=torch.bfloat16)
         dummy_lm_head = types.SimpleNamespace(weight=torch.randn(1024, 256, dtype=torch.bfloat16))
-        with patch.dict(os.environ, {"BLACKWELL_NVFP4_SCREENED_LMHEAD": "off", "BLACKWELL_NVFP4_VOCAB_TOPK": "1"}):
+        with patch.dict(os.environ, {"BLACKWELL_TURBO_SCREENED_LMHEAD": "off", "BLACKWELL_TURBO_VOCAB_TOPK": "1"}):
             with patch.object(lh, "_try_import_v03_op", side_effect=lambda m: fake_vtopk if m == "vocab_topk" else None):
                 assert lh.apply_vocab_topk_or_screened_lmhead(hidden, lm_head_module=dummy_lm_head) is None
                 assert vtopk_called["count"] == 0
@@ -362,7 +362,7 @@ class TestSglangAndVllmWiring:
 
         lh._BF16_TO_FP4_LARGE_M_OK = None
         orig_ops = torch.ops
-        torch.ops = types.SimpleNamespace(blackwell_nvfp4=types.SimpleNamespace(bf16_to_fp4_quant=_reject_m128))  # type: ignore[assignment]
+        torch.ops = types.SimpleNamespace(blackwell_turbo=types.SimpleNamespace(bf16_to_fp4_quant=_reject_m128))  # type: ignore[assignment]
         try:
             q_fp4, q_sf = lh._quantize_bf16_to_nvfp4_for_cublaslt(x_256, s_inv, 256, 256, clt_stub)
             assert q_fp4 is None and q_sf is None
@@ -374,7 +374,7 @@ class TestSglangAndVllmWiring:
                 seen_shapes.append((tuple(out_fp4.shape), tuple(out_sf.shape)))
 
             lh._BF16_TO_FP4_LARGE_M_OK = None
-            torch.ops = types.SimpleNamespace(blackwell_nvfp4=types.SimpleNamespace(bf16_to_fp4_quant=_accept_any_m))  # type: ignore[assignment]
+            torch.ops = types.SimpleNamespace(blackwell_turbo=types.SimpleNamespace(bf16_to_fp4_quant=_accept_any_m))  # type: ignore[assignment]
             q_fp4_ok, q_sf_ok = lh._quantize_bf16_to_nvfp4_for_cublaslt(x_256, s_inv, 256, 256, clt_stub)
             assert q_fp4_ok is not None and q_sf_ok is not None
             assert seen_shapes == [((256, 128), (256, 16))]
@@ -442,7 +442,7 @@ class TestSglangAndVllmWiring:
             "sglang.srt.plugins": types.ModuleType("sglang.srt.plugins"),
             "sglang.srt.plugins.hook_registry": sgl_mod,
         }):
-            with patch.dict(os.environ, {"BLACKWELL_NVFP4_INT8": "1", "BLACKWELL_NVFP4_W4A16": "0"}):
+            with patch.dict(os.environ, {"BLACKWELL_TURBO_INT8": "1", "BLACKWELL_TURBO_W4A16": "0"}):
                 lh.register_linear_hooks()
         int8_apply = registered_hooks["sglang.srt.layers.quantization.w8a8_int8.W8A8Int8LinearMethod.apply"]
         int8_layer = types.SimpleNamespace(
@@ -463,7 +463,7 @@ class TestSglangAndVllmWiring:
         import operator as _op
         torch = pytest.importorskip("torch")
         from torch import fx
-        from blackwell_nvfp4.integrations.vllm import mlp_fusion_pass as mfp
+        from blackwell_turbo.integrations.vllm import mlp_fusion_pass as mfp
 
         mfp._ensure_guarded_fusion_ops()
 
@@ -479,7 +479,7 @@ class TestSglangAndVllmWiring:
         def _fake_fused_add_rms_norm():
             pass
 
-        ns_real = torch.ops.blackwell_nvfp4
+        ns_real = torch.ops.blackwell_turbo
         fake_ns = types.SimpleNamespace(
             w4a4_linear=types.SimpleNamespace(default=lambda *a: a[0]),
             w4a4_mlp_prenorm=types.SimpleNamespace(default=lambda *a: a[0]),
@@ -496,7 +496,7 @@ class TestSglangAndVllmWiring:
         )
 
         orig_ops = torch.ops
-        torch.ops = types.SimpleNamespace(blackwell_nvfp4=fake_ns)  # type: ignore[assignment]
+        torch.ops = types.SimpleNamespace(blackwell_turbo=fake_ns)  # type: ignore[assignment]
         try:
             # 1) Match ACTUAL vLLM prequant FX pattern including view/reshape wrappers (#64 P1 #7)
             #    and verify separate gu_max_m=64 vs dn_max_m=128 are preserved!
@@ -690,9 +690,9 @@ class TestSglangAndVllmWiring:
     def test_fp8_int8_scratch_idempotency_and_capture_fallback(self) -> None:
         """Regression for #64 P0 #4 & P2 #9: idempotent warmup, capture default-stream reuse, int8 _nk_ok guard."""
         torch = pytest.importorskip("torch")
-        from blackwell_nvfp4.ops import fp8 as fp8_mod
-        from blackwell_nvfp4.ops import int8 as int8_mod
-        from blackwell_nvfp4.integrations.sglang import linear_hooks as lh
+        from blackwell_turbo.ops import fp8 as fp8_mod
+        from blackwell_turbo.ops import int8 as int8_mod
+        from blackwell_turbo.integrations.sglang import linear_hooks as lh
 
         fp8_mod._FP8_SCRATCH_CACHE.clear()
         int8_mod._INT8_SCRATCH_CACHE.clear()
@@ -745,7 +745,7 @@ class TestSglangAndVllmWiring:
             "sglang.srt.plugins": types.ModuleType("sglang.srt.plugins"),
             "sglang.srt.plugins.hook_registry": sgl_mod,
         }):
-            with patch.dict(os.environ, {"BLACKWELL_NVFP4_INT8": "1", "BLACKWELL_NVFP4_W4A16": "0", "BLACKWELL_NVFP4_A16_CUBLASLT_PREFILL": "0"}):
+            with patch.dict(os.environ, {"BLACKWELL_TURBO_INT8": "1", "BLACKWELL_TURBO_W4A16": "0", "BLACKWELL_TURBO_A16_CUBLASLT_PREFILL": "0"}):
                 lh.register_linear_hooks()
         int8_apply = registered_hooks["sglang.srt.layers.quantization.w8a8_int8.W8A8Int8LinearMethod.apply"]
 
@@ -770,9 +770,9 @@ class TestSglangAndVllmWiring:
     def test_a16_dynamic_cublaslt_swizzle_scale_parity_and_t4b_prefill_scratch(self) -> None:
         """Verify Phase-0B W4A16 Dynamic-AMAX cuBLASLt swizzle + w_global_scale direction + T4B M=8192 scratch."""
         torch = pytest.importorskip("torch")
-        from blackwell_nvfp4.integrations.sglang import linear_hooks as lh
-        from blackwell_nvfp4.ops import cublaslt_nvfp4 as clt_ops
-        from blackwell_nvfp4.ops import fp8 as fp8_ops
+        from blackwell_turbo.integrations.sglang import linear_hooks as lh
+        from blackwell_turbo.ops import cublaslt_nvfp4 as clt_ops
+        from blackwell_turbo.ops import fp8 as fp8_ops
 
         # 1) Bit-exact match between swizzle_nvfp4_scale_128x4 and cublaslt_nvfp4.sf_offset_128x4.
         for n_rows, k_elems in ((256, 256), (208, 256), (144, 192)):
@@ -844,7 +844,7 @@ class TestSglangAndVllmWiring:
         z_si, z_al = lh.compute_dynamic_nvfp4_scales(torch.zeros((8, 128), dtype=torch.bfloat16), torch.tensor([0.5]))
         assert torch.isfinite(z_si).all() and torch.isfinite(z_al).all()
 
-        # 3) muse_sm120_t4b.py prefill scratch + BLACKWELL_NVFP4_W4A8_MXF8=1 routing!
+        # 3) muse_sm120_t4b.py prefill scratch + BLACKWELL_TURBO_W4A8_MXF8=1 routing!
         t4b_path = REPO_ROOT / "sglang_overlays/python/muse_sm120_t4b.py"
         if t4b_path.exists():
             t4b_mod = _load_module("muse_sm120_t4b_test", t4b_path)
@@ -855,9 +855,9 @@ class TestSglangAndVllmWiring:
                 w4a8_gemm_1x128=lambda a, s, w, ws, wgs, p, o, mxf8: calls["mxf8"].append(bool(mxf8)),
             )
             orig_ops = torch.ops
-            torch.ops = types.SimpleNamespace(blackwell_nvfp4=fake_bw)  # type: ignore[assignment]
+            torch.ops = types.SimpleNamespace(blackwell_turbo=fake_bw)  # type: ignore[assignment]
             try:
-                with patch.dict(os.environ, {"BLACKWELL_NVFP4_W4A8_MXF8": "1"}):
+                with patch.dict(os.environ, {"BLACKWELL_TURBO_W4A8_MXF8": "1"}):
                     x_big = torch.zeros((1024, 256), dtype=torch.bfloat16)
                     w_big = torch.zeros((128, 128), dtype=torch.uint8)
                     ws_big = torch.zeros((128, 16), dtype=torch.uint8)
@@ -876,7 +876,7 @@ class TestSglangAndVllmWiring:
 
         # 4) Regression for #83 P1: _around_muse_decoder_layer_forward delegates immediately when
         #    sglang_overlays/python/muse_glimmer.py already manages T4A/T4C/cuBLASLt prefill!
-        from blackwell_nvfp4.integrations.sglang import mlp_hooks as mh
+        from blackwell_turbo.integrations.sglang import mlp_hooks as mh
         for attr_name in ("_use_t4a_ffn", "_use_t4c_o_proj", "_use_cublaslt_prefill_ffn"):
             layer_overlay = types.SimpleNamespace(**{attr_name: True})
             delegated = {"ok": False}
@@ -892,8 +892,8 @@ class TestSglangAndVllmWiring:
     def test_iter3b_zero_memset_scratch_dynamic_quant_and_dedup_prewarm(self) -> None:
         """Verify Iter 3B (#95): zero-Memset scratch pool, bf16_to_fp4_dynamic_quant dispatch, 52L dedup prewarm."""
         torch = pytest.importorskip("torch")
-        from blackwell_nvfp4.integrations.sglang import linear_hooks as lh
-        from blackwell_nvfp4.ops import cublaslt_nvfp4 as clt_ops
+        from blackwell_turbo.integrations.sglang import linear_hooks as lh
+        from blackwell_turbo.ops import cublaslt_nvfp4 as clt_ops
 
         class _FakeCudaT(torch.Tensor):
             @property
@@ -958,7 +958,7 @@ class TestSglangAndVllmWiring:
                 ),
             )
             orig_ops = torch.ops
-            torch.ops = types.SimpleNamespace(blackwell_nvfp4=fake_bw_legacy)  # type: ignore[assignment]
+            torch.ops = types.SimpleNamespace(blackwell_turbo=fake_bw_legacy)  # type: ignore[assignment]
             try:
                 for m_q in (128, 300):
                     a_fp4, a_sf = lh._quantize_bf16_to_nvfp4_for_cublaslt(
@@ -993,7 +993,7 @@ class TestSglangAndVllmWiring:
                 ),
             )
             lh._A16_CUBLASLT_SCRATCH[(0, 0)][1][: 512 * 16].fill_(0x5A)
-            torch.ops = types.SimpleNamespace(blackwell_nvfp4=fake_bw_dyn)  # type: ignore[assignment]
+            torch.ops = types.SimpleNamespace(blackwell_turbo=fake_bw_dyn)  # type: ignore[assignment]
             try:
                 with patch.object(lh, "_try_import_v03_op", return_value=fake_clt):
                     with patch.object(
@@ -1021,7 +1021,7 @@ class TestSglangAndVllmWiring:
                 cublaslt_nvfp4_gemm=lambda *a: None,
             )
             lh._A16_CUBLASLT_SCRATCH[(0, 0)][1][: 512 * 16].fill_(0x5A)
-            torch.ops = types.SimpleNamespace(blackwell_nvfp4=fake_bw_nodyn)  # type: ignore[assignment]
+            torch.ops = types.SimpleNamespace(blackwell_turbo=fake_bw_nodyn)  # type: ignore[assignment]
             try:
                 with patch.object(lh, "_try_import_v03_op", return_value=fake_clt):
                     x_512 = _fake_cuda(torch.randn((512, 256), dtype=torch.bfloat16))
@@ -1112,9 +1112,9 @@ class TestSglangAndVllmWiring:
     def test_fixpass3_dyn_amax_capture_guard_cache_hit_prewarm_and_zero_alloc_teal(self) -> None:
         """Regressions for Fix Pass #3 (#116): capture-safe DynAmax, ret==0 prewarm, overlay delegation, zero-alloc teal."""
         torch = pytest.importorskip("torch")
-        from blackwell_nvfp4.integrations.sglang import linear_hooks as lh
-        from blackwell_nvfp4.integrations.sglang import mlp_hooks as mh
-        from blackwell_nvfp4.ops import teal as teal_ops
+        from blackwell_turbo.integrations.sglang import linear_hooks as lh
+        from blackwell_turbo.integrations.sglang import mlp_hooks as mh
+        from blackwell_turbo.ops import teal as teal_ops
 
         class _FakeCudaT(torch.Tensor):
             @property
@@ -1149,7 +1149,7 @@ class TestSglangAndVllmWiring:
                 ),
             )
             orig_ops = torch.ops
-            torch.ops = types.SimpleNamespace(blackwell_nvfp4=fake_bw)  # type: ignore[assignment]
+            torch.ops = types.SimpleNamespace(blackwell_turbo=fake_bw)  # type: ignore[assignment]
             try:
                 x_128 = _fake_cuda(torch.randn((128, 256), dtype=torch.bfloat16))
                 w_fp4 = _fake_cuda(torch.zeros((128, 128), dtype=torch.uint8))
@@ -1240,7 +1240,7 @@ class TestSglangAndVllmWiring:
             teal_self_draft_mask_and_quant=lambda *a: None,
         )
         orig_ops = torch.ops
-        torch.ops = types.SimpleNamespace(blackwell_nvfp4=fake_teal_ns)  # type: ignore[assignment]
+        torch.ops = types.SimpleNamespace(blackwell_turbo=fake_teal_ns)  # type: ignore[assignment]
         try:
             with patch.object(torch, "empty", side_effect=AssertionError("eager torch.empty!")):
                 with patch.object(torch, "zeros", side_effect=AssertionError("eager torch.zeros!")):
@@ -1253,8 +1253,8 @@ class TestSglangAndVllmWiring:
     def test_phase4d_sglang_multi_model_hook_closures(self) -> None:
         """Verify all 5 Phase 4D SGLang plugin hook closures (#126) on real PyTorch tensors."""
         torch = pytest.importorskip("torch")
-        from blackwell_nvfp4.integrations.sglang import linear_hooks as lh
-        from blackwell_nvfp4.integrations.sglang import mlp_hooks as mh
+        from blackwell_turbo.integrations.sglang import linear_hooks as lh
+        from blackwell_turbo.integrations.sglang import mlp_hooks as mh
 
         class _CudaT(torch.Tensor):
             @property
@@ -1640,9 +1640,9 @@ class TestSglangAndVllmWiring:
                         assert tuple(sampled_tk.shape) == (2,)
                         assert int(sampled_tk[1].item()) == int(expected_argmax[1].item())
 
-            # 4b) Opt-in BLACKWELL_NVFP4_SCREENED_LMHEAD=1 at M==1 greedy decode routes through apply_vocab_topk_or_screened_lmhead.
+            # 4b) Opt-in BLACKWELL_TURBO_SCREENED_LMHEAD=1 at M==1 greedy decode routes through apply_vocab_topk_or_screened_lmhead.
             assert lh._screened_lmhead_mode() == "off"
-            with patch.dict(os.environ, {"BLACKWELL_NVFP4_SCREENED_LMHEAD": "1"}):
+            with patch.dict(os.environ, {"BLACKWELL_TURBO_SCREENED_LMHEAD": "1"}):
                 assert lh._screened_lmhead_mode() == "ec_screen"
                 scr_calls = {"n": 0}
                 fake_scr_mod = types.SimpleNamespace(
@@ -1822,7 +1822,7 @@ class TestSglangAndVllmWiring:
             )
             assert mh._is_sparse_last_layer_struct_safe(gated_q_layer) is False
 
-            # 6) P1 #6B: Opt-in MoE Cross-Layer TMA Prefetch (default OFF; fires cleanly when BLACKWELL_NVFP4_MOE_GLUE=1).
+            # 6) P1 #6B: Opt-in MoE Cross-Layer TMA Prefetch (default OFF; fires cleanly when BLACKWELL_TURBO_MOE_GLUE=1).
             moe_init_hook = registered["sglang.srt.models.qwen4_moe.Qwen4MoeSparseMoeBlock.__init__"]
             moe_fwd_hook = registered["sglang.srt.models.qwen4_moe.Qwen4MoeSparseMoeBlock.forward"]
 
@@ -1855,14 +1855,14 @@ class TestSglangAndVllmWiring:
             with patch.object(mh, "_is_sm120_cached", return_value=True):
                 with patch.object(mh, "_has_native_op", return_value=True):
                     with patch.object(mh, "_try_import_v03_op", side_effect=lambda m: fake_moe_mod if m == "moe_glue" else None):
-                        # Default OFF (BLACKWELL_NVFP4_MOE_GLUE unset): zero prefetch calls.
+                        # Default OFF (BLACKWELL_TURBO_MOE_GLUE unset): zero prefetch calls.
                         with patch.dict(os.environ, {}, clear=True):
                             out_off = moe_fwd_hook(lambda self_b, x: x, m0, h_moe)
                             assert out_off is h_moe
                             assert prefetch_calls == []
 
-                        # Opt-in ON (BLACKWELL_NVFP4_MOE_GLUE=1): links m0 -> m1 with exact expert stride bytes (64*128=8192).
-                        with patch.dict(os.environ, {"BLACKWELL_NVFP4_MOE_GLUE": "1"}, clear=True):
+                        # Opt-in ON (BLACKWELL_TURBO_MOE_GLUE=1): links m0 -> m1 with exact expert stride bytes (64*128=8192).
+                        with patch.dict(os.environ, {"BLACKWELL_TURBO_MOE_GLUE": "1"}, clear=True):
                             out_on = moe_fwd_hook(lambda self_b, x: x, m0, h_moe)
                             assert out_on is h_moe
                             assert len(prefetch_calls) == 1
@@ -1937,7 +1937,7 @@ class TestSglangAndVllmWiring:
         """Regression for #143 Catch #3: skip absent optional SGLang classes/modules pre-fork without importing them."""
         pytest.importorskip("torch")
         import importlib
-        from blackwell_nvfp4.integrations.sglang import mlp_hooks as mh
+        from blackwell_turbo.integrations.sglang import mlp_hooks as mh
 
         # Create a minimal real package layout on disk mirroring lmsysorg/sglang where
         # qwen3_5 defines Qwen3_5MLP, qwen3_next lacks Qwen3NextMLP, nemotron_h defines NemotronHMoE
@@ -2092,11 +2092,11 @@ class TestWave2CStaticGuards:
         "csrc/bindings/teal_ops.cu",
     ]
     OWNED_PY = [
-        "python/blackwell_nvfp4/ops/teal.py",
-        "python/blackwell_nvfp4/integrations/sglang/linear_hooks.py",
-        "python/blackwell_nvfp4/integrations/sglang/mlp_hooks.py",
-        "python/blackwell_nvfp4/integrations/vllm/linear_kernel.py",
-        "python/blackwell_nvfp4/integrations/vllm/mlp_fusion_pass.py",
+        "python/blackwell_turbo/ops/teal.py",
+        "python/blackwell_turbo/integrations/sglang/linear_hooks.py",
+        "python/blackwell_turbo/integrations/sglang/mlp_hooks.py",
+        "python/blackwell_turbo/integrations/vllm/linear_kernel.py",
+        "python/blackwell_turbo/integrations/vllm/mlp_fusion_pass.py",
         "sglang_overlays/python/muse_sm120_t4b.py",
         "benchmarks/bench_v03_frontier_matrix.py",
         "tests/test_v03_integrations_teal.py",
@@ -2121,8 +2121,8 @@ class TestWave2CStaticGuards:
             assert no_strings.count("{") == no_strings.count("}"), f"Unbalanced braces in {rel}"
 
         teal_cu = (REPO_ROOT / "csrc/bindings/teal_ops.cu").read_text(encoding="utf-8")
-        assert "TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m)" in teal_cu
-        assert "TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m)" in teal_cu
+        assert "TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m)" in teal_cu
+        assert "TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m)" in teal_cu
         defs = set(re.findall(r'm\.def\(\s*"([a-z0-9_]+)\(', teal_cu))
         impls = set(re.findall(r'm\.impl\(\s*"([a-z0-9_]+)"', teal_cu))
         expected = {
@@ -2155,6 +2155,6 @@ class TestWave2CStaticGuards:
         assert "if (raw_id >= static_cast<int32_t>(max_k64))" in teal_cuh
         assert "__syncthreads();\n\n  PDLTriggerSecondary<PDL>();" in teal_cuh
         # Regression for #44 P0 #10: zero .item() host sync in sglang/mlp_hooks.py TEAL helper.
-        mlp_hooks_src = (REPO_ROOT / "python/blackwell_nvfp4/integrations/sglang/mlp_hooks.py").read_text(encoding="utf-8")
+        mlp_hooks_src = (REPO_ROOT / "python/blackwell_turbo/integrations/sglang/mlp_hooks.py").read_text(encoding="utf-8")
         assert "tau_t.item()" not in mlp_hooks_src
         assert "teal_self_draft_mask_and_quant" in mlp_hooks_src

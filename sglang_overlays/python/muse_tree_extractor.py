@@ -561,18 +561,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 @lru_cache(maxsize=1)
 def _load_tree_ext():
-    # Prefer AOT-compiled blackwell_nvfp4 CUDA op (zero startup load_inline JIT).
+    # Prefer AOT-compiled blackwell_turbo CUDA op (zero startup load_inline JIT).
     try:
-        ns = getattr(torch.ops, "blackwell_nvfp4", None)
+        ns = getattr(torch.ops, "blackwell_turbo", None)
         if ns is None or not hasattr(ns, "extract_dflash_tree"):
-            import blackwell_nvfp4  # noqa: F401
+            import blackwell_turbo  # noqa: F401
 
-            ns = getattr(torch.ops, "blackwell_nvfp4", None)
+            ns = getattr(torch.ops, "blackwell_turbo", None)
         if ns is not None and hasattr(ns, "extract_dflash_tree"):
             class _AotTreeExt:
                 extract_dflash_tree_cuda = staticmethod(ns.extract_dflash_tree)
 
-            logger.info("MuseTreeBuilder using AOT torch.ops.blackwell_nvfp4.extract_dflash_tree")
+            logger.info("MuseTreeBuilder using AOT torch.ops.blackwell_turbo.extract_dflash_tree")
             return _AotTreeExt()
     except Exception:
         pass

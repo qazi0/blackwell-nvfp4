@@ -6,7 +6,7 @@
 // pointers with zero `.tolist()`, `.item()`, or Python `torch.cumsum` overhead.
 //
 // Compiles cleanly standalone with `c++ -O3 -std=c++20 -Wall -Wextra -Werror`
-// (zero PyTorch dependency unless BLACKWELL_NVFP4_WITH_TORCH is defined) plus
+// (zero PyTorch dependency unless BLACKWELL_TURBO_WITH_TORCH is defined) plus
 // C-ABI exports for ctypes fallback.
 
 #pragma once
@@ -20,7 +20,7 @@
 #define BWNVFP4_STEP_EXPORT __attribute__((visibility("default")))
 #endif
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 inline constexpr int32_t kSpecDefaultTokenBudget = 192;
 
@@ -152,7 +152,7 @@ VerifyPlanResult fused_verify_plan_prepare_i64_in(
     int32_t* __restrict kv_indptr_out,
     int32_t* __restrict packed_indptr_out) noexcept;
 
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
 extern "C" {
 

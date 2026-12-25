@@ -845,7 +845,7 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
             and layer.weight_scale.is_contiguous()
             and (hidden % 16) == 0
         ):
-            op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+            op_ns = getattr(torch.ops, "blackwell_turbo", None)
             gather_fn = (
                 getattr(op_ns, "nvfp4_embedding_gather", None)
                 if op_ns is not None
@@ -2340,18 +2340,18 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
             and layer.weight.is_cuda
             and layer.weight.ndim == 2
             and layer.weight.numel() > 0
-            and os.environ.get("BLACKWELL_NVFP4_CUBLASLT_PREWARM", "1")
+            and os.environ.get("BLACKWELL_TURBO_CUBLASLT_PREWARM", "1")
             .strip()
             .lower()
             in ("1", "true", "yes", "on")
         ):
-            ns_bw = getattr(getattr(torch, "ops", None), "blackwell_nvfp4", None)
+            ns_bw = getattr(getattr(torch, "ops", None), "blackwell_turbo", None)
             if ns_bw is not None and hasattr(ns_bw, "cublaslt_nvfp4_gemm"):
                 try:
-                    from blackwell_nvfp4.integrations.sglang import (
+                    from blackwell_turbo.integrations.sglang import (
                         linear_hooks as _bw_lh,
                     )
-                    from blackwell_nvfp4.ops import cublaslt_nvfp4 as _bw_clt
+                    from blackwell_turbo.ops import cublaslt_nvfp4 as _bw_clt
 
                     if _bw_lh.is_sm120_device(layer.weight.device):
                         w_n = int(layer.weight.shape[0])
@@ -2661,7 +2661,7 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         use_t4b = os.environ.get("MUSE_TURBO_SM120_W4A8_T4B", "0") == "1"
         use_t4c = os.environ.get("MUSE_TURBO_SM120_W4A16_T4C", "0") == "1"
         use_a16_cublaslt = (
-            os.environ.get("BLACKWELL_NVFP4_A16_CUBLASLT_PREFILL", "1")
+            os.environ.get("BLACKWELL_TURBO_A16_CUBLASLT_PREFILL", "1")
             .strip()
             .lower()
             in ("1", "true", "yes", "on")
@@ -2676,7 +2676,7 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
             and k_part % 64 == 0
             and layer.weight.is_cuda
         ):
-            ns_bw = getattr(getattr(torch, "ops", None), "blackwell_nvfp4", None)
+            ns_bw = getattr(getattr(torch, "ops", None), "blackwell_turbo", None)
             if (
                 ns_bw is not None
                 and hasattr(ns_bw, "cublaslt_nvfp4_gemm")
@@ -2686,10 +2686,10 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                 )
             ):
                 try:
-                    from blackwell_nvfp4.integrations.sglang import (
+                    from blackwell_turbo.integrations.sglang import (
                         linear_hooks as _bw_lh,
                     )
-                    from blackwell_nvfp4.ops import cublaslt_nvfp4 as _bw_clt
+                    from blackwell_turbo.ops import cublaslt_nvfp4 as _bw_clt
 
                     if _bw_lh.is_sm120_device(layer.weight.device):
                         a16_clt_elig = True
@@ -2697,7 +2697,7 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                 except Exception:
                     a16_clt_elig = False
 
-        scr_mode = os.environ.get("BLACKWELL_NVFP4_SCREENED_LMHEAD", "0").strip().lower()
+        scr_mode = os.environ.get("BLACKWELL_TURBO_SCREENED_LMHEAD", "0").strip().lower()
         screened_lm_elig = (
             n_part >= 100000
             and scr_mode in ("1", "true", "yes", "on", "auto", "csv_decode")
@@ -2726,7 +2726,7 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                 )
             if screened_lm_elig and k_part % 128 == 0 and getattr(layer, "tp_size", 1) == 1:
                 try:
-                    from blackwell_nvfp4.ops.screened_lmhead import (
+                    from blackwell_turbo.ops.screened_lmhead import (
                         CSV_DECODE_FAST_MAX_M,
                         allocate_csv_decode_scratch,
                         build_csv_clusters_torch,
@@ -2740,7 +2740,7 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                         1,
                         min(
                             v_eff,
-                            int(os.environ.get("BLACKWELL_NVFP4_CSV_CLUSTERS", "256")),
+                            int(os.environ.get("BLACKWELL_TURBO_CSV_CLUSTERS", "256")),
                         ),
                     )
                     max_m_csv = max(
@@ -2749,7 +2749,7 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                             64,
                             int(
                                 os.environ.get(
-                                    "BLACKWELL_NVFP4_CSV_MAX_M",
+                                    "BLACKWELL_TURBO_CSV_MAX_M",
                                     str(CSV_DECODE_FAST_MAX_M),
                                 )
                             ),
@@ -2873,7 +2873,7 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
             if hasattr(layer, "_a16_cublaslt_ws") and m >= layer._a16_cublaslt_min_m:
                 runner = getattr(layer, "_a16_cublaslt_runner", None)
                 if runner is None:
-                    from blackwell_nvfp4.integrations.sglang.linear_hooks import (
+                    from blackwell_turbo.integrations.sglang.linear_hooks import (
                         run_a16_dynamic_cublaslt_nvfp4 as runner,
                     )
                     layer._a16_cublaslt_runner = runner

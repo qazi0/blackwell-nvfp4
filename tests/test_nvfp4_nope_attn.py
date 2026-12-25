@@ -15,7 +15,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from blackwell_nvfp4.ops.nvfp4_attn import (
+from blackwell_turbo.ops.nvfp4_attn import (
     bf16_swa_attn,
     ensure_nvfp4_attn_loaded,
     nvfp4_nope_attn,

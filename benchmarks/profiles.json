@@ -1,5 +1,5 @@
 {
-  "repo": "blackwell-nvfp4",
+  "repo": "blackwell-turbo",
   "target_hardware": [
     "NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB GDDR7, 300 W Max-Q & 600 W)",
     "NVIDIA RTX PRO 6000 Blackwell Workstation Edition (96 GB GDDR7, 600 W)",

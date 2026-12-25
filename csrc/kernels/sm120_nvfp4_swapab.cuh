@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace w4a4 {
 
 __device__ __forceinline__ float rcp_approx(float x) {
@@ -2958,4 +2958,4 @@ inline cudaError_t launch_w4a4_gemm_postnorm_res_next_prenorm_fp4(
 }
 
 }  // namespace w4a4
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

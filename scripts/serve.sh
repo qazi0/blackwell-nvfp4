@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OpenAI-compatible SGLang launcher for blackwell-nvfp4 on Blackwell SM120a GPUs
+# OpenAI-compatible SGLang launcher for blackwell-turbo on Blackwell SM120a GPUs
 # (tested on 1x RTX PRO 6000 Blackwell 96 GB and 1x RTX 5090 32 GB).
 # Supports:
 #   - Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (--preset muse-turbo | muse-speed | muse-throughput | muse-capacity)
@@ -7,8 +7,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE="${SM120_IMAGE:-ghcr.io/qazi0/blackwell-nvfp4:latest}"
-CONTAINER_NAME="${SM120_CONTAINER:-blackwell-nvfp4-server}"
+IMAGE="${SM120_IMAGE:-ghcr.io/qazi0/blackwell-turbo:latest}"
+CONTAINER_NAME="${SM120_CONTAINER:-blackwell-turbo-server}"
 GPU_ID="${SM120_GPU:-0}"
 PORT="${SM120_PORT:-8000}"
 PRESET="${SM120_PRESET:-muse-speed}"
@@ -21,8 +21,8 @@ CUDA_GRAPH_MAX_BS="${SM120_CUDA_GRAPH_MAX_BS:-}"
 CHUNKED_PREFILL_SIZE="${SM120_CHUNKED_PREFILL_SIZE:-}"
 MAX_PREFILL_TOKENS="${SM120_MAX_PREFILL_TOKENS:-}"
 DISABLE_RADIX_CACHE="${SM120_DISABLE_RADIX_CACHE:-0}"
-CACHE_DIR="${SM120_CACHE_DIR:-${HOME}/.cache/blackwell-nvfp4}"
-WHEEL_PATH="${BLACKWELL_NVFP4_WHEEL:-}"
+CACHE_DIR="${SM120_CACHE_DIR:-${HOME}/.cache/blackwell-turbo}"
+WHEEL_PATH="${BLACKWELL_TURBO_WHEEL:-}"
 ENABLE_VISION="${MUSE_ENABLE_VISION:-0}"
 ACTION="start"
 
@@ -45,15 +45,15 @@ Options:
   --served-model NAME          Served OpenAI model ID
   --gpu ID                     CUDA GPU index (default: 0)
   --port PORT                  Host HTTP port (default: 8000)
-  --mem-fraction FLOAT         Static KV cache fraction (default: 0.65 muse-turbo/muse-capacity, 0.68 muse-speed/muse-ring/muse-throughput, 0.72 on 32 GB GPU, 0.78 dense; 0.62 when MUSE_DFLASH_BLOCK_SIZE>=24 on 96 GB muse-speed/muse-turbo/muse-ring)
+  --mem-fraction FLOAT         Static KV cache fraction (default: 0.65 muse-turbo/muse-capacity, 0.68 muse-speed/muse-ring/muse-throughput, 0.835 on 32 GB GPU, 0.78 dense)
   --context-length INT         Max sequence length
-  --chunked-prefill-size INT   Prefill chunk size (default: 32768 on 96 GB GPU, 8192 on 32 GB GPU)
-  --max-prefill-tokens INT     Max tokens per prefill batch (default: 32768 on 96 GB GPU, 16384 on 32 GB GPU)
+  --chunked-prefill-size INT   Prefill chunk size (default: 32768 on 96 GB GPU, 2048 on 32 GB GPU)
+  --max-prefill-tokens INT     Max tokens per prefill batch (default: 32768 on 96 GB GPU, 4096 on 32 GB GPU)
   --disable-radix-cache        Disable RadixAttention prefix caching (for cold benchmarks)
   --cache-dir PATH             Persistent SGLang/FlashInfer/HF cache dir
-  --wheel PATH                 Optional prebuilt blackwell_nvfp4 wheel (or BLACKWELL_NVFP4_WHEEL)
+  --wheel PATH                 Optional prebuilt blackwell_turbo wheel (or BLACKWELL_TURBO_WHEEL)
   --enable-vision              Keep Muse-Glimmer vision encoder enabled (omit --language-model-only)
-  --container NAME             Docker container name (default: blackwell-nvfp4-server)
+  --container NAME             Docker container name (default: blackwell-turbo-server)
 EOF
 }
 
@@ -83,12 +83,12 @@ done
 if [ "${ACTION}" = "stop" ]; then
   docker stop -t 30 "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-  echo "[blackwell-nvfp4] Stopped ${CONTAINER_NAME}."
+  echo "[blackwell-turbo] Stopped ${CONTAINER_NAME}."
   exit 0
 fi
 
 if [ -z "${WHEEL_PATH}" ]; then
-  for _cand in "${REPO_ROOT}"/dist/blackwell_nvfp4-*.whl; do
+  for _cand in "${REPO_ROOT}"/dist/blackwell_turbo-*.whl; do
     if [ -f "${_cand}" ]; then
       WHEEL_PATH="${_cand}"
     fi
@@ -99,11 +99,11 @@ ABS_WHEEL=""
 CONTAINER_WHEEL=""
 if [ -n "${WHEEL_PATH}" ]; then
   if [ ! -f "${WHEEL_PATH}" ]; then
-    echo "[blackwell-nvfp4] ERROR: wheel not found at '${WHEEL_PATH}'" >&2
+    echo "[blackwell-turbo] ERROR: wheel not found at '${WHEEL_PATH}'" >&2
     exit 1
   fi
   ABS_WHEEL="$(cd "$(dirname "${WHEEL_PATH}")" && pwd)/$(basename "${WHEEL_PATH}")"
-  CONTAINER_WHEEL="/opt/blackwell-nvfp4/wheel/$(basename "${ABS_WHEEL}")"
+  CONTAINER_WHEEL="/opt/blackwell-turbo/wheel/$(basename "${ABS_WHEEL}")"
 fi
 
 # Auto-detect GPU VRAM so 32 GB RTX 5090 and 96 GB RTX PRO 6000 both boot cleanly out of the box.
@@ -125,9 +125,13 @@ else
   DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-meta-models/Muse-Glimmer-1.5-30B-NVFP4-Assistant}"
   SERVED_MODEL="${SERVED_MODEL:-muse-glimmer-1.5}"
   if [ "${IS_32GB_GPU}" = "1" ]; then
-    CONTEXT_LENGTH="${CONTEXT_LENGTH:-32768}"
-    MEM_FRACTION="${MEM_FRACTION:-0.72}"
-    CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-8}"
+    CONTEXT_LENGTH="${CONTEXT_LENGTH:-40960}"
+    MEM_FRACTION="${MEM_FRACTION:-0.835}"
+    if [ "${PRESET}" = "muse-throughput" ]; then
+      CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-16}"
+    else
+      CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-8}"
+    fi
   elif [ "${PRESET}" = "muse-capacity" ]; then
     CONTEXT_LENGTH="${CONTEXT_LENGTH:-1048576}"
     MEM_FRACTION="${MEM_FRACTION:-0.65}"
@@ -149,8 +153,8 @@ else
 fi
 
 if [ "${IS_32GB_GPU}" = "1" ]; then
-  CHUNKED_PREFILL_SIZE="${CHUNKED_PREFILL_SIZE:-8192}"
-  MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-16384}"
+  CHUNKED_PREFILL_SIZE="${CHUNKED_PREFILL_SIZE:-2048}"
+  MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-4096}"
 else
   CHUNKED_PREFILL_SIZE="${CHUNKED_PREFILL_SIZE:-32768}"
   MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-32768}"
@@ -196,23 +200,23 @@ DOCKER_ARGS=(
   -v "${REPO_ROOT}/sglang_overlays/python/swa_memory_pool.py:${SGL_PY}/srt/mem_cache/swa_memory_pool.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/flashinfer_backend.py:${SGL_PY}/srt/layers/attention/flashinfer_backend.py:ro"
   -v "${REPO_ROOT}/sglang_overlays/python/trtllm_mha_backend.py:${SGL_PY}/srt/layers/attention/trtllm_mha_backend.py:ro"
-  -v "${REPO_ROOT}/csrc:/opt/blackwell-nvfp4/csrc:ro"
+  -v "${REPO_ROOT}/csrc:/opt/blackwell-turbo/csrc:ro"
   -e "CUDA_MODULE_LOADING=${CUDA_MODULE_LOADING:-EAGER}"
   -e SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
   -e SM120_NVFP4_MLP=1
   -e "SM120_NVFP4_MAX_M=${SM120_NVFP4_MAX_M:-128}"
   -e "SM120_NVFP4_WIDE_MAX_M=${SM120_NVFP4_WIDE_MAX_M:-64}"
-  -e "BLACKWELL_NVFP4_CUBLASLT_PREFILL=${BLACKWELL_NVFP4_CUBLASLT_PREFILL:-1}"
-  -e "BLACKWELL_NVFP4_CUBLASLT_AUTOTUNE=${BLACKWELL_NVFP4_CUBLASLT_AUTOTUNE:-1}"
-  -e "BLACKWELL_NVFP4_A16_CUBLASLT_PREFILL=${BLACKWELL_NVFP4_A16_CUBLASLT_PREFILL:-1}"
-  -e "BLACKWELL_NVFP4_FUSED_PREFILL_NORM=${BLACKWELL_NVFP4_FUSED_PREFILL_NORM:-1}"
-  -e "BLACKWELL_NVFP4_INTERLAYER_NORM_FUSION=${BLACKWELL_NVFP4_INTERLAYER_NORM_FUSION:-1}"
-  -e "BLACKWELL_NVFP4_SPARSE_LAST_LAYER=${BLACKWELL_NVFP4_SPARSE_LAST_LAYER:-1}"
-  -e "BLACKWELL_NVFP4_W4A8_MXF8=${BLACKWELL_NVFP4_W4A8_MXF8:-0}"
-  -e "BLACKWELL_NVFP4_FP8_PREFILL=${BLACKWELL_NVFP4_FP8_PREFILL:-1}"
-  -e "BLACKWELL_NVFP4_SPARSE_KV=${BLACKWELL_NVFP4_SPARSE_KV:-${BLACKWELL_NVFP4_QUEST_SPARSE_KV:-0}}"
-  -e "BLACKWELL_NVFP4_QUEST_SPARSE_KV=${BLACKWELL_NVFP4_QUEST_SPARSE_KV:-${BLACKWELL_NVFP4_SPARSE_KV:-0}}"
-  -e "BLACKWELL_NVFP4_SCREENED_LMHEAD=${BLACKWELL_NVFP4_SCREENED_LMHEAD:-0}"
+  -e "BLACKWELL_TURBO_CUBLASLT_PREFILL=${BLACKWELL_TURBO_CUBLASLT_PREFILL:-1}"
+  -e "BLACKWELL_TURBO_CUBLASLT_AUTOTUNE=${BLACKWELL_TURBO_CUBLASLT_AUTOTUNE:-1}"
+  -e "BLACKWELL_TURBO_A16_CUBLASLT_PREFILL=${BLACKWELL_TURBO_A16_CUBLASLT_PREFILL:-1}"
+  -e "BLACKWELL_TURBO_FUSED_PREFILL_NORM=${BLACKWELL_TURBO_FUSED_PREFILL_NORM:-1}"
+  -e "BLACKWELL_TURBO_INTERLAYER_NORM_FUSION=${BLACKWELL_TURBO_INTERLAYER_NORM_FUSION:-1}"
+  -e "BLACKWELL_TURBO_SPARSE_LAST_LAYER=${BLACKWELL_TURBO_SPARSE_LAST_LAYER:-1}"
+  -e "BLACKWELL_TURBO_W4A8_MXF8=${BLACKWELL_TURBO_W4A8_MXF8:-0}"
+  -e "BLACKWELL_TURBO_FP8_PREFILL=${BLACKWELL_TURBO_FP8_PREFILL:-1}"
+  -e "BLACKWELL_TURBO_SPARSE_KV=${BLACKWELL_TURBO_SPARSE_KV:-${BLACKWELL_TURBO_QUEST_SPARSE_KV:-0}}"
+  -e "BLACKWELL_TURBO_QUEST_SPARSE_KV=${BLACKWELL_TURBO_QUEST_SPARSE_KV:-${BLACKWELL_TURBO_SPARSE_KV:-0}}"
+  -e "BLACKWELL_TURBO_SCREENED_LMHEAD=${BLACKWELL_TURBO_SCREENED_LMHEAD:-0}"
 )
 
 if [ -n "${PYTORCH_CUDA_ALLOC_CONF:-}" ]; then
@@ -222,11 +226,11 @@ elif [ "${IS_32GB_GPU}" = "1" ]; then
 fi
 
 if [ -n "${CONTAINER_WHEEL}" ]; then
-  echo "[blackwell-nvfp4] Using wheel: ${ABS_WHEEL}"
+  echo "[blackwell-turbo] Using wheel: ${ABS_WHEEL}"
   DOCKER_ARGS+=(-v "${ABS_WHEEL}:${CONTAINER_WHEEL}:ro")
-elif [[ "${IMAGE}" != ghcr.io/qazi0/blackwell-nvfp4* ]]; then
-  echo "[blackwell-nvfp4] WARNING: No blackwell_nvfp4 wheel supplied (--wheel / BLACKWELL_NVFP4_WHEEL) and none found in ${REPO_ROOT}/dist/." >&2
-  echo "[blackwell-nvfp4] WARNING: Unless ${IMAGE} already has blackwell_nvfp4 installed (e.g. built from Dockerfile), AOT C++/CUDA ops (suffix matcher, GPU tree extractor, NVFP4 attention) will fall back or be unavailable." >&2
+elif [[ "${IMAGE}" != ghcr.io/qazi0/blackwell-turbo* ]]; then
+  echo "[blackwell-turbo] WARNING: No blackwell_turbo wheel supplied (--wheel / BLACKWELL_TURBO_WHEEL) and none found in ${REPO_ROOT}/dist/." >&2
+  echo "[blackwell-turbo] WARNING: Unless ${IMAGE} already has blackwell_turbo installed (e.g. built from Dockerfile), AOT C++/CUDA ops (suffix matcher, GPU tree extractor, NVFP4 attention) will fall back or be unavailable." >&2
 fi
 
 if [ -d "${MODEL_PATH}" ]; then
@@ -278,12 +282,14 @@ case "${PRESET}" in
     ;;
   muse-turbo|muse-speed|muse-ring|muse-throughput|muse-capacity)
     # On 32 GB RTX 5090, disable T4B prescaled FP8 weight copies (+4.3 GB VRAM) by default
-    # for muse-turbo and muse-capacity so KV cache and CUDA-graph headroom stay intact.
+    # so KV cache and CUDA-graph headroom stay intact across all Muse presets.
     DEFAULT_T4B=1
     DEFAULT_T4B_LM_HEAD=1
-    if [ "${IS_32GB_GPU}" = "1" ] && { [ "${PRESET}" = "muse-turbo" ] || [ "${PRESET}" = "muse-capacity" ]; }; then
+    DEFAULT_MAX_VERIFY_TOKENS=512
+    if [ "${IS_32GB_GPU}" = "1" ]; then
       DEFAULT_T4B=0
       DEFAULT_T4B_LM_HEAD=0
+      DEFAULT_MAX_VERIFY_TOKENS=128
     fi
     DOCKER_ARGS+=(
       -e MUSE_TURBO_FUSED_QKV_GATE=1
@@ -297,11 +303,11 @@ case "${PRESET}" in
       -e "SGLANG_OPT_DFLASH_AUX_OVERLAP=${SGLANG_OPT_DFLASH_AUX_OVERLAP:-1}"
       -e "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH=${SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH:-1}"
       -e "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=${SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY:-1}"
-      -e "BLACKWELL_NVFP4_SPEC_MODE=${BLACKWELL_NVFP4_SPEC_MODE:-ze}"
-      -e "BLACKWELL_NVFP4_ZE_BETA=${BLACKWELL_NVFP4_ZE_BETA:-0.25}"
-      -e "BLACKWELL_NVFP4_ADAPTIVE_K=${BLACKWELL_NVFP4_ADAPTIVE_K:-0}"
-      -e "BLACKWELL_NVFP4_ATTN_BRIDGE=${BLACKWELL_NVFP4_ATTN_BRIDGE:-1}"
-      -e "BLACKWELL_NVFP4_DRAFT_PREFILL_TAIL_CAP=${BLACKWELL_NVFP4_DRAFT_PREFILL_TAIL_CAP:-1}"
+      -e "BLACKWELL_TURBO_SPEC_MODE=${BLACKWELL_TURBO_SPEC_MODE:-ze}"
+      -e "BLACKWELL_TURBO_ZE_BETA=${BLACKWELL_TURBO_ZE_BETA:-0.25}"
+      -e "BLACKWELL_TURBO_ADAPTIVE_K=${BLACKWELL_TURBO_ADAPTIVE_K:-0}"
+      -e "BLACKWELL_TURBO_ATTN_BRIDGE=${BLACKWELL_TURBO_ATTN_BRIDGE:-1}"
+      -e "BLACKWELL_TURBO_DRAFT_PREFILL_TAIL_CAP=${BLACKWELL_TURBO_DRAFT_PREFILL_TAIL_CAP:-1}"
       -e "MUSE_DFLASH_BLOCK_SIZE=${MUSE_DFLASH_BLOCK_SIZE:-16}"
     )
     SGLANG_ARGS+=(
@@ -314,6 +320,12 @@ case "${PRESET}" in
       --speculative-algorithm DFLASH
       --speculative-draft-model-path "${DRAFT_ARG}"
     )
+    if [ "${IS_32GB_GPU}" = "1" ]; then
+      SGLANG_ARGS+=(--cuda-graph-backend-prefill=disabled)
+      if [ "${PRESET}" != "muse-capacity" ]; then
+        SGLANG_ARGS+=(--swa-full-tokens-ratio "${MUSE_SWA_FULL_TOKENS_RATIO:-0.25}")
+      fi
+    fi
     if [ "${ENABLE_VISION}" != "1" ]; then
       SGLANG_ARGS+=(--language-model-only)
     fi
@@ -324,7 +336,7 @@ case "${PRESET}" in
         -e "MUSE_TURBO_STAGE1_TREE=${MUSE_TURBO_STAGE1_TREE:-1}"
         -e "MUSE_TURBO_TIER_C_K128=${MUSE_TURBO_TIER_C_K128:-1}"
         -e "MUSE_TURBO_TREE_V=${MUSE_TURBO_TREE_V:-64}"
-        -e "MUSE_TURBO_MAX_VERIFY_TOKENS=${MUSE_TURBO_MAX_VERIFY_TOKENS:-512}"
+        -e "MUSE_TURBO_MAX_VERIFY_TOKENS=${MUSE_TURBO_MAX_VERIFY_TOKENS:-${DEFAULT_MAX_VERIFY_TOKENS}}"
         -e "MUSE_TURBO_TREE_TAU=${MUSE_TURBO_TREE_TAU:-0.65}"
         -e "MUSE_TURBO_SPINE_THRESH=${MUSE_TURBO_SPINE_THRESH:-0.20}"
       )
@@ -362,32 +374,32 @@ case "${PRESET}" in
     ;;
 esac
 
-echo "[blackwell-nvfp4] Starting ${CONTAINER_NAME} on GPU ${GPU_ID} (port ${PORT}, preset=${PRESET})..."
+echo "[blackwell-turbo] Starting ${CONTAINER_NAME} on GPU ${GPU_ID} (port ${PORT}, preset=${PRESET})..."
 if [ -n "${CONTAINER_WHEEL}" ]; then
   docker run "${DOCKER_ARGS[@]}" "${IMAGE}" \
     bash -c 'python3 -m pip install --no-deps --force-reinstall --progress-bar off -q "$1" && shift && exec "$@"' \
     _ "${CONTAINER_WHEEL}" "${SGLANG_ARGS[@]}" >/dev/null
 else
   docker run "${DOCKER_ARGS[@]}" "${IMAGE}" \
-    bash -c 'python3 -c "import blackwell_nvfp4" 2>/dev/null || echo "[blackwell-nvfp4] WARNING: blackwell_nvfp4 package is NOT installed in this container; pass --wheel PATH (or BLACKWELL_NVFP4_WHEEL) or build from Dockerfile." >&2; exec "$@"' \
+    bash -c 'python3 -c "import blackwell_turbo" 2>/dev/null || echo "[blackwell-turbo] WARNING: blackwell_turbo package is NOT installed in this container; pass --wheel PATH (or BLACKWELL_TURBO_WHEEL) or build from Dockerfile." >&2; exec "$@"' \
     _ "${SGLANG_ARGS[@]}" >/dev/null
 fi
 
 t0=$(date +%s)
 for _ in $(seq 1 240); do
   if ! docker ps --format '{{.Names}}' | grep -qx "${CONTAINER_NAME}"; then
-    echo "[blackwell-nvfp4] ERROR: container exited early:" >&2
+    echo "[blackwell-turbo] ERROR: container exited early:" >&2
     docker logs --tail 60 "${CONTAINER_NAME}" >&2 || true
     exit 1
   fi
   if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
     dt=$(( $(date +%s) - t0 ))
-    echo "[blackwell-nvfp4] READY in ${dt}s at http://127.0.0.1:${PORT}/v1 (model=${SERVED_MODEL})"
+    echo "[blackwell-turbo] READY in ${dt}s at http://127.0.0.1:${PORT}/v1 (model=${SERVED_MODEL})"
     exit 0
   fi
   sleep 2
 done
 
-echo "[blackwell-nvfp4] ERROR: timed out waiting for /health" >&2
+echo "[blackwell-turbo] ERROR: timed out waiting for /health" >&2
 docker logs --tail 60 "${CONTAINER_NAME}" >&2 || true
 exit 1

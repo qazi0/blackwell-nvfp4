@@ -7,7 +7,7 @@ Supports:
        fp4_quant -> gate_up + SwiGLU + fp4_quant -> down_proj
   3. Standalone Swap-AB + Split-K W4A4 NVFP4 linear (qkv_proj, o_proj, any N % 64 == 0, K % 256 == 0)
 
-Routes 100% directly to precompiled AOT `torch.ops.blackwell_nvfp4.*` kernels
+Routes 100% directly to precompiled AOT `torch.ops.blackwell_turbo.*` kernels
 (zero TVM-FFI JIT compile), preferring single-op C++ composite FFN/MLP entrypoints
 (`w4a4_mlp_postnorm_fused_c`, `w4a4_mlp_prenorm_fused_c`) when the active CUDA
 stream is warmed or outside graph capture, with capture-safe fallback to the
@@ -36,17 +36,17 @@ _MAX_PARTIALS_FLOATS = 4 * _MAX_M * 12288  # 24 MB: covers SK <= 4, M <= 128, N 
 def _ensure_native_ops_ns() -> Optional[Any]:
     global _NATIVE_IMPORT_ATTEMPTED
     ops = getattr(torch, "ops", None)
-    op_ns = getattr(ops, "blackwell_nvfp4", None) if ops is not None else None
+    op_ns = getattr(ops, "blackwell_turbo", None) if ops is not None else None
     if op_ns is not None and hasattr(op_ns, "w4a4_gemm"):
         return op_ns
     if not _NATIVE_IMPORT_ATTEMPTED:
         _NATIVE_IMPORT_ATTEMPTED = True
         try:
-            import blackwell_nvfp4  # noqa: F401
+            import blackwell_turbo  # noqa: F401
         except Exception:
             pass
     ops = getattr(torch, "ops", None)
-    op_ns = getattr(ops, "blackwell_nvfp4", None) if ops is not None else None
+    op_ns = getattr(ops, "blackwell_turbo", None) if ops is not None else None
     if op_ns is not None and hasattr(op_ns, "w4a4_gemm"):
         return op_ns
     return None
@@ -56,14 +56,14 @@ def _require_native_ops_ns(caller: str) -> Any:
     op_ns = _ensure_native_ops_ns()
     if op_ns is None:
         raise RuntimeError(
-            f"muse_sm120_t4a.{caller} requires precompiled AOT `blackwell_nvfp4` CUDA ops "
-            "(torch.ops.blackwell_nvfp4.w4a4_gemm not found). Install the blackwell_nvfp4 wheel."
+            f"muse_sm120_t4a.{caller} requires precompiled AOT `blackwell_turbo` CUDA ops "
+            "(torch.ops.blackwell_turbo.w4a4_gemm not found). Install the blackwell_turbo wheel."
         )
     return op_ns
 
 
 class _AotT4AModule:
-    """Thin backward-compatible adapter exposing AOT `torch.ops.blackwell_nvfp4` W4A4 ops."""
+    """Thin backward-compatible adapter exposing AOT `torch.ops.blackwell_turbo` W4A4 ops."""
 
     def __init__(self, op_ns: Any) -> None:
         self._ns = op_ns
@@ -93,7 +93,7 @@ class _AotT4AModule:
 
 
 def get_t4a_module() -> _AotT4AModule:
-    """Return an AOT adapter over `torch.ops.blackwell_nvfp4` (zero TVM-FFI JIT)."""
+    """Return an AOT adapter over `torch.ops.blackwell_turbo` (zero TVM-FFI JIT)."""
     return _AotT4AModule(_require_native_ops_ns("get_t4a_module"))
 
 
@@ -188,7 +188,7 @@ def _mark_cpp_stream_warmed(device: torch.device) -> None:
 
 def _get_cpp_fused_op(op_name: str, device: torch.device) -> Optional[Any]:
     """Return single-op C++ composite MLP kernel iff safe for the active CUDA stream."""
-    if os.environ.get("BLACKWELL_NVFP4_CPP_FUSED_MLP", "1") == "0":
+    if os.environ.get("BLACKWELL_TURBO_CPP_FUSED_MLP", "1") == "0":
         return None
     op_ns = _ensure_native_ops_ns()
     fn = getattr(op_ns, op_name, None) if op_ns is not None else None
@@ -246,7 +246,7 @@ _DEFAULT_WIDE_MAX_M = 64
 
 def _t4a_explicit_max_m() -> int | None:
     val = os.environ.get(
-        "BLACKWELL_NVFP4_MAX_M",
+        "BLACKWELL_TURBO_MAX_M",
         os.environ.get("SM120_NVFP4_MAX_M", os.environ.get("MUSE_TURBO_T4A_MAX_M")),
     )
     return max(0, min(_MAX_M, int(val))) if val is not None else None
@@ -259,7 +259,7 @@ def _t4a_max_m() -> int:
 
 def _t4a_wide_max_m() -> int:
     val = os.environ.get(
-        "BLACKWELL_NVFP4_W4A4_WIDE_MAX_M",
+        "BLACKWELL_TURBO_W4A4_WIDE_MAX_M",
         os.environ.get("SM120_NVFP4_WIDE_MAX_M"),
     )
     if val is not None:

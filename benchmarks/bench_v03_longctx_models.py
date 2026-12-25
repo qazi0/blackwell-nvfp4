@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Long-Context Multi-Model Benchmark Runner For blackwell-nvfp4 v0.3.0.
+"""Long-Context Multi-Model Benchmark Runner For blackwell-turbo v0.3.0.
 
 Measures best-optimized serving setups across Stock SGLang, Stock vLLM V1, and
-blackwell-nvfp4 v0.3.0 (zero overlays) on popular models at 4K, 64K, 124K/128K,
+blackwell-turbo v0.3.0 (zero overlays) on popular models at 4K, 64K, 124K/128K,
 and 200K context with strict zero-cache, enforced power limit, and 3/3 NIAH
 verification gates.
 

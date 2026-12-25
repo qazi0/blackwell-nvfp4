@@ -36,7 +36,7 @@ from typing import Any, List, Optional, Tuple
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-OPS_DIR = REPO_ROOT / "python" / "blackwell_nvfp4" / "ops"
+OPS_DIR = REPO_ROOT / "python" / "blackwell_turbo" / "ops"
 CSRC_DIR = REPO_ROOT / "csrc"
 
 
@@ -58,8 +58,8 @@ def _load_ops_module(filename: str, pkg_module: str, direct_name: str) -> types.
     return importlib.import_module(pkg_module)
 
 
-VOCAB_MOD = _load_ops_module("vocab_topk.py", "blackwell_nvfp4.ops.vocab_topk", "_test_vocab_topk_mod")
-CUBLAS_MOD = _load_ops_module("cublaslt_nvfp4.py", "blackwell_nvfp4.ops.cublaslt_nvfp4", "_test_cublaslt_nvfp4_mod")
+VOCAB_MOD = _load_ops_module("vocab_topk.py", "blackwell_turbo.ops.vocab_topk", "_test_vocab_topk_mod")
+CUBLAS_MOD = _load_ops_module("cublaslt_nvfp4.py", "blackwell_turbo.ops.cublaslt_nvfp4", "_test_cublaslt_nvfp4_mod")
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +377,7 @@ def test_python_wrapper_dispatch_with_mock_torch_ops() -> None:
         uint8 = u8
         float32 = f32
         int32 = i32
-        ops = types.SimpleNamespace(blackwell_nvfp4=_MockOpNs())
+        ops = types.SimpleNamespace(blackwell_turbo=_MockOpNs())
 
         @staticmethod
         def empty(shape: Tuple[int, ...], dtype: _MockDtype, device: Any = None) -> _MockTensor:
@@ -498,11 +498,11 @@ def test_torch_library_fragment_registrations() -> None:
         assert "bf16_to_ord" in txt
         assert "tanhf" in txt
     assert "sm120_vocab_topk.cuh" in vocab_cu
-    assert "TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m)" in vocab_cu
+    assert "TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m)" in vocab_cu
     assert "logit_softcap_topk64" in vocab_cu
 
     cublas_cu = (CSRC_DIR / "bindings" / "cublaslt_nvfp4.cu").read_text(encoding="utf-8")
-    assert "TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m)" in cublas_cu
+    assert "TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m)" in cublas_cu
     assert "CUDA_R_4F_E2M1" in cublas_cu
     assert "CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3" in cublas_cu
     assert "CUBLASLT_POINTER_MODE_DEVICE" in cublas_cu
@@ -600,7 +600,7 @@ def test_t4a_and_t4c_overlays_pure_aot_cpp_fused_and_attn_bridge_m64() -> None:
        `w4a4_mlp_prenorm_fused_c` when warmed/eager, and falls back capture-safely
        to 3-op AOT primitives when capturing on an unwarmed stream.
     3. `muse_sm120_t4c` isolates partials/norm/bridge scratch per (dev, stream),
-       routes all W4A16 ops to AOT `torch.ops.blackwell_nvfp4`, and runs
+       routes all W4A16 ops to AOT `torch.ops.blackwell_turbo`, and runs
        Attention-Bridge up to M=64 using pre-allocated bridge FP4/SF scratch.
     """
     t4a_path = REPO_ROOT / "sglang_overlays" / "python" / "muse_sm120_t4a.py"
@@ -702,7 +702,7 @@ def test_t4a_and_t4c_overlays_pure_aot_cpp_fused_and_attn_bridge_m64() -> None:
         bfloat16=bf16,
         uint8=u8,
         float32=f32,
-        ops=types.SimpleNamespace(blackwell_nvfp4=fake_ns),
+        ops=types.SimpleNamespace(blackwell_turbo=fake_ns),
         cuda=types.SimpleNamespace(
             is_available=lambda: True,
             current_device=lambda: 0,
@@ -949,7 +949,7 @@ def test_iter3b_zero_memset_arbitrary_m_quant_dyn_amax_and_prewarm_contracts() -
         uint8 = u8_2
         float32 = f32_2
         cuda = types.SimpleNamespace(is_available=lambda: True, current_device=lambda: 0)
-        ops = types.SimpleNamespace(blackwell_nvfp4=_MockNs2())
+        ops = types.SimpleNamespace(blackwell_turbo=_MockNs2())
 
         @staticmethod
         def device(d: Any) -> Any:
@@ -999,7 +999,7 @@ def test_fixpass3_t4a_t4c_tp_guard_post_success_warmth_and_ptr_cache_invalidatio
     1. `can_run_t4a_ffn` rejects `tp_size > 1` and `weights_padding_cols != 0`.
     2. Stream warmth is NEVER recorded before C++ composite op succeeds (throws leave stream unwarmed).
     3. Unified `w4a4_is_cpp_scratch_warmed` shares warmth across T4A and T4C during capture.
-    4. `BLACKWELL_NVFP4_CPP_FUSED_MLP=0` disables `can_run_t4c_attn_bridge`.
+    4. `BLACKWELL_TURBO_CPP_FUSED_MLP=0` disables `can_run_t4c_attn_bridge`.
     5. In-place `param.data` replacement (same Parameter object, new data_ptr/shape) invalidates
        per-layer caches in both T4A and T4C (including `_t4b_wgs` and norm weights).
     """
@@ -1140,7 +1140,7 @@ def test_fixpass3_t4a_t4c_tp_guard_post_success_warmth_and_ptr_cache_invalidatio
         bfloat16=bf16,
         uint8=u8,
         float32=f32,
-        ops=types.SimpleNamespace(blackwell_nvfp4=fake_ns),
+        ops=types.SimpleNamespace(blackwell_turbo=fake_ns),
         cuda=types.SimpleNamespace(
             is_available=lambda: True,
             current_device=lambda: 0,
@@ -1229,10 +1229,10 @@ def test_fixpass3_t4a_t4c_tp_guard_post_success_warmth_and_ptr_cache_invalidatio
         t4a.warmup_t4a(_Dev(0))
         stream_state["capturing"] = True
         assert t4c.can_run_t4c_attn_bridge(layer, attn16, x16)
-        # P2 #10: BLACKWELL_NVFP4_CPP_FUSED_MLP=0 disables can_run_t4c_attn_bridge.
-        monkeypatch.setenv("BLACKWELL_NVFP4_CPP_FUSED_MLP", "0")
+        # P2 #10: BLACKWELL_TURBO_CPP_FUSED_MLP=0 disables can_run_t4c_attn_bridge.
+        monkeypatch.setenv("BLACKWELL_TURBO_CPP_FUSED_MLP", "0")
         assert not t4c.can_run_t4c_attn_bridge(layer, attn16, x16)
-        monkeypatch.delenv("BLACKWELL_NVFP4_CPP_FUSED_MLP", raising=False)
+        monkeypatch.delenv("BLACKWELL_TURBO_CPP_FUSED_MLP", raising=False)
         stream_state["capturing"] = False
 
         # 4. P2 #8: In-place param.data mutation (sleep/wake / reshape on SAME Parameter object)
@@ -1265,8 +1265,8 @@ def test_fp8_and_int8_growable_scratch_pins_retired_buffers_against_cuda_graph_u
     import gc
     import weakref
 
-    fp8_mod = _load_ops_module("fp8.py", "blackwell_nvfp4.ops.fp8", "_test_fp8_uaf_mod")
-    int8_mod = _load_ops_module("int8.py", "blackwell_nvfp4.ops.int8", "_test_int8_uaf_mod")
+    fp8_mod = _load_ops_module("fp8.py", "blackwell_turbo.ops.fp8", "_test_fp8_uaf_mod")
+    int8_mod = _load_ops_module("int8.py", "blackwell_turbo.ops.int8", "_test_int8_uaf_mod")
     if not (getattr(fp8_mod, "_HAS_TORCH", False) and getattr(int8_mod, "_HAS_TORCH", False)):
         pytest.skip("torch required for FP8/INT8 scratch UAF regression test")
 
@@ -1329,11 +1329,11 @@ def test_cublaslt_nvfp4_faketensor_mode_zero_warnings() -> None:
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     try:
-        from blackwell_nvfp4.ops import cublaslt_nvfp4 as clt
+        from blackwell_turbo.ops import cublaslt_nvfp4 as clt
     except ImportError:
         clt = CUBLAS_MOD
 
-    op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    op_ns = getattr(torch.ops, "blackwell_turbo", None)
     has_sig = op_ns is not None and hasattr(op_ns, "fused_sigmoid_mul_dyn_fp4_quant")
     has_swiglu = op_ns is not None and hasattr(op_ns, "swiglu_to_nvfp4_swizzled")
 

@@ -33,7 +33,7 @@ from sglang.srt.speculative.muse_tree_extractor import pack_local_tree_mask_into
 from sglang.srt.speculative.spec_info import SpecInputType
 
 try:
-    from blackwell_nvfp4.ops.step_controller import (
+    from blackwell_turbo.ops.step_controller import (
         fused_verify_plan_prepare_out as _bw_fused_verify_plan_prepare_out,
     )
 except Exception:  # pragma: no cover - standalone overlay fallback

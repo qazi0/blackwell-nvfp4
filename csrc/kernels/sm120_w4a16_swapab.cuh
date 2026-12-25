@@ -25,7 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace w4a16 {
 
 __device__ __forceinline__ uint32_t to_smem_u32(const void* ptr) {
@@ -163,7 +163,7 @@ __device__ __forceinline__ uint32_t cvt_fp4x2_u32(float hi, float lo) {
 
 __device__ __forceinline__ void dequant_nvfp4x16_to_bf16x16(
     uint32_t (&dst)[8], uint2 w8, uint8_t sf_byte) {
-#if !defined(BLACKWELL_NVFP4_W4A16_NO_PTX91) && (!defined(CUDART_VERSION) || (CUDART_VERSION >= 13010))
+#if !defined(BLACKWELL_TURBO_W4A16_NO_PTX91) && (!defined(CUDART_VERSION) || (CUDART_VERSION >= 13010))
   uint32_t s_bf16x2;
   const uint16_t sf_dup = static_cast<uint16_t>(sf_byte) * 0x0101u;
   asm("cvt.rn.bf16x2.e4m3x2 %0, %1;\n" : "=r"(s_bf16x2) : "h"(sf_dup));
@@ -2266,4 +2266,4 @@ inline cudaError_t launch_w4a16_gate_up_swiglu(
 }
 
 }  // namespace w4a16
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

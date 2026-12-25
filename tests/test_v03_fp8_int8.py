@@ -73,7 +73,7 @@ def _select_split_k_mirror(
     n: int,
     sm_count: int,
 ) -> int:
-    """Exact Python mirror of `blackwell_nvfp4::fp8::select_split_k` in `sm120_fp8_swapab.cuh`."""
+    """Exact Python mirror of `blackwell_turbo::fp8::select_split_k` in `sm120_fp8_swapab.cuh`."""
     sm = sm_count if sm_count > 0 else 1
     target_slots = 3 * sm
     best_sk = 1
@@ -101,9 +101,9 @@ def test_sglang_plugin_register_zero_cuda_init_prefork(monkeypatch: pytest.Monke
     vocab_topk_warmup() / w4a4_warmup_cpp_scratch() inside register_* created full CUDA
     contexts in non-GPU sibling processes and pushed cascade3-fp8 max_running_requests 16 -> 15.
     """
-    from blackwell_nvfp4.integrations.sglang import attn_hooks as ah
-    from blackwell_nvfp4.integrations.sglang import linear_hooks as lh
-    from blackwell_nvfp4.integrations.sglang import mlp_hooks as mh
+    from blackwell_turbo.integrations.sglang import attn_hooks as ah
+    from blackwell_turbo.integrations.sglang import linear_hooks as lh
+    from blackwell_turbo.integrations.sglang import mlp_hooks as mh
 
     registered: Dict[str, Any] = {}
 
@@ -132,9 +132,9 @@ def test_sglang_plugin_register_zero_cuda_init_prefork(monkeypatch: pytest.Monke
     monkeypatch.setattr(mh, "is_sm120_device", _forbid_cuda)
     monkeypatch.setattr(ah, "is_sm120_device", _forbid_cuda)
 
-    monkeypatch.setenv("BLACKWELL_NVFP4_VOCAB_TOPK", "1")
-    monkeypatch.setenv("BLACKWELL_NVFP4_CPP_FUSED_MLP", "1")
-    monkeypatch.setenv("BLACKWELL_NVFP4_FP8_PREFILL", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_VOCAB_TOPK", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_CPP_FUSED_MLP", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_FP8_PREFILL", "1")
 
     lh.register_linear_hooks()
     mh.register_mlp_hooks()
@@ -151,7 +151,7 @@ def test_modelopt_fp8_zero_overhead_high_m_skip_and_compact_scratch(
 ) -> None:
     """Verify ModelOptFp8 fast-exit on M > max_m performs zero import/CUDA/op lookups
     and arms with compact M<=16 scratch (not 36 MB default)."""
-    from blackwell_nvfp4.integrations.sglang import linear_hooks as lh
+    from blackwell_turbo.integrations.sglang import linear_hooks as lh
 
     registered: Dict[str, Any] = {}
 
@@ -171,8 +171,8 @@ def test_modelopt_fp8_zero_overhead_high_m_skip_and_compact_scratch(
         monkeypatch.setitem(sys.modules, mname, types.ModuleType(mname))
     monkeypatch.setitem(sys.modules, "sglang.srt.plugins.hook_registry", fake_hr)
 
-    monkeypatch.delenv("BLACKWELL_NVFP4_MODELOPT_FP8_MAX_M", raising=False)
-    monkeypatch.delenv("BLACKWELL_NVFP4_MODELOPT_FP8_MIN_DIM", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_MODELOPT_FP8_MAX_M", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_MODELOPT_FP8_MIN_DIM", raising=False)
     lh.register_linear_hooks()
 
     fp8_proc = registered[
@@ -273,7 +273,7 @@ def test_zero_overlay_fp8_prefill_attn_hooks_global_and_swa(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify attn_hooks zero-overlay fp8_prefill_attn wiring across FlashInferAttnBackend."""
-    from blackwell_nvfp4.integrations.sglang import attn_hooks as ah
+    from blackwell_turbo.integrations.sglang import attn_hooks as ah
 
     registered: Dict[str, Any] = {}
 
@@ -311,14 +311,14 @@ def test_zero_overlay_fp8_prefill_attn_hooks_global_and_swa(
     monkeypatch.setitem(sys.modules, "sglang.srt.layers.radix_attention", fake_ra)
     monkeypatch.setitem(sys.modules, "sglang.srt.layers.attention.flashinfer_backend", fake_fi)
 
-    # 1) Default BLACKWELL_NVFP4_FP8_PREFILL=0 does NOT hook FlashInferAttnBackend (zero overhead!).
-    monkeypatch.setenv("BLACKWELL_NVFP4_FP8_PREFILL", "0")
+    # 1) Default BLACKWELL_TURBO_FP8_PREFILL=0 does NOT hook FlashInferAttnBackend (zero overhead!).
+    monkeypatch.setenv("BLACKWELL_TURBO_FP8_PREFILL", "0")
     ah.register_attn_hooks()
     assert "sglang.srt.layers.attention.flashinfer_backend.FlashInferAttnBackend.forward_extend" not in registered
 
-    # 2) BLACKWELL_NVFP4_FP8_PREFILL=1 arms FlashInferAttnBackend even when self.device is absent (#154 Bug #1).
+    # 2) BLACKWELL_TURBO_FP8_PREFILL=1 arms FlashInferAttnBackend even when self.device is absent (#154 Bug #1).
     registered.clear()
-    monkeypatch.setenv("BLACKWELL_NVFP4_FP8_PREFILL", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_FP8_PREFILL", "1")
     ah.register_attn_hooks()
     fi_init = registered["sglang.srt.layers.attention.flashinfer_backend.FlashInferAttnBackend.__init__"]
     fi_extend = registered["sglang.srt.layers.attention.flashinfer_backend.FlashInferAttnBackend.forward_extend"]
@@ -491,8 +491,8 @@ def test_zero_overlay_fp8_prefill_attn_hooks_global_and_swa(
 def test_ast_target_guard_zero_boot_warnings_qwen35_layout(tmp_path: Path) -> None:
     """AST guard must reject comments, strings, absent classes (Qwen3_5Model/TextModel),
     and classes lacking forward, while supporting cross-module inheritance with zero imports."""
-    from blackwell_nvfp4.integrations.sglang import linear_hooks as lh
-    from blackwell_nvfp4.integrations.sglang import mlp_hooks as mh
+    from blackwell_turbo.integrations.sglang import linear_hooks as lh
+    from blackwell_turbo.integrations.sglang import mlp_hooks as mh
 
     pkg_root = tmp_path / "sgl_ast_site"
     models_dir = pkg_root / "sglang" / "srt" / "models"
@@ -560,8 +560,8 @@ def test_csv_decode_and_ec_screen_audit_sglang_and_vllm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify CSV-Decode & EC-Screen enforce bias/vocab/M guards, reuse scratch, and add zero skip overhead."""
-    from blackwell_nvfp4.integrations.sglang import linear_hooks as lh
-    from blackwell_nvfp4.integrations.vllm import linear_kernel as vlk
+    from blackwell_turbo.integrations.sglang import linear_hooks as lh
+    from blackwell_turbo.integrations.vllm import linear_kernel as vlk
 
     seen_scratches: List[Any] = []
     fake_scr = types.SimpleNamespace(
@@ -588,14 +588,14 @@ def test_csv_decode_and_ec_screen_audit_sglang_and_vllm(
     h16 = torch.randn((16, 128), dtype=torch.bfloat16)
 
     # Default OFF: zero op import attempted!
-    monkeypatch.delenv("BLACKWELL_NVFP4_SCREENED_LMHEAD", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_SCREENED_LMHEAD", raising=False)
     with patch.object(lh, "_try_import_v03_op", side_effect=AssertionError("must not import when off")):
         assert lh.apply_vocab_topk_or_screened_lmhead(h4, lm_head_module=lm_head) is None
     with patch.object(vlk, "_try_import_v03_op", side_effect=AssertionError("must not import when off")):
         assert vlk.apply_vllm_vocab_topk_or_screened(h4, lm_head_module=lm_head) is None
 
     # CSV-Decode enabled (M <= 8): dispatches and reuses identical scratch dict on repeat calls!
-    monkeypatch.setenv("BLACKWELL_NVFP4_SCREENED_LMHEAD", "csv_decode")
+    monkeypatch.setenv("BLACKWELL_TURBO_SCREENED_LMHEAD", "csv_decode")
     with patch.object(lh, "_has_native_op", return_value=True):
         with patch.object(lh, "_try_import_v03_op", side_effect=lambda m: fake_scr if m == "screened_lmhead" else None):
             r1 = lh.apply_vocab_topk_or_screened_lmhead(h4, lm_head_module=lm_head, max_vocab_size=256)
@@ -611,7 +611,7 @@ def test_csv_decode_and_ec_screen_audit_sglang_and_vllm(
 
     # Same contract in vLLM helper (including "csv" alias and "1" -> ec_screen).
     seen_scratches.clear()
-    monkeypatch.setenv("BLACKWELL_NVFP4_SCREENED_LMHEAD", "csv")
+    monkeypatch.setenv("BLACKWELL_TURBO_SCREENED_LMHEAD", "csv")
     assert vlk._screened_lmhead_mode() == "csv_decode"
     with patch.object(vlk, "_has_native_op", return_value=True):
         with patch.object(vlk, "_try_import_v03_op", side_effect=lambda m: fake_scr if m == "screened_lmhead" else None):
@@ -620,15 +620,15 @@ def test_csv_decode_and_ec_screen_audit_sglang_and_vllm(
             assert vr1 is not None and vr2 is not None
             assert len(seen_scratches) == 2 and seen_scratches[0] is seen_scratches[1]
             assert vlk.apply_vllm_vocab_topk_or_screened(h16, lm_head_module=lm_head) is None
-    monkeypatch.setenv("BLACKWELL_NVFP4_SCREENED_LMHEAD", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_SCREENED_LMHEAD", "1")
     assert vlk._screened_lmhead_mode() == "ec_screen"
 
 
 def test_qwen38_decode_zero_overhead_fast_exits(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Qwen3.8-27B decode steps skip Sparse L=last, non-softcap LogitsProcessor, and global SWA check immediately."""
-    from blackwell_nvfp4.integrations.sglang import attn_hooks as ah
-    from blackwell_nvfp4.integrations.sglang import linear_hooks as lh
-    from blackwell_nvfp4.integrations.sglang import mlp_hooks as mh
+    from blackwell_turbo.integrations.sglang import attn_hooks as ah
+    from blackwell_turbo.integrations.sglang import linear_hooks as lh
+    from blackwell_turbo.integrations.sglang import mlp_hooks as mh
 
     # 1) Sparse L=last exits decode steps before _flag or _is_sparse_last_layer_struct_safe!
     fb_dec = types.SimpleNamespace(forward_mode=types.SimpleNamespace(is_extend=lambda: False))
@@ -660,7 +660,7 @@ def test_qwen38_decode_zero_overhead_fast_exits(monkeypatch: pytest.MonkeyPatch)
         monkeypatch.setitem(sys.modules, mname, types.ModuleType(mname))
     monkeypatch.setitem(sys.modules, "sglang.srt.plugins.hook_registry", fake_hr)
 
-    monkeypatch.setenv("BLACKWELL_NVFP4_FP8_PREFILL", "0")
+    monkeypatch.setenv("BLACKWELL_TURBO_FP8_PREFILL", "0")
     ah.register_attn_hooks()
     around_fixed = registered[
         "sglang.srt.layers.attention.trtllm_mha_backend.TRTLLMHAAttnBackend._run_fixed_q_len_decode"
@@ -687,7 +687,7 @@ def test_qwen38_decode_zero_overhead_fast_exits(monkeypatch: pytest.MonkeyPatch)
     # 3) Non-softcap LogitsProcessor (Qwen3.8-27B) exits before is_sm120_device!
     lh.register_linear_hooks()
     lp_around = registered["sglang.srt.layers.logits_processor.LogitsProcessor.forward"]
-    monkeypatch.delenv("BLACKWELL_NVFP4_SCREENED_LMHEAD", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_SCREENED_LMHEAD", raising=False)
     lp_self = types.SimpleNamespace(soft_cap=0.0, config=types.SimpleNamespace(final_logit_softcapping=0.0))
     with patch.object(lh, "is_sm120_device", side_effect=AssertionError("non-softcap must skip sm120 check")):
         out_lp = lp_around(

@@ -26,7 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace fp8_prefill {
 
 using nvfp4_attn::cp_async_16B_cg;
@@ -1621,4 +1621,4 @@ inline cudaError_t launch_xattn_fp8_prefill_attn(
 }
 
 }  // namespace fp8_prefill
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

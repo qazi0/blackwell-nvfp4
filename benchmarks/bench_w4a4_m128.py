@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cold-L2 microbenchmark & parity suite for SM120a W4A4 Swap-AB at M=64..128.
 
-Compares `blackwell_nvfp4` W4A4 Swap-AB (3-slot activation ring at M=65..128)
+Compares `blackwell_turbo` W4A4 Swap-AB (3-slot activation ring at M=65..128)
 against BOTH FlashInfer CUTLASS (stock vLLM backend) and FlashInfer CuTe-DSL
 (stock SGLang backend) with a clean 256 MiB read-only L2 cache flush across:
   - Muse-Glimmer-1.5-30B (H=6656, I=19968; post-norm FFN + single projections)
@@ -30,8 +30,8 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-import blackwell_nvfp4
-from blackwell_nvfp4.workspace import get_t4a_scratch
+import blackwell_turbo
+from blackwell_turbo.workspace import get_t4a_scratch
 
 
 def _swizzle_blockscale_128x4(scale: torch.Tensor) -> torch.Tensor:
@@ -286,8 +286,8 @@ MODEL_SPECS: Dict[str, ModelShapeSpec] = {
 
 def run_correctness_and_graph_tests(device: torch.device, fp4_quantize, mm_fp4) -> None:
     print("\n=== 1. Correctness, Edge Cases, Opcheck & CUDA Graph Replay (M=64..128) ===", flush=True)
-    blackwell_nvfp4.warmup(device, include_w4a4=True, include_w4a8=False, include_w4a16=False)
-    ns = torch.ops.blackwell_nvfp4
+    blackwell_turbo.warmup(device, include_w4a4=True, include_w4a8=False, include_w4a16=False)
+    ns = torch.ops.blackwell_turbo
     opcheck_utils = ("test_schema", "test_autograd_registration", "test_faketensor")
 
     # 1a. Opcheck at M=96 and M=128 (both NT1=4 and NT1=8)
@@ -377,10 +377,10 @@ def run_correctness_and_graph_tests(device: torch.device, fp4_quantize, mm_fp4) 
         af, as_ = fp4_quantize(act_ref, dn_in_inv, is_sf_swizzled_layout=True)
         dn_ref = mm_fp4(af, dn_w.t(), as_, dn_sf_fp8.t(), dn_alpha, torch.bfloat16, backend="cutlass")
 
-        got_pre = blackwell_nvfp4.w4a4_mlp_prenorm(
+        got_pre = blackwell_turbo.w4a4_mlp_prenorm(
             x, gu_w, gu_sf, gu_alpha, gu_in_inv, dn_w, dn_sf, dn_alpha, dn_in_inv
         )
-        got_pre_res = blackwell_nvfp4.w4a4_mlp_prenorm(
+        got_pre_res = blackwell_turbo.w4a4_mlp_prenorm(
             x, gu_w, gu_sf, gu_alpha, gu_in_inv, dn_w, dn_sf, dn_alpha, dn_in_inv, residual=res
         )
         cos_pre = _cosine(got_pre, dn_ref)
@@ -399,7 +399,7 @@ def run_correctness_and_graph_tests(device: torch.device, fp4_quantize, mm_fp4) 
         dnp = mm_fp4(apf, dn_w.t(), aps, dn_sf_fp8.t(), dn_alpha, torch.bfloat16, backend="cutlass")
         post_ref = (x + _ref_rmsnorm(dnp, post_nw, 1e-5)).to(torch.bfloat16)
 
-        got_post = blackwell_nvfp4.w4a4_mlp_postnorm(
+        got_post = blackwell_turbo.w4a4_mlp_postnorm(
             x, pre_nw, 1e-5, gu_w, gu_sf, gu_alpha, gu_in_inv, dn_w, dn_sf, dn_alpha, dn_in_inv, post_nw, 1e-5
         )
         cos_post = _cosine(got_post, post_ref)
@@ -412,21 +412,21 @@ def run_correctness_and_graph_tests(device: torch.device, fp4_quantize, mm_fp4) 
     lin_w, lin_sf, lin_alpha, lin_in_inv = _make_synthetic_weight(h, h, device, seed=99)
     for m in (64, 80, 96, 128):
         x_s = torch.randn((m, h), dtype=torch.bfloat16, device=device) * 0.2
-        ref_l = blackwell_nvfp4.w4a4_linear(x_s, lin_w, lin_sf, lin_alpha, lin_in_inv)
-        ref_pre = blackwell_nvfp4.w4a4_mlp_prenorm(
+        ref_l = blackwell_turbo.w4a4_linear(x_s, lin_w, lin_sf, lin_alpha, lin_in_inv)
+        ref_pre = blackwell_turbo.w4a4_mlp_prenorm(
             x_s, gu_w, gu_sf, gu_alpha, gu_in_inv, dn_w, dn_sf, dn_alpha, dn_in_inv
         )
-        ref_post = blackwell_nvfp4.w4a4_mlp_postnorm(
+        ref_post = blackwell_turbo.w4a4_mlp_postnorm(
             x_s, pre_nw, 1e-5, gu_w, gu_sf, gu_alpha, gu_in_inv, dn_w, dn_sf, dn_alpha, dn_in_inv, post_nw, 1e-5
         )
         torch.cuda.synchronize()
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            cg_l = blackwell_nvfp4.w4a4_linear(x_s, lin_w, lin_sf, lin_alpha, lin_in_inv)
-            cg_pre = blackwell_nvfp4.w4a4_mlp_prenorm(
+            cg_l = blackwell_turbo.w4a4_linear(x_s, lin_w, lin_sf, lin_alpha, lin_in_inv)
+            cg_pre = blackwell_turbo.w4a4_mlp_prenorm(
                 x_s, gu_w, gu_sf, gu_alpha, gu_in_inv, dn_w, dn_sf, dn_alpha, dn_in_inv
             )
-            cg_post = blackwell_nvfp4.w4a4_mlp_postnorm(
+            cg_post = blackwell_turbo.w4a4_mlp_postnorm(
                 x_s, pre_nw, 1e-5, gu_w, gu_sf, gu_alpha, gu_in_inv, dn_w, dn_sf, dn_alpha, dn_in_inv, post_nw, 1e-5
             )
         g.replay()
@@ -473,7 +473,7 @@ def benchmark_model(
     gu_sf_fp8 = gu_sf.view(torch.float8_e4m3fn)
     dn_sf_fp8 = dn_sf.view(torch.float8_e4m3fn)
     _, _, _, _, partials = get_t4a_scratch(device)
-    ns = torch.ops.blackwell_nvfp4
+    ns = torch.ops.blackwell_turbo
 
     print(
         f"\n=== Model: {spec.slug} (H={spec.h}, I={spec.i_dim}, postnorm={spec.postnorm}, weights={weight_src}) ===",
@@ -524,7 +524,7 @@ def benchmark_model(
             )
 
             t_bw_e2e = bench_cold_l2(
-                lambda: blackwell_nvfp4.w4a4_linear(x, lw, lsf, la, linv),
+                lambda: blackwell_turbo.w4a4_linear(x, lw, lsf, la, linv),
                 flush_buf,
                 n_iter=n_iter,
             )
@@ -587,10 +587,10 @@ def benchmark_model(
 
         def run_ours_mlp() -> torch.Tensor:
             if spec.postnorm:
-                return blackwell_nvfp4.w4a4_mlp_postnorm(
+                return blackwell_turbo.w4a4_mlp_postnorm(
                     x, pre_nw, 1e-5, gu_w, gu_sf, gu_alpha, gu_in_inv, dn_w, dn_sf, dn_alpha, dn_in_inv, post_nw, 1e-5
                 )
-            return blackwell_nvfp4.w4a4_mlp_prenorm(
+            return blackwell_turbo.w4a4_mlp_prenorm(
                 x, gu_w, gu_sf, gu_alpha, gu_in_inv, dn_w, dn_sf, dn_alpha, dn_in_inv
             )
 
@@ -653,14 +653,14 @@ def main() -> None:
     parser.add_argument("--out-json", default="", help="Optional JSON receipt output path")
     args = parser.parse_args()
 
-    if not (torch.cuda.is_available() and blackwell_nvfp4.has_cuda_kernels() and blackwell_nvfp4.is_sm120_device()):
-        print("ERROR: Requires SM120a Blackwell GPU with compiled blackwell_nvfp4 CUDA kernels.", file=sys.stderr)
+    if not (torch.cuda.is_available() and blackwell_turbo.has_cuda_kernels() and blackwell_turbo.is_sm120_device()):
+        print("ERROR: Requires SM120a Blackwell GPU with compiled blackwell_turbo CUDA kernels.", file=sys.stderr)
         sys.exit(2)
 
     from flashinfer import fp4_quantize, mm_fp4
 
     device = torch.device("cuda:0")
-    blackwell_nvfp4.warmup(device, include_w4a4=True, include_w4a8=False, include_w4a16=False)
+    blackwell_turbo.warmup(device, include_w4a4=True, include_w4a8=False, include_w4a16=False)
 
     telemetry = _query_gpu_telemetry()
     flush_buf = torch.ones((64 * 1024 * 1024,), dtype=torch.float32, device=device)

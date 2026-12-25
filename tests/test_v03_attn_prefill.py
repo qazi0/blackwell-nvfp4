@@ -37,7 +37,7 @@ except ImportError:  # pragma: no cover - pure-Python local dev host
     HAS_TORCH = False
 
 if HAS_TORCH:
-    from blackwell_nvfp4.ops import nvfp4_attn as attn_ops
+    from blackwell_turbo.ops import nvfp4_attn as attn_ops
 else:
     attn_ops = None  # type: ignore[assignment]
 
@@ -446,7 +446,7 @@ class _FakeCaptureMode:
 @requires_torch
 class TestExactSparseLastLayer:
     def test_all_safety_gates_fail_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("BLACKWELL_NVFP4_SPARSE_LAST_LAYER", "1")
+        monkeypatch.setenv("BLACKWELL_TURBO_SPARSE_LAST_LAYER", "1")
         def base_fb(**ov):
             cfg = dict(
                 forward_mode=_FakeMode(),
@@ -781,7 +781,7 @@ class TestWave1StaticContracts:
         "csrc/kernels/sm120_sparse_page_score.cuh",
         "csrc/kernels/sm120_fp8_prefill_attn.cuh",
         "csrc/bindings/nvfp4_attn_ops.cu",
-        "python/blackwell_nvfp4/ops/nvfp4_attn.py",
+        "python/blackwell_turbo/ops/nvfp4_attn.py",
         "sglang_overlays/python/muse_glimmer.py",
         "sglang_overlays/python/qwen2.py",
         "sglang_overlays/python/qwen2_moe.py",
@@ -837,7 +837,7 @@ class TestWave1StaticContracts:
         fi = (REPO_ROOT / "sglang_overlays/python/flashinfer_backend.py").read_text(encoding="utf-8")
 
         for src in (muse, q2, q2m):
-            assert 'os.environ.get("BLACKWELL_NVFP4_SPARSE_LAST_LAYER", "0") == "1"' in src
+            assert 'os.environ.get("BLACKWELL_TURBO_SPARSE_LAST_LAYER", "0") == "1"' in src
             assert "sparse_last_done" in src
             assert "project_kv_zero_copy" in src
 
@@ -845,11 +845,11 @@ class TestWave1StaticContracts:
         assert "ring._floor_generation[slot] = req_generation[slot]" in ring
         assert "class PinnedSlabPool" in swa
         assert "def offload_swa_tail_async(" in swa
-        assert '"BLACKWELL_NVFP4_USE_NVFP4_QK"' in trt
-        assert '"BLACKWELL_NVFP4_NVFP4_QK"' in trt
-        assert 'os.environ.get("BLACKWELL_NVFP4_SPARSE_KV", "0") == "1"' in trt
-        assert 'os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "1")' in trt
-        assert 'os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "1")' in fi
+        assert '"BLACKWELL_TURBO_USE_NVFP4_QK"' in trt
+        assert '"BLACKWELL_TURBO_NVFP4_QK"' in trt
+        assert 'os.environ.get("BLACKWELL_TURBO_SPARSE_KV", "0") == "1"' in trt
+        assert 'os.environ.get("BLACKWELL_TURBO_FP8_PREFILL", "1")' in trt
+        assert 'os.environ.get("BLACKWELL_TURBO_FP8_PREFILL", "1")' in fi
 
 
 # =============================================================================
@@ -1040,7 +1040,7 @@ class TestFixPass1RuntimeRegressions:
     def test_p0_2_qwen_qknorm_rope_none_and_fused_norm_fail_closed(
         self, filename: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("BLACKWELL_NVFP4_SPARSE_LAST_LAYER", "1")
+        monkeypatch.setenv("BLACKWELL_TURBO_SPARSE_LAST_LAYER", "1")
         torch.manual_seed(11)
         H, num_heads, num_kv_heads, head_dim = 64, 4, 2, 16
         q_sz = num_heads * head_dim
@@ -1342,7 +1342,7 @@ class TestFixPass1RuntimeRegressions:
         assert calls[1][1]["max_seq_len_hint"] == 32 * 64
 
         # P0 #5: store_kv_only_for_sparse_last_layer triggers _update_sm120_sparse_k_bounds when SPARSE_KV=1.
-        monkeypatch.setenv("BLACKWELL_NVFP4_SPARSE_KV", "1")
+        monkeypatch.setenv("BLACKWELL_TURBO_SPARSE_KV", "1")
         bounds_calls: List[Tuple[Any, Tuple[int, ...], Any]] = []
 
         class _MockDecodeBackend:
@@ -1434,9 +1434,9 @@ class TestFixPass1RuntimeRegressions:
         assert "const uint32_t step_c = (stride_s >= 16u) ? 2u : 1u;" in fp8_cuh
         assert "const uint32_t num_samples = BN / step_c;" in fp8_cuh
 
-        # P2-1: BLACKWELL_NVFP4_PDL honored across all attention & hadamard launchers.
-        assert "BLACKWELL_NVFP4_PDL" in attn_ops_cu
-        assert "BLACKWELL_NVFP4_PDL" in had_ops_cu
+        # P2-1: BLACKWELL_TURBO_PDL honored across all attention & hadamard launchers.
+        assert "BLACKWELL_TURBO_PDL" in attn_ops_cu
+        assert "BLACKWELL_TURBO_PDL" in had_ops_cu
         for src in (had_cuh, sp_cuh, fp8_cuh, nope_cuh):
             assert "bool enable_pdl = true" in src
 
@@ -1508,7 +1508,7 @@ class TestFixPass1RuntimeRegressions:
         # P0-5: nvfp4_nope_attn fails closed when v3 is absent and lse_out / use_nvfp4_qk / 3D bt is requested.
         monkeypatch.setattr(attn_ops, "ensure_nvfp4_attn_loaded", lambda: True)
         fake_ops_ns = SimpleNamespace(nvfp4_nope_attn=lambda *a, **kw: None)
-        monkeypatch.setattr(torch.ops, "blackwell_nvfp4", fake_ops_ns, raising=False)
+        monkeypatch.setattr(torch.ops, "blackwell_turbo", fake_ops_ns, raising=False)
         q_d = torch.zeros((2, 16, 128), dtype=torch.bfloat16)
         kv_d = torch.zeros((4, 2, 16, 64), dtype=torch.uint8)
         bt2 = torch.zeros((1, 4), dtype=torch.int32)
@@ -1604,7 +1604,7 @@ class TestFixPass1RuntimeRegressions:
             pp_group=SimpleNamespace(is_last_rank=True),
             norm=nn.RMSNorm(H),
         )
-        monkeypatch.setenv("BLACKWELL_NVFP4_SPARSE_LAST_LAYER", "1")
+        monkeypatch.setenv("BLACKWELL_TURBO_SPARSE_LAST_LAYER", "1")
         # Mega-MoE and DeepEP MUST return None BEFORE flushing residual_batch!
         for mlp_stub in (
             SimpleNamespace(_use_mega_moe=True),
@@ -1748,8 +1748,8 @@ class TestFixPass1RuntimeRegressions:
         assert "_run_muse_cublaslt_prefill_ffn" in muse_src
         assert "_can_run_muse_attn_bridge" in muse_src
         assert "_run_muse_attn_bridge" in muse_src
-        assert "BLACKWELL_NVFP4_CUBLASLT_PREFILL" in muse_src
-        assert "BLACKWELL_NVFP4_ATTN_BRIDGE" in muse_src
+        assert "BLACKWELL_TURBO_CUBLASLT_PREFILL" in muse_src
+        assert "BLACKWELL_TURBO_ATTN_BRIDGE" in muse_src
         assert "swiglu_to_nvfp4_swizzled" in muse_src
         assert "w4a16_linear_postnorm_res_rmsnorm_fp4_quant" in muse_src
         assert "w4a4_mlp_postnorm_from_fp4_fused_c" in muse_src
@@ -1866,14 +1866,14 @@ class TestFixPass1RuntimeRegressions:
             w4a16_gemm_postnorm_res_rmsnorm_fp4_quant=lambda *a: None,
             w4a4_mlp_postnorm_from_fp4_fused_c=lambda *a: None,
         )
-        monkeypatch.setattr(torch.ops, "blackwell_nvfp4", fake_ops, raising=False)
+        monkeypatch.setattr(torch.ops, "blackwell_turbo", fake_ops, raising=False)
 
         # 1. Prefill cuBLASLt FFN eligibility: M=256 -> True (including during CUDA graph capture!),
         # M=128 -> False, env=0 -> False. (#87 live-boot P0 fix: never bail out on is_current_stream_capturing.)
         x_prefill = _CudaProxyTensor(torch.zeros((256, H), dtype=torch.bfloat16))
         x_decode = _CudaProxyTensor(torch.zeros((16, H), dtype=torch.bfloat16))
         x_m128 = _CudaProxyTensor(torch.zeros((128, H), dtype=torch.bfloat16))
-        monkeypatch.setenv("BLACKWELL_NVFP4_CUBLASLT_PREFILL", "1")
+        monkeypatch.setenv("BLACKWELL_TURBO_CUBLASLT_PREFILL", "1")
         assert ns["_can_run_muse_cublaslt_prefill_ffn"](fake_layer, x_prefill) is True
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
@@ -1881,24 +1881,24 @@ class TestFixPass1RuntimeRegressions:
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
         assert ns["_can_run_muse_cublaslt_prefill_ffn"](fake_layer, x_m128) is False
-        monkeypatch.setenv("BLACKWELL_NVFP4_CUBLASLT_PREFILL", "0")
+        monkeypatch.setenv("BLACKWELL_TURBO_CUBLASLT_PREFILL", "0")
         assert ns["_can_run_muse_cublaslt_prefill_ffn"](fake_layer, x_prefill) is False
 
         # 2. Decode Attention-Bridge eligibility: M=16 -> True, M=33 -> False, env=0 -> False.
         attn_m16 = _CudaProxyTensor(torch.zeros((16, K_O), dtype=torch.bfloat16))
         attn_m33 = _CudaProxyTensor(torch.zeros((33, K_O), dtype=torch.bfloat16))
         res_m33 = _CudaProxyTensor(torch.zeros((33, H), dtype=torch.bfloat16))
-        monkeypatch.setenv("BLACKWELL_NVFP4_ATTN_BRIDGE", "1")
-        monkeypatch.setenv("BLACKWELL_NVFP4_ATTN_BRIDGE_MAX_M", "32")
+        monkeypatch.setenv("BLACKWELL_TURBO_ATTN_BRIDGE", "1")
+        monkeypatch.setenv("BLACKWELL_TURBO_ATTN_BRIDGE_MAX_M", "32")
         assert ns["_can_run_muse_attn_bridge"](fake_layer, attn_m16, x_decode) is True
         assert ns["_can_run_muse_attn_bridge"](fake_layer, attn_m33, res_m33) is False
-        monkeypatch.setenv("BLACKWELL_NVFP4_ATTN_BRIDGE", "0")
+        monkeypatch.setenv("BLACKWELL_TURBO_ATTN_BRIDGE", "0")
         assert ns["_can_run_muse_attn_bridge"](fake_layer, attn_m16, x_decode) is False
 
         # 3. End-to-end execution wiring checks with mocked ops (verifies exact call order & arg count).
-        from blackwell_nvfp4.ops import cublaslt_nvfp4 as cublaslt_mod
-        from blackwell_nvfp4.ops import w4a4 as w4a4_mod
-        from blackwell_nvfp4.ops import w4a16 as w4a16_mod
+        from blackwell_turbo.ops import cublaslt_nvfp4 as cublaslt_mod
+        from blackwell_turbo.ops import w4a4 as w4a4_mod
+        from blackwell_turbo.ops import w4a16 as w4a16_mod
 
         trace: List[str] = []
         monkeypatch.setattr(cublaslt_mod, "cublaslt_nvfp4_warmup", lambda dev: trace.append("cublaslt_warmup"))
@@ -2000,7 +2000,7 @@ class TestFixPass1RuntimeRegressions:
 
         # Boot pre-warm deduplication for (512, 4096, 8192, 16384, 32768) x (gate_up, down)
         prewarm_calls: List[List[Tuple[int, int, int]]] = []
-        monkeypatch.setenv("BLACKWELL_NVFP4_CUBLASLT_PREFILL", "1")
+        monkeypatch.setenv("BLACKWELL_TURBO_CUBLASLT_PREFILL", "1")
         monkeypatch.setattr(
             cublaslt_mod,
             "cublaslt_nvfp4_prewarm_shapes",
@@ -2025,12 +2025,12 @@ class TestFixPass1RuntimeRegressions:
         ]
 
         # Default Attention-Bridge cap raised to M <= 64 (covering V=64 verify!)
-        monkeypatch.delenv("BLACKWELL_NVFP4_ATTN_BRIDGE", raising=False)
-        monkeypatch.delenv("BLACKWELL_NVFP4_ATTN_BRIDGE_MAX_M", raising=False)
+        monkeypatch.delenv("BLACKWELL_TURBO_ATTN_BRIDGE", raising=False)
+        monkeypatch.delenv("BLACKWELL_TURBO_ATTN_BRIDGE_MAX_M", raising=False)
         assert ns["_muse_attn_bridge_max_m"]() == 64
 
         trace.clear()
-        from blackwell_nvfp4 import workspace as ws_mod
+        from blackwell_turbo import workspace as ws_mod
 
         fake_layer.post_attn_norm = SimpleNamespace(weight=norm_w, variance_epsilon=1e-5)
         fake_layer.post_attention_layernorm = SimpleNamespace(weight=norm_w, variance_epsilon=1e-5)
@@ -2172,7 +2172,7 @@ class TestIteration3BRegressions:
 
         # Win #1: TRTLLM MHA resolves Kernel 3B via resolve_nvfp4_qk_enabled (honors USE_NVFP4_QK + NVFP4_QK).
         assert "resolve_nvfp4_qk_enabled(" in trt
-        assert '"BLACKWELL_NVFP4_USE_NVFP4_QK"' in trt
+        assert '"BLACKWELL_TURBO_USE_NVFP4_QK"' in trt
         assert "use_smooth_k=True," in trt
 
         # Win #3: muse_glimmer delegates Attention-Bridge (1 <= M <= 64) to muse_sm120_t4c + warms T4C at boot.
@@ -2195,9 +2195,9 @@ def test_win1_resolve_nvfp4_qk_enabled_k16_v64_and_escape_hatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_ops_v3 = SimpleNamespace(nvfp4_nope_attn_v3=lambda *a, **kw: None)
-    monkeypatch.setattr(torch.ops, "blackwell_nvfp4", fake_ops_v3, raising=False)
-    monkeypatch.delenv("BLACKWELL_NVFP4_USE_NVFP4_QK", raising=False)
-    monkeypatch.delenv("BLACKWELL_NVFP4_NVFP4_QK", raising=False)
+    monkeypatch.setattr(torch.ops, "blackwell_turbo", fake_ops_v3, raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_USE_NVFP4_QK", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_NVFP4_QK", raising=False)
 
     # Default ON on SM120 for K=8, K=16, B=24, V=64 (head_dim=128); OFF for decode q<=4 and D=256.
     for ql in (8, 16, 24, 64):
@@ -2207,20 +2207,20 @@ def test_win1_resolve_nvfp4_qk_enabled_k16_v64_and_escape_hatch(
     assert attn_ops.resolve_nvfp4_qk_enabled(16, head_dim=256) is False
 
     # Explicit escape hatch via EITHER env var disables Kernel 3B.
-    monkeypatch.setenv("BLACKWELL_NVFP4_USE_NVFP4_QK", "0")
+    monkeypatch.setenv("BLACKWELL_TURBO_USE_NVFP4_QK", "0")
     assert attn_ops.resolve_nvfp4_qk_enabled(16, head_dim=128) is False
     assert attn_ops.resolve_nvfp4_qk_enabled(64, head_dim=128) is False
-    monkeypatch.delenv("BLACKWELL_NVFP4_USE_NVFP4_QK", raising=False)
-    monkeypatch.setenv("BLACKWELL_NVFP4_NVFP4_QK", "0")
+    monkeypatch.delenv("BLACKWELL_TURBO_USE_NVFP4_QK", raising=False)
+    monkeypatch.setenv("BLACKWELL_TURBO_NVFP4_QK", "0")
     assert attn_ops.resolve_nvfp4_qk_enabled(16, head_dim=128) is False
 
-    # Explicit enable via BLACKWELL_NVFP4_USE_NVFP4_QK=1 allows any verify width q>=5.
-    monkeypatch.setenv("BLACKWELL_NVFP4_USE_NVFP4_QK", "1")
+    # Explicit enable via BLACKWELL_TURBO_USE_NVFP4_QK=1 allows any verify width q>=5.
+    monkeypatch.setenv("BLACKWELL_TURBO_USE_NVFP4_QK", "1")
     assert attn_ops.resolve_nvfp4_qk_enabled(5, head_dim=128) is True
     assert attn_ops.resolve_nvfp4_qk_enabled(4, head_dim=128) is False
 
     # Fails closed when nvfp4_nope_attn_v3 is absent.
-    monkeypatch.setattr(torch.ops, "blackwell_nvfp4", SimpleNamespace(), raising=False)
+    monkeypatch.setattr(torch.ops, "blackwell_turbo", SimpleNamespace(), raising=False)
     assert attn_ops.resolve_nvfp4_qk_enabled(16, head_dim=128) is False
 
 
@@ -2321,7 +2321,7 @@ def test_p0_3_attn_hooks_layer_id_overlay_delegation_and_nvfp4_qk(
             monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
     monkeypatch.setitem(sys.modules, "sglang.srt.plugins.hook_registry", fake_hr)
 
-    from blackwell_nvfp4.integrations.sglang import attn_hooks as ah
+    from blackwell_turbo.integrations.sglang import attn_hooks as ah
 
     calls: List[Tuple[str, Any]] = []
     monkeypatch.setattr(
@@ -2338,12 +2338,12 @@ def test_p0_3_attn_hooks_layer_id_overlay_delegation_and_nvfp4_qk(
     )
     monkeypatch.setattr(
         torch.ops,
-        "blackwell_nvfp4",
+        "blackwell_turbo",
         SimpleNamespace(nvfp4_nope_attn_v3=lambda *a, **k: None),
         raising=False,
     )
-    monkeypatch.delenv("BLACKWELL_NVFP4_USE_NVFP4_QK", raising=False)
-    monkeypatch.delenv("BLACKWELL_NVFP4_NVFP4_QK", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_USE_NVFP4_QK", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_NVFP4_QK", raising=False)
 
     ah.register_attn_hooks()
     around_fixed = registered[
@@ -2554,7 +2554,7 @@ def test_p0_4_p1_4_p2_8_muse_glimmer_capture_safety_runtime(
         post_ffn_norm=_IdNorm(weight=norm_w, variance_epsilon=1e-5),
     )
 
-    from blackwell_nvfp4.ops import cublaslt_nvfp4 as cublaslt_mod
+    from blackwell_turbo.ops import cublaslt_nvfp4 as cublaslt_mod
 
     probe_calls: List[str] = []
     fake_ops = SimpleNamespace(
@@ -2563,7 +2563,7 @@ def test_p0_4_p1_4_p2_8_muse_glimmer_capture_safety_runtime(
         w4a16_gemm_postnorm_res_rmsnorm_fp4_quant=lambda *a: None,
         w4a4_mlp_postnorm_from_fp4_fused_c=lambda *a: None,
     )
-    monkeypatch.setattr(torch.ops, "blackwell_nvfp4", fake_ops, raising=False)
+    monkeypatch.setattr(torch.ops, "blackwell_turbo", fake_ops, raising=False)
     monkeypatch.setattr(cublaslt_mod, "cublaslt_nvfp4_warmup", lambda dev: None)
     monkeypatch.setattr(
         cublaslt_mod,
@@ -2577,7 +2577,7 @@ def test_p0_4_p1_4_p2_8_muse_glimmer_capture_safety_runtime(
     )
 
     # P0 #4: Warming Attention-Bridge on stream 0 MUST NOT allow capture stream 77!
-    monkeypatch.setenv("BLACKWELL_NVFP4_ATTN_BRIDGE", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_ATTN_BRIDGE", "1")
     attn_m16 = _FakeCudaTensor(torch.zeros((16, K_O), dtype=torch.bfloat16))
     res_m16 = _FakeCudaTensor(torch.zeros((16, H), dtype=torch.bfloat16))
     ns["_MUSE_ATTN_BRIDGE_WARMED_DEVICES"].clear()
@@ -2684,7 +2684,7 @@ def test_p0_4_p1_4_p2_8_muse_glimmer_capture_safety_runtime(
 @requires_repo_src
 @requires_torch
 def test_phase4c_item4_flashinfer_two_stage_radix_prefix_fp8_prefill() -> None:
-    """Verify #137 wiring: BLACKWELL_NVFP4_FP8_PREFILL=1 fires in extend_no_prefix=False.
+    """Verify #137 wiring: BLACKWELL_TURBO_FP8_PREFILL=1 fires in extend_no_prefix=False.
 
     When RadixAttention matches chat-template prefix tokens or during chunked prefill
     chunks 2..N (`use_ragged=True, extend_no_prefix=False`), global BF16 KV layers must:

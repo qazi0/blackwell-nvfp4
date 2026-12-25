@@ -1,6 +1,6 @@
 """Tier 4C v3 SM120a custom PTX Small-M (1 <= M <= 64) Swap-AB + Split-K W4A16_NVFP4 runner.
 
-Routes 100% directly to precompiled AOT `torch.ops.blackwell_nvfp4.*` kernels
+Routes 100% directly to precompiled AOT `torch.ops.blackwell_turbo.*` kernels
 (zero TVM-FFI JIT compile) using CUDA 13.4 native cvt.rn.bf16x2.e2m1x2 +
 permutation-matched m16n8k16.bf16 (100% mathematically exact W4A16, zero extra VRAM):
   - Target Early-PDL fused input_layernorm + qkv_gate_proj (M = 1..64)
@@ -44,7 +44,7 @@ _T4C_MAX_M = min(64, int(os.environ.get("MUSE_TURBO_T4C_MAX_M", "64")))
 
 def _t4c_max_m() -> int:
     val = os.environ.get(
-        "BLACKWELL_NVFP4_W4A16_MAX_M",
+        "BLACKWELL_TURBO_W4A16_MAX_M",
         os.environ.get("MUSE_TURBO_T4C_MAX_M"),
     )
     if val is not None:
@@ -53,9 +53,9 @@ def _t4c_max_m() -> int:
 
 
 def _t4c_attn_bridge_max_m() -> int:
-    if os.environ.get("BLACKWELL_NVFP4_ATTN_BRIDGE", "1") == "0":
+    if os.environ.get("BLACKWELL_TURBO_ATTN_BRIDGE", "1") == "0":
         return 0
-    val = os.environ.get("BLACKWELL_NVFP4_ATTN_BRIDGE_MAX_M")
+    val = os.environ.get("BLACKWELL_TURBO_ATTN_BRIDGE_MAX_M")
     if val is not None:
         return max(0, min(64, int(val)))
     return _t4c_max_m()
@@ -64,17 +64,17 @@ def _t4c_attn_bridge_max_m() -> int:
 def _ensure_native_ops_ns() -> Optional[Any]:
     global _NATIVE_IMPORT_ATTEMPTED
     ops = getattr(torch, "ops", None)
-    op_ns = getattr(ops, "blackwell_nvfp4", None) if ops is not None else None
+    op_ns = getattr(ops, "blackwell_turbo", None) if ops is not None else None
     if op_ns is not None and hasattr(op_ns, "w4a16_gemm"):
         return op_ns
     if not _NATIVE_IMPORT_ATTEMPTED:
         _NATIVE_IMPORT_ATTEMPTED = True
         try:
-            import blackwell_nvfp4  # noqa: F401
+            import blackwell_turbo  # noqa: F401
         except Exception:
             pass
     ops = getattr(torch, "ops", None)
-    op_ns = getattr(ops, "blackwell_nvfp4", None) if ops is not None else None
+    op_ns = getattr(ops, "blackwell_turbo", None) if ops is not None else None
     if op_ns is not None and hasattr(op_ns, "w4a16_gemm"):
         return op_ns
     return None
@@ -84,14 +84,14 @@ def _require_native_ops_ns(caller: str) -> Any:
     op_ns = _ensure_native_ops_ns()
     if op_ns is None:
         raise RuntimeError(
-            f"muse_sm120_t4c.{caller} requires precompiled AOT `blackwell_nvfp4` CUDA ops "
-            "(torch.ops.blackwell_nvfp4.w4a16_gemm not found). Install the blackwell_nvfp4 wheel."
+            f"muse_sm120_t4c.{caller} requires precompiled AOT `blackwell_turbo` CUDA ops "
+            "(torch.ops.blackwell_turbo.w4a16_gemm not found). Install the blackwell_turbo wheel."
         )
     return op_ns
 
 
 class _AotT4CModule:
-    """Thin backward-compatible adapter exposing AOT `torch.ops.blackwell_nvfp4` W4A16 ops."""
+    """Thin backward-compatible adapter exposing AOT `torch.ops.blackwell_turbo` W4A16 ops."""
 
     def __init__(self, op_ns: Any) -> None:
         self._ns = op_ns
@@ -118,7 +118,7 @@ class _AotT4CModule:
 
 
 def get_t4c_module() -> _AotT4CModule:
-    """Return an AOT adapter over `torch.ops.blackwell_nvfp4` (zero TVM-FFI JIT)."""
+    """Return an AOT adapter over `torch.ops.blackwell_turbo` (zero TVM-FFI JIT)."""
     return _AotT4CModule(_require_native_ops_ns("get_t4c_module"))
 
 
@@ -494,7 +494,7 @@ def can_run_t4c_attn_bridge(layer, attn_out: torch.Tensor, residual: torch.Tenso
     if h > _STATIC_NORM_MAX_H or (h % 256) != 0 or (k_o % 128) != 0:
         return False
 
-    if os.environ.get("BLACKWELL_NVFP4_CPP_FUSED_MLP", "1") == "0":
+    if os.environ.get("BLACKWELL_TURBO_CPP_FUSED_MLP", "1") == "0":
         return False
     op_ns = _ensure_native_ops_ns()
     if op_ns is None or not (

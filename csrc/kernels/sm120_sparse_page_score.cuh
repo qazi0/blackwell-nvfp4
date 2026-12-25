@@ -25,7 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace sparse_page {
 
 using nvfp4_attn::fast_exp2f;
@@ -885,4 +885,4 @@ inline cudaError_t launch_sparse_page_score_topk(
 }
 
 }  // namespace sparse_page
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

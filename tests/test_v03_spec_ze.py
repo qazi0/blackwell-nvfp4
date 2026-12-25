@@ -15,15 +15,15 @@ from typing import Dict, List, Optional, Sequence
 import pytest
 import torch
 
-from blackwell_nvfp4.ops.suffix import (
+from blackwell_turbo.ops.suffix import (
     SuffixMatcher,
     compute_proportional_graft_cap,
 )
-from blackwell_nvfp4.ops.suffix_shadow import (
+from blackwell_turbo.ops.suffix_shadow import (
     ForcedTokenExtractor,
     TokenizerShadowProfile,
 )
-from blackwell_nvfp4.ops.tree import (
+from blackwell_turbo.ops.tree import (
     ACCEPT_MODE_MZE,
     ACCEPT_MODE_ZE,
     TREE_SCORE_DICE,
@@ -1007,16 +1007,16 @@ def test_concurrency_aware_adaptive_k_budget():
 
 
 def test_env_resolvers_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("BLACKWELL_NVFP4_SPEC_MODE", raising=False)
-    monkeypatch.delenv("BLACKWELL_NVFP4_ZE_BETA", raising=False)
-    monkeypatch.delenv("BLACKWELL_NVFP4_ADAPTIVE_K", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_SPEC_MODE", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_ZE_BETA", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_ADAPTIVE_K", raising=False)
     assert resolve_spec_mode() == "ze"
     assert abs(resolve_ze_beta() - 0.25) < 1e-6
     assert resolve_adaptive_k_enabled() is True
 
-    monkeypatch.setenv("BLACKWELL_NVFP4_SPEC_MODE", "mze")
-    monkeypatch.setenv("BLACKWELL_NVFP4_ZE_BETA", "0.4")
-    monkeypatch.setenv("BLACKWELL_NVFP4_ADAPTIVE_K", "0")
+    monkeypatch.setenv("BLACKWELL_TURBO_SPEC_MODE", "mze")
+    monkeypatch.setenv("BLACKWELL_TURBO_ZE_BETA", "0.4")
+    monkeypatch.setenv("BLACKWELL_TURBO_ADAPTIVE_K", "0")
     assert resolve_spec_mode() == "mze"
     assert abs(resolve_ze_beta() - 0.4) < 1e-6
     assert resolve_adaptive_k_enabled() is False
@@ -1077,18 +1077,18 @@ def test_serve_sh_and_cuda_v03_contracts():
         "SGLANG_OPT_DFLASH_AUX_OVERLAP",
         "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH",
         "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
-        "BLACKWELL_NVFP4_SPEC_MODE",
-        "BLACKWELL_NVFP4_ZE_BETA",
-        "BLACKWELL_NVFP4_ADAPTIVE_K",
-        "BLACKWELL_NVFP4_CUBLASLT_PREFILL",
-        "BLACKWELL_NVFP4_A16_CUBLASLT_PREFILL",
-        "BLACKWELL_NVFP4_ATTN_BRIDGE",
-        "BLACKWELL_NVFP4_SPARSE_LAST_LAYER",
-        "BLACKWELL_NVFP4_DRAFT_PREFILL_TAIL_CAP",
-        "BLACKWELL_NVFP4_W4A8_MXF8",
-        "BLACKWELL_NVFP4_FP8_PREFILL",
-        "BLACKWELL_NVFP4_QUEST_SPARSE_KV",
-        "BLACKWELL_NVFP4_SCREENED_LMHEAD",
+        "BLACKWELL_TURBO_SPEC_MODE",
+        "BLACKWELL_TURBO_ZE_BETA",
+        "BLACKWELL_TURBO_ADAPTIVE_K",
+        "BLACKWELL_TURBO_CUBLASLT_PREFILL",
+        "BLACKWELL_TURBO_A16_CUBLASLT_PREFILL",
+        "BLACKWELL_TURBO_ATTN_BRIDGE",
+        "BLACKWELL_TURBO_SPARSE_LAST_LAYER",
+        "BLACKWELL_TURBO_DRAFT_PREFILL_TAIL_CAP",
+        "BLACKWELL_TURBO_W4A8_MXF8",
+        "BLACKWELL_TURBO_FP8_PREFILL",
+        "BLACKWELL_TURBO_QUEST_SPARSE_KV",
+        "BLACKWELL_TURBO_SCREENED_LMHEAD",
         "MUSE_DFLASH_BLOCK_SIZE",
     ):
         assert flag in serve_sh, f"Missing {flag} in scripts/serve.sh"
@@ -1107,7 +1107,7 @@ def test_serve_sh_and_cuda_v03_contracts():
         assert sym in cuh, f"Missing {sym} in sm120_dflash_tree.cuh"
 
     cu_bind = _read_repo_text(REPO_ROOT / "csrc" / "bindings" / "spec_tree_ops.cu")
-    assert "TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m)" in cu_bind
+    assert "TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m)" in cu_bind
     for op_name in (
         "extract_dflash_tree_v3",
         "ze_mze_tree_accept_topk",
@@ -1118,7 +1118,7 @@ def test_serve_sh_and_cuda_v03_contracts():
         assert op_name in cu_bind
 
     cpp_suf = _read_repo_text(REPO_ROOT / "csrc" / "cpu" / "suffix_matcher.cpp")
-    assert "TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m)" in cpp_suf
+    assert "TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m)" in cpp_suf
 
 
 def test_no_em_dashes_in_wave1_owned_files():
@@ -1128,13 +1128,13 @@ def test_no_em_dashes_in_wave1_owned_files():
         "csrc/bindings/spec_tree_ops.cu",
         "csrc/cpu/suffix_matcher.hpp",
         "csrc/cpu/suffix_matcher.cpp",
-        "python/blackwell_nvfp4/ops/tree.py",
-        "python/blackwell_nvfp4/ops/suffix.py",
-        "python/blackwell_nvfp4/ops/suffix_shadow.py",
+        "python/blackwell_turbo/ops/tree.py",
+        "python/blackwell_turbo/ops/suffix.py",
+        "python/blackwell_turbo/ops/suffix_shadow.py",
         "sglang_overlays/python/muse_hybrid_spec.py",
         "sglang_overlays/python/dflash_worker_v2.py",
-        "python/blackwell_nvfp4/integrations/sglang/suffix_hooks.py",
-        "python/blackwell_nvfp4/integrations/vllm/suffix_proposer.py",
+        "python/blackwell_turbo/integrations/sglang/suffix_hooks.py",
+        "python/blackwell_turbo/integrations/vllm/suffix_proposer.py",
         "tests/test_v03_spec_ze.py",
     ]
     for rel in owned:
@@ -1162,7 +1162,7 @@ def test_splitmix64_tensor_parity_and_unified_token_recycling_hash():
     assert "s_rows[256]" in cuh, "token_recycling_update_kernel must deduplicate writes race-free"
 
     vllm_suf = _read_repo_text(
-        REPO_ROOT / "python" / "blackwell_nvfp4" / "integrations" / "vllm" / "suffix_proposer.py"
+        REPO_ROOT / "python" / "blackwell_turbo" / "integrations" / "vllm" / "suffix_proposer.py"
     )
     assert "_bw_token_recycling_update_kernel" in vllm_suf
     assert "_bw_token_recycling_draft_kernel" in vllm_suf
@@ -1396,7 +1396,7 @@ def test_fixpass1_serve_sh_worker_and_binding_contracts():
     assert "csrc/kernels/sm120_nvfp4_swapab.cuh" in serve_sh
     assert "csrc/kernels/sm120_w4a8_gemm.cuh" in serve_sh
     assert "csrc/kernels/sm120_w4a16_swapab.cuh" in serve_sh
-    assert "BLACKWELL_NVFP4_ADAPTIVE_K:-0" in serve_sh
+    assert "BLACKWELL_TURBO_ADAPTIVE_K:-0" in serve_sh
 
     worker_py = _read_repo_text(REPO_ROOT / "sglang_overlays" / "python" / "dflash_worker_v2.py")
     assert "self._ze_lin_out_tokens" in worker_py
@@ -1408,7 +1408,7 @@ def test_fixpass1_serve_sh_worker_and_binding_contracts():
     assert "eos_token_id=self._scalar_eos_id" in hybrid_py
 
     hooks_py = _read_repo_text(
-        REPO_ROOT / "python" / "blackwell_nvfp4" / "integrations" / "sglang" / "suffix_hooks.py"
+        REPO_ROOT / "python" / "blackwell_turbo" / "integrations" / "sglang" / "suffix_hooks.py"
     )
     assert "lens.max().item()" not in hooks_py
     assert "_bw_tr_cpu_has_warm_chain" in hooks_py
@@ -1485,7 +1485,7 @@ def test_fixpass2_regressions_and_phase0b_contracts(tmp_path: pathlib.Path):
     worker_py = _read_repo_text(REPO_ROOT / "sglang_overlays" / "python" / "dflash_worker_v2.py")
     assert "has_stop_token_ids" in worker_py
     assert "default_prefix_key(" in worker_py
-    assert "BLACKWELL_NVFP4_DRAFT_PREFILL_TAIL_CAP" in worker_py
+    assert "BLACKWELL_TURBO_DRAFT_PREFILL_TAIL_CAP" in worker_py
     assert "logit_softcap_topk64_out" in worker_py
     assert "int(seq_lens_cpu.sum().item())" not in worker_py
     # Guard #89/#90: _accept_block must take has_stop_token_ids and never reference unbound `batch`
@@ -1518,7 +1518,7 @@ def test_fixpass2_regressions_and_phase0b_contracts(tmp_path: pathlib.Path):
 
     # 7) P1 #9 & P2 #12: Triton Token Recycling chronological order + full seen set + 8-slot dedup
     vllm_suf = _read_repo_text(
-        REPO_ROOT / "python" / "blackwell_nvfp4" / "integrations" / "vllm" / "suffix_proposer.py"
+        REPO_ROOT / "python" / "blackwell_turbo" / "integrations" / "vllm" / "suffix_proposer.py"
     )
     assert "pos = seq_len - up_steps + off" in vllm_suf
     assert "seen6" in vllm_suf
@@ -1526,7 +1526,7 @@ def test_fixpass2_regressions_and_phase0b_contracts(tmp_path: pathlib.Path):
 
     # 8) P2 #10: suffix_hooks clears _bw_tr_cpu_last_tok on idle
     hooks_py = _read_repo_text(
-        REPO_ROOT / "python" / "blackwell_nvfp4" / "integrations" / "sglang" / "suffix_hooks.py"
+        REPO_ROOT / "python" / "blackwell_turbo" / "integrations" / "sglang" / "suffix_hooks.py"
     )
     assert "self._bw_tr_cpu_last_tok.clear()" in hooks_py
 

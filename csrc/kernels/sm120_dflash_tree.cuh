@@ -30,7 +30,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace spec_tree {
 
 constexpr int MAX_GAMMA = 23;  // Supports single-shot wide blocks up to B = 24
@@ -2939,4 +2939,4 @@ inline cudaError_t launch_token_recycling_draft_tree(
 }
 
 }  // namespace spec_tree
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

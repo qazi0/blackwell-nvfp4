@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-Model Realistic Scenario Benchmark Suite for blackwell-nvfp4 v0.3 Frontier Matrix.
+"""Multi-Model Realistic Scenario Benchmark Suite for blackwell-turbo v0.3 Frontier Matrix.
 
 Covers ALL LaunchPad cached models and realistic serving scenarios with strict
 zero-confounder guardrails and raw JSON receipts:
@@ -725,7 +725,7 @@ def compare_receipts(baseline_path: str, candidate_path: str) -> Dict[str, Any]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="blackwell-nvfp4 v0.3 Frontier Benchmark Matrix Driver")
+    ap = argparse.ArgumentParser(description="blackwell-turbo v0.3 Frontier Benchmark Matrix Driver")
     ap.add_argument("--model", choices=sorted(MODEL_REGISTRY.keys()), help="Model key from MODEL_REGISTRY")
     ap.add_argument("--all-models", action="store_true", help="Run all registered models (mainly for --dry-run)")
     ap.add_argument("--scenarios", nargs="*", default=None, help="Subset of scenario_ids to execute")

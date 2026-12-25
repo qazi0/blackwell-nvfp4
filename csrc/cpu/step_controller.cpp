@@ -1,23 +1,23 @@
 // Fused C++20 Speculative Step Controller implementation, C-ABI exports, and
-// PyTorch TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) bindings.
+// PyTorch TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) bindings.
 
 #include "step_controller.hpp"
 
 #include <cstring>
 #include <limits>
 
-#if !defined(BLACKWELL_NVFP4_WITH_TORCH) && defined(TORCH_API_INCLUDE_EXTENSION_H)
-#define BLACKWELL_NVFP4_WITH_TORCH 1
+#if !defined(BLACKWELL_TURBO_WITH_TORCH) && defined(TORCH_API_INCLUDE_EXTENSION_H)
+#define BLACKWELL_TURBO_WITH_TORCH 1
 #endif
 
-#ifdef BLACKWELL_NVFP4_WITH_TORCH
+#ifdef BLACKWELL_TURBO_WITH_TORCH
 #include <ATen/ATen.h>
 #include <optional>
 #include <torch/library.h>
 #include <tuple>
 #endif
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 namespace {
 
@@ -282,7 +282,7 @@ VerifyPlanResult fused_verify_plan_prepare_i64_in(
       packed_indptr_out);
 }
 
-#ifdef BLACKWELL_NVFP4_WITH_TORCH
+#ifdef BLACKWELL_TURBO_WITH_TORCH
 namespace {
 
 inline void check_cpu_i32_out(const at::Tensor& t, const char* name, int64_t min_elems) {
@@ -561,7 +561,7 @@ std::tuple<int64_t, int64_t, int64_t> fused_verify_plan_prepare_out_impl(
 
 }  // namespace
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def(
       "fused_spec_step_prepare_out("
       "Tensor pinned_tokens, Tensor pinned_lens, Tensor? prefix_lens, "
@@ -583,14 +583,14 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "Tensor(c!)? packed_indptr_out=None) -> (int, int, int)");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CPU, m) {
-  m.impl("fused_spec_step_prepare_out", &blackwell_nvfp4::fused_spec_step_prepare_out_impl);
-  m.impl("fused_spec_step_prepare", &blackwell_nvfp4::fused_spec_step_prepare_impl_alloc);
-  m.impl("fused_verify_plan_prepare_out", &blackwell_nvfp4::fused_verify_plan_prepare_out_impl);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CPU, m) {
+  m.impl("fused_spec_step_prepare_out", &blackwell_turbo::fused_spec_step_prepare_out_impl);
+  m.impl("fused_spec_step_prepare", &blackwell_turbo::fused_spec_step_prepare_impl_alloc);
+  m.impl("fused_verify_plan_prepare_out", &blackwell_turbo::fused_verify_plan_prepare_out_impl);
 }
-#endif  // BLACKWELL_NVFP4_WITH_TORCH
+#endif  // BLACKWELL_TURBO_WITH_TORCH
 
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
 extern "C" {
 
@@ -615,7 +615,7 @@ BWNVFP4_STEP_EXPORT void bwnvfp4_fused_spec_step_prepare_i32(
     int32_t* out_k_bucket_id,
     int32_t* out_total_qo_tokens,
     int32_t* out_total_kv_tokens) noexcept {
-  const blackwell_nvfp4::SpecStepResult r = blackwell_nvfp4::fused_spec_step_prepare_i32(
+  const blackwell_turbo::SpecStepResult r = blackwell_turbo::fused_spec_step_prepare_i32(
       pinned_tokens,
       token_stride,
       pinned_lens,
@@ -649,7 +649,7 @@ BWNVFP4_STEP_EXPORT void bwnvfp4_fused_verify_plan_prepare_i32(
     int32_t* out_max_kv_len,
     int64_t* out_total_kv_tokens,
     int64_t* out_packed_total_bytes) noexcept {
-  const blackwell_nvfp4::VerifyPlanResult r = blackwell_nvfp4::fused_verify_plan_prepare_i32(
+  const blackwell_turbo::VerifyPlanResult r = blackwell_turbo::fused_verify_plan_prepare_i32(
       prefix_lens,
       bs,
       verify_width,
@@ -673,7 +673,7 @@ BWNVFP4_STEP_EXPORT void bwnvfp4_fused_verify_plan_prepare_i64(
     int32_t* out_max_kv_len,
     int64_t* out_total_kv_tokens,
     int64_t* out_packed_total_bytes) noexcept {
-  const blackwell_nvfp4::VerifyPlanResult r = blackwell_nvfp4::fused_verify_plan_prepare_i64_in(
+  const blackwell_turbo::VerifyPlanResult r = blackwell_turbo::fused_verify_plan_prepare_i64_in(
       prefix_lens,
       bs,
       verify_width,

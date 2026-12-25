@@ -3,7 +3,7 @@
 Maintains a lightweight 3-gram-indexed token history per active request (covering the
 full prompt up to `max_prompt_index_tokens` plus all generated output tokens, including
 in-flight overlap tokens) to find the longest exact suffix match in sub-microsecond
-time via the bare-metal C++20 engine (`torch.ops.blackwell_nvfp4.suffix_store_*` or
+time via the bare-metal C++20 engine (`torch.ops.blackwell_turbo.suffix_store_*` or
 C-ABI shared library) with automatic pure-Python fallback.
 
 Zero-copy tensor fast paths (`seed_prompt_tensor` and `sync_and_match_tensors`) allow
@@ -155,14 +155,14 @@ def _try_get_torch_ops() -> Optional[Any]:
         import torch  # type: ignore
     except Exception:
         return None
-    ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    ns = getattr(torch.ops, "blackwell_turbo", None)
     if ns is not None and hasattr(ns, "suffix_store_create"):
         return torch
     try:
-        import blackwell_nvfp4  # type: ignore  # noqa: F401
+        import blackwell_turbo  # type: ignore  # noqa: F401
     except Exception:
         return None
-    ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    ns = getattr(torch.ops, "blackwell_turbo", None)
     if ns is not None and hasattr(ns, "suffix_store_create"):
         return torch
     return None
@@ -172,7 +172,7 @@ def _candidate_ctypes_paths(lib_path: Optional[str]) -> List[Path]:
     paths: List[Path] = []
     if lib_path:
         paths.append(Path(lib_path))
-    env_path = os.environ.get("BLACKWELL_NVFP4_SUFFIX_LIB")
+    env_path = os.environ.get("BLACKWELL_TURBO_SUFFIX_LIB")
     if env_path:
         paths.append(Path(env_path))
     here = Path(__file__).resolve().parent
@@ -357,13 +357,13 @@ def _buffer_ptr_i32(buf: Any) -> Tuple[Any, Any]:
 
 
 class _TorchSuffixBackend:
-    """Delegates suffix operations to `torch.ops.blackwell_nvfp4.suffix_store_*`."""
+    """Delegates suffix operations to `torch.ops.blackwell_turbo.suffix_store_*`."""
 
     name = "torch"
 
     def __init__(self, torch_mod: Any, max_requests: int, max_prompt_tokens: int) -> None:
         self._torch = torch_mod
-        self._ops = torch_mod.ops.blackwell_nvfp4
+        self._ops = torch_mod.ops.blackwell_turbo
         self.max_requests = int(max_requests)
         self.max_prompt_tokens = int(max_prompt_tokens)
         self.store_id = int(
@@ -1096,7 +1096,7 @@ class _CtypesSuffixBackend:
 class MuseSuffixLookup:
     """Bounded LRU store of per-request suffix matchers.
 
-    Automatically delegates to `torch.ops.blackwell_nvfp4.suffix_store_*` or the
+    Automatically delegates to `torch.ops.blackwell_turbo.suffix_store_*` or the
     compiled C-ABI shared library (`ctypes`) when available, with a bit-identical
     pure-Python fallback.
     """
@@ -1126,7 +1126,7 @@ class MuseSuffixLookup:
             torch_mod = _try_get_torch_ops()
             if torch_mod is None:
                 raise RuntimeError(
-                    "torch.ops.blackwell_nvfp4.suffix_store_* is not available"
+                    "torch.ops.blackwell_turbo.suffix_store_* is not available"
                 )
             self._native = _TorchSuffixBackend(
                 torch_mod, self.max_requests, self.max_prompt_index_tokens

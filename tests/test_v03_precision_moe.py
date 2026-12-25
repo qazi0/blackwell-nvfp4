@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from blackwell_nvfp4.ops import fp8, int8, moe_glue, screened_lmhead, w4a8
+from blackwell_turbo.ops import fp8, int8, moe_glue, screened_lmhead, w4a8
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -767,7 +767,7 @@ class TestScreenedLmHead:
             csv_decode_lmhead=lambda *a: op_hits.__setitem__("csv", op_hits["csv"] + 1),
         )
         orig_ops = torch.ops
-        torch.ops = types.SimpleNamespace(blackwell_nvfp4=fake_scr_ns)  # type: ignore[assignment]
+        torch.ops = types.SimpleNamespace(blackwell_turbo=fake_scr_ns)  # type: ignore[assignment]
         try:
             x_s = torch.zeros((M_s, H_s), dtype=torch.bfloat16)
             w_s = torch.zeros((V_s, H_s), dtype=torch.bfloat16)
@@ -804,11 +804,11 @@ class TestStaticCudaAndContracts:
         "csrc/bindings/w4a8_ops.cu",
     ]
     OWNED_PY_FILES = [
-        "python/blackwell_nvfp4/ops/w4a8.py",
-        "python/blackwell_nvfp4/ops/fp8.py",
-        "python/blackwell_nvfp4/ops/int8.py",
-        "python/blackwell_nvfp4/ops/moe_glue.py",
-        "python/blackwell_nvfp4/ops/screened_lmhead.py",
+        "python/blackwell_turbo/ops/w4a8.py",
+        "python/blackwell_turbo/ops/fp8.py",
+        "python/blackwell_turbo/ops/int8.py",
+        "python/blackwell_turbo/ops/moe_glue.py",
+        "python/blackwell_turbo/ops/screened_lmhead.py",
         "tests/test_v03_precision_moe.py",
     ]
 
@@ -879,7 +879,7 @@ class TestStaticCudaAndContracts:
         assert "__syncthreads_or(thread_any_active)" in scr_src
         pmoe_cu = (REPO_ROOT / "csrc/bindings/precision_moe_ops.cu").read_text(encoding="utf-8")
         assert "check_ptr_aligned_16" in pmoe_cu
-        assert "BLACKWELL_NVFP4_W4A16_NO_PTX91" in scr_src
+        assert "BLACKWELL_TURBO_W4A16_NO_PTX91" in scr_src
         assert "cvt.rn.bf16x2.e2m1x2" in scr_src
         assert "cvt.rn.f16x2.e4m3x2" in scr_src
         assert "decode_e4m3x2_to_f32x2" in scr_src
@@ -907,9 +907,9 @@ class TestStaticCudaAndContracts:
         if not (REPO_ROOT / "csrc/bindings/precision_moe_ops.cu").exists():
             pytest.skip("repo source tree unavailable in clean-wheel test")
         src = (REPO_ROOT / "csrc/bindings/precision_moe_ops.cu").read_text(encoding="utf-8")
-        assert "TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m)" in src
-        assert "TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m)" in src
-        assert "TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m)" in src
+        assert "TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m)" in src
+        assert "TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m)" in src
+        assert "TORCH_LIBRARY_IMPL(blackwell_turbo, CompositeImplicitAutograd, m)" in src
         # Regression for #44 P1 #12(b): TMA bounds validation against expert_weights_base byte size.
         assert "TMA prefetch range exceeds expert_weights_base size" in src
         # Regression for #64 P1 #6: heap-allocated prefetch cache + at::empty + default-stream capture fallback.

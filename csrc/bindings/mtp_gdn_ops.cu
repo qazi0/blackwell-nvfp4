@@ -1,6 +1,6 @@
 // PyTorch CUDA bindings for Snapshot-Free Ancestor-Masked GDN Tree Verification
 // & Accepted-Path Recurrent State Commit (Qwen3.8-27B / Qwen3.6-27B / Qwen3.5).
-// Self-registers via TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) with zero edits
+// Self-registers via TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) with zero edits
 // to register_ops.cpp.
 
 #include "../kernels/sm120_gdn_tree_verify.cuh"
@@ -14,13 +14,13 @@
 #include <optional>
 #include <torch/library.h>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 namespace {
 
 inline bool gdn_pdl_enabled() {
   static const bool enabled = []() {
-    const char* env = std::getenv("BLACKWELL_NVFP4_PDL");
+    const char* env = std::getenv("BLACKWELL_TURBO_PDL");
     if (env == nullptr) {
       return true;
     }
@@ -338,9 +338,9 @@ void gdn_tree_commit_cuda(
   C10_CUDA_CHECK(err);
 }
 
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def("init_gdn_tree_carveouts() -> ()");
   m.def(
       "gdn_tree_verify("
@@ -354,11 +354,11 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "bool l2_norm_qk) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m) {
-  m.impl("init_gdn_tree_carveouts", &blackwell_nvfp4::init_gdn_tree_carveouts);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CompositeImplicitAutograd, m) {
+  m.impl("init_gdn_tree_carveouts", &blackwell_turbo::init_gdn_tree_carveouts);
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m) {
-  m.impl("gdn_tree_verify", &blackwell_nvfp4::gdn_tree_verify_cuda);
-  m.impl("gdn_tree_commit", &blackwell_nvfp4::gdn_tree_commit_cuda);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m) {
+  m.impl("gdn_tree_verify", &blackwell_turbo::gdn_tree_verify_cuda);
+  m.impl("gdn_tree_commit", &blackwell_turbo::gdn_tree_commit_cuda);
 }

@@ -24,8 +24,8 @@ import torch.nn.functional as F
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CUBLASLT_CU = REPO_ROOT / "csrc" / "bindings" / "cublaslt_nvfp4.cu"
 SCREENED_CUH = REPO_ROOT / "csrc" / "kernels" / "sm120_screened_lmhead.cuh"
-CUBLASLT_PY = REPO_ROOT / "python" / "blackwell_nvfp4" / "ops" / "cublaslt_nvfp4.py"
-SCREENED_PY = REPO_ROOT / "python" / "blackwell_nvfp4" / "ops" / "screened_lmhead.py"
+CUBLASLT_PY = REPO_ROOT / "python" / "blackwell_turbo" / "ops" / "cublaslt_nvfp4.py"
+SCREENED_PY = REPO_ROOT / "python" / "blackwell_turbo" / "ops" / "screened_lmhead.py"
 MUSE_GLIMMER_PY = REPO_ROOT / "sglang_overlays" / "python" / "muse_glimmer.py"
 MODELOPT_QUANT_PY = REPO_ROOT / "sglang_overlays" / "python" / "modelopt_quant.py"
 SERVE_SH = REPO_ROOT / "scripts" / "serve.sh"
@@ -41,7 +41,7 @@ if _HAS_CUDA:
 
 
 def _has_native_op(name: str) -> bool:
-    op_ns = getattr(getattr(torch, "ops", None), "blackwell_nvfp4", None)
+    op_ns = getattr(getattr(torch, "ops", None), "blackwell_turbo", None)
     return op_ns is not None and hasattr(op_ns, name)
 
 
@@ -73,7 +73,7 @@ def _unswizzle_sf_128x4(sf_swiz: torch.Tensor, rows: int, k_sf: int) -> torch.Te
 
 def _quantize_bf16_to_nvfp4_rowmajor(x: torch.Tensor):
     """Reference NVFP4 quantization returning row-major w_fp4 [V, H//2], w_sf [V, H//16], w_global_scale [1]."""
-    from blackwell_nvfp4.ops.screened_lmhead import build_ec_screen_tables_torch
+    from blackwell_turbo.ops.screened_lmhead import build_ec_screen_tables_torch
 
     tbl = build_ec_screen_tables_torch(x.to(torch.bfloat16))
     return tbl["w_fp4"], tbl["w_sf"], tbl["w_global_scale"]
@@ -199,7 +199,7 @@ def test_cublaslt_nvfp4_cu_prefill_fusion_and_autotune_contracts():
         pytest.skip("csrc/bindings/cublaslt_nvfp4.cu not present in isolated wheel run")
     src = CUBLASLT_CU.read_text(encoding="utf-8")
     for token in (
-        "BLACKWELL_NVFP4_CUBLASLT_AUTOTUNE",
+        "BLACKWELL_TURBO_CUBLASLT_AUTOTUNE",
         "bucket_algo_cache",
         "cublasLtMatmulAlgoCheck",
         "fast_silu_mul",
@@ -231,7 +231,7 @@ def test_screened_lmhead_cuh_batched_union_cluster_contract():
 
 
 def test_cublaslt_nvfp4_py_exports_and_zero_zeros():
-    from blackwell_nvfp4.ops import cublaslt_nvfp4 as clt
+    from blackwell_turbo.ops import cublaslt_nvfp4 as clt
 
     for name in (
         "can_run_fused_postnorm_add_rmsnorm_fp4_quant",
@@ -268,11 +268,11 @@ def test_serve_sh_single_pass_prefill_and_syntax():
     assert "--chunked-prefill-size" in src
     assert "--max-prefill-tokens" in src
     assert "--enable-cache-report" in src
-    assert '-e "BLACKWELL_NVFP4_FP8_PREFILL=${BLACKWELL_NVFP4_FP8_PREFILL:-1}"' in src
-    assert '-e "BLACKWELL_NVFP4_CUBLASLT_AUTOTUNE=${BLACKWELL_NVFP4_CUBLASLT_AUTOTUNE:-1}"' in src
-    assert '-e "BLACKWELL_NVFP4_FUSED_PREFILL_NORM=${BLACKWELL_NVFP4_FUSED_PREFILL_NORM:-1}"' in src
+    assert '-e "BLACKWELL_TURBO_FP8_PREFILL=${BLACKWELL_TURBO_FP8_PREFILL:-1}"' in src
+    assert '-e "BLACKWELL_TURBO_CUBLASLT_AUTOTUNE=${BLACKWELL_TURBO_CUBLASLT_AUTOTUNE:-1}"' in src
+    assert '-e "BLACKWELL_TURBO_FUSED_PREFILL_NORM=${BLACKWELL_TURBO_FUSED_PREFILL_NORM:-1}"' in src
     assert (
-        '-e "BLACKWELL_NVFP4_INTERLAYER_NORM_FUSION=${BLACKWELL_NVFP4_INTERLAYER_NORM_FUSION:-1}"'
+        '-e "BLACKWELL_TURBO_INTERLAYER_NORM_FUSION=${BLACKWELL_TURBO_INTERLAYER_NORM_FUSION:-1}"'
         in src
     )
     # Default PyTorch caching allocator on 96 GB GPUs; expandable_segments only for 32 GB GPUs.
@@ -291,7 +291,7 @@ def test_modelopt_quant_prewarm_and_screened_lmhead_hooks():
         pytest.skip("sglang_overlays/python/modelopt_quant.py not present")
     src = MODELOPT_QUANT_PY.read_text(encoding="utf-8")
     assert "m_buckets=(512, 4096, 8192, 16384, 32768)" in src
-    assert "BLACKWELL_NVFP4_SCREENED_LMHEAD" in src
+    assert "BLACKWELL_TURBO_SCREENED_LMHEAD" in src
     assert "build_csv_clusters_torch" in src
     assert "nvfp4_embedding_gather" in src
     assert "\u2014" not in src
@@ -301,7 +301,7 @@ def test_modelopt_quant_prewarm_and_screened_lmhead_hooks():
 # 2. CPU PyTorch Screened lm_head Builder & Bit-Exact Reference Parity Tests
 # ============================================================================
 def test_build_csv_clusters_torch_bf16_bit_exact_argmax():
-    from blackwell_nvfp4.ops.screened_lmhead import (
+    from blackwell_turbo.ops.screened_lmhead import (
         CsvClusterTables,
         build_csv_clusters_torch,
         csv_decode_exact_argmax_ref,
@@ -352,7 +352,7 @@ def test_build_csv_clusters_torch_bf16_bit_exact_argmax():
 
 
 def test_build_csv_clusters_torch_nvfp4_bit_exact_argmax():
-    from blackwell_nvfp4.ops.screened_lmhead import (
+    from blackwell_turbo.ops.screened_lmhead import (
         CsvClusterTables,
         build_csv_clusters_torch,
         csv_decode_exact_argmax_ref,
@@ -399,7 +399,7 @@ def test_build_csv_clusters_torch_nvfp4_bit_exact_argmax():
 
 
 def test_build_ec_screen_tables_torch_bit_exact_and_sound_bounds():
-    from blackwell_nvfp4.ops.screened_lmhead import (
+    from blackwell_turbo.ops.screened_lmhead import (
         build_ec_screen_tables_torch,
         dequant_nvfp4_rows_torch,
         ec_screen_exact_argmax_ref,
@@ -433,7 +433,7 @@ def test_build_ec_screen_tables_torch_bit_exact_and_sound_bounds():
 
 
 def test_screened_lmhead_scratch_leading_slice_helper():
-    from blackwell_nvfp4.ops.screened_lmhead import (
+    from blackwell_turbo.ops.screened_lmhead import (
         allocate_csv_decode_scratch,
         allocate_ec_screen_scratch,
         _get_scratch_buf,
@@ -485,8 +485,8 @@ def test_muse_glimmer_screened_lmhead_fail_closed_and_dispatch(monkeypatch):
     assert mg._muse_sampling_info_allows_screened_greedy(penalized_info) is False
     assert mg._muse_sampling_info_allows_screened_greedy(watermark_info) is False
 
-    # Default BLACKWELL_NVFP4_SCREENED_LMHEAD=0 must immediately return None.
-    monkeypatch.delenv("BLACKWELL_NVFP4_SCREENED_LMHEAD", raising=False)
+    # Default BLACKWELL_TURBO_SCREENED_LMHEAD=0 must immediately return None.
+    monkeypatch.delenv("BLACKWELL_TURBO_SCREENED_LMHEAD", raising=False)
     assert mg._muse_screened_lmhead_mode() == "off"
 
     # Build a mock CUDA-like tensor shim on CPU to exercise _try_muse_screened_lm_head guards.
@@ -534,18 +534,18 @@ def test_muse_glimmer_screened_lmhead_fail_closed_and_dispatch(monkeypatch):
             "num_active_clusters": torch.ones((int(x.shape[0]),), dtype=torch.int32),
         }
 
-    import blackwell_nvfp4.ops.screened_lmhead as scr_mod
+    import blackwell_turbo.ops.screened_lmhead as scr_mod
 
     monkeypatch.setattr(scr_mod, "csv_decode_lmhead", _fake_csv_decode)
     monkeypatch.setattr(
         torch.ops,
-        "blackwell_nvfp4",
+        "blackwell_turbo",
         SimpleNamespace(csv_decode_lmhead=lambda *a, **k: None),
         raising=False,
     )
 
-    monkeypatch.setenv("BLACKWELL_NVFP4_SCREENED_LMHEAD", "csv_decode")
-    monkeypatch.setenv("BLACKWELL_NVFP4_SCREENED_TRUST_CONSUMER", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_SCREENED_LMHEAD", "csv_decode")
+    monkeypatch.setenv("BLACKWELL_TURBO_SCREENED_TRUST_CONSUMER", "1")
 
     x_ok = _as_fake_cuda(torch.randn((4, H), dtype=torch.bfloat16))
     in_ids = _as_fake_cuda(torch.tensor([3, 10, 0, 127], dtype=torch.int64))
@@ -578,16 +578,16 @@ def test_muse_glimmer_screened_lmhead_fail_closed_and_dispatch(monkeypatch):
     assert mg._try_muse_screened_lm_head(model_obj, None, x_big, fb_ok, None) is None
 
     fb_verify = SimpleNamespace(**{**fb_ok.__dict__, "forward_mode": verify_mode})
-    monkeypatch.delenv("BLACKWELL_NVFP4_SCREENED_VERIFY", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_SCREENED_VERIFY", raising=False)
     assert mg._try_muse_screened_lm_head(model_obj, in_ids, x_ok, fb_verify, None) is None
 
-    monkeypatch.setenv("BLACKWELL_NVFP4_SCREENED_VERIFY", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_SCREENED_VERIFY", "1")
     out_v = mg._try_muse_screened_lm_head(
         model_obj, in_ids, x_ok, fb_verify, [torch.zeros((4, 8)), torch.ones((4, 8))]
     )
     assert out_v is not None and out_v.hidden_states.shape == (4, 16)
 
-    monkeypatch.delenv("BLACKWELL_NVFP4_SCREENED_TRUST_CONSUMER", raising=False)
+    monkeypatch.delenv("BLACKWELL_TURBO_SCREENED_TRUST_CONSUMER", raising=False)
     assert mg._try_muse_screened_lm_head(model_obj, in_ids, x_ok, fb_ok, None) is None
 
 
@@ -638,11 +638,11 @@ def test_muse_glimmer_decode_interlayer_norm_fusion_wiring(monkeypatch):
     monkeypatch.setitem(sys.modules, "sglang.srt.models.muse_sm120_t4c", t4c_stub)
     monkeypatch.setattr(
         torch.ops,
-        "blackwell_nvfp4",
+        "blackwell_turbo",
         SimpleNamespace(w4a4_gemm_postnorm_res_next_prenorm=lambda *a, **k: None),
         raising=False,
     )
-    monkeypatch.setenv("BLACKWELL_NVFP4_INTERLAYER_NORM_FUSION", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_INTERLAYER_NORM_FUSION", "1")
 
     def _make_layer(lid: int):
         layer = object.__new__(mg.MuseGlimmerDecoderLayer)
@@ -745,9 +745,9 @@ def test_muse_glimmer_prefill_fusion_wiring(monkeypatch):
         fused_postnorm_add=_op_postnorm_add,
         fused_sigmoid_mul_dyn_fp4_quant=_op_sigmoid_mul_dyn,
     )
-    monkeypatch.setattr(torch.ops, "blackwell_nvfp4", fake_ops, raising=False)
+    monkeypatch.setattr(torch.ops, "blackwell_turbo", fake_ops, raising=False)
 
-    import blackwell_nvfp4.ops.cublaslt_nvfp4 as clt_mod
+    import blackwell_turbo.ops.cublaslt_nvfp4 as clt_mod
 
     def _fake_clt_gemm(act_fp4, act_sf, w_fp4, w_sf, alpha, out=None):
         n = int(w_fp4.shape[0])
@@ -764,9 +764,9 @@ def test_muse_glimmer_prefill_fusion_wiring(monkeypatch):
     monkeypatch.setattr(clt_mod, "cublaslt_nvfp4_gemm", _fake_clt_gemm)
     monkeypatch.setattr(clt_mod, "cublaslt_nvfp4_warmup", lambda dev=None: None)
     monkeypatch.setattr(clt_mod, "swiglu_to_nvfp4_swizzled", _fake_swiglu)
-    monkeypatch.setenv("BLACKWELL_NVFP4_FUSED_PREFILL_NORM", "1")
-    monkeypatch.setenv("BLACKWELL_NVFP4_CUBLASLT_PREFILL", "1")
-    monkeypatch.setenv("BLACKWELL_NVFP4_SPARSE_LAST_LAYER", "0")
+    monkeypatch.setenv("BLACKWELL_TURBO_FUSED_PREFILL_NORM", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_CUBLASLT_PREFILL", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_SPARSE_LAST_LAYER", "0")
 
     def _make_prefill_layer(lid: int):
         layer = object.__new__(mg.MuseGlimmerDecoderLayer)
@@ -883,7 +883,7 @@ def test_muse_glimmer_prefill_fusion_wiring(monkeypatch):
     assert ("unfused_norm_post_ffn", 1) not in events
     # Strided gate from split() passed directly to fused_sigmoid_mul_dyn_fp4_quant (is_contiguous == False).
     assert ("fused_sigmoid_mul_dyn_fp4_quant", False) in events
-    # Default BLACKWELL_NVFP4_PREFILL_STATIC_QKV_SCALE=1 uses single-pass fused_postnorm_add_rmsnorm_fp4_quant
+    # Default BLACKWELL_TURBO_PREFILL_STATIC_QKV_SCALE=1 uses single-pass fused_postnorm_add_rmsnorm_fp4_quant
     # for both pre-FFN (2 layers) and layer 0 -> layer 1 next_qkvg (1 layer) = 3 total!
     assert events.count("fused_postnorm_add_rmsnorm_fp4_quant") == 3
     assert events.count("fused_postnorm_add_rmsnorm_dyn_fp4_quant") == 0
@@ -895,9 +895,9 @@ def test_muse_glimmer_prefill_fusion_wiring(monkeypatch):
     assert len(aux) == 1
     assert aux[0].data_ptr() != out.data_ptr()
 
-    # Also verify BLACKWELL_NVFP4_PREFILL_STATIC_QKV_SCALE=0 cleanly falls back to dynamic AMAX op.
+    # Also verify BLACKWELL_TURBO_PREFILL_STATIC_QKV_SCALE=0 cleanly falls back to dynamic AMAX op.
     events.clear()
-    monkeypatch.setenv("BLACKWELL_NVFP4_PREFILL_STATIC_QKV_SCALE", "0")
+    monkeypatch.setenv("BLACKWELL_TURBO_PREFILL_STATIC_QKV_SCALE", "0")
     out_dyn, aux_dyn = model.forward(
         torch.zeros((M,), dtype=torch.int64), torch.arange(M), SimpleNamespace()
     )
@@ -923,8 +923,8 @@ def test_muse_glimmer_prefill_fusion_wiring(monkeypatch):
         return res
 
     monkeypatch.setattr(clt_mod, "cublaslt_nvfp4_gemm", _track_clt_gemm)
-    monkeypatch.setenv("BLACKWELL_NVFP4_PREFILL_STATIC_QKV_SCALE", "1")
-    monkeypatch.setenv("BLACKWELL_NVFP4_PREFILL_FFN_SUBCHUNK_M", "1024")
+    monkeypatch.setenv("BLACKWELL_TURBO_PREFILL_STATIC_QKV_SCALE", "1")
+    monkeypatch.setenv("BLACKWELL_TURBO_PREFILL_FFN_SUBCHUNK_M", "1024")
     # Update mock layer 0 qkvg & attn for M_BIG
     l0.self_attn.qkv_gate_proj = type(
         "_QkvgBig",
@@ -995,10 +995,10 @@ def test_muse_glimmer_prefill_fusion_wiring(monkeypatch):
 @pytest.mark.parametrize("m", [129, 256, 4216])
 def test_gpu_fused_prefill_norm_quant_kernels_parity(m: int):
     if not _has_native_op("fused_postnorm_add_rmsnorm_fp4_quant"):
-        pytest.skip("blackwell_nvfp4 CUDA extension not built with prefill fusion ops")
+        pytest.skip("blackwell_turbo CUDA extension not built with prefill fusion ops")
 
-    from blackwell_nvfp4.ops import cublaslt_nvfp4 as clt
-    from blackwell_nvfp4.ops.screened_lmhead import dequant_nvfp4_rows_torch
+    from blackwell_turbo.ops import cublaslt_nvfp4 as clt
+    from blackwell_turbo.ops.screened_lmhead import dequant_nvfp4_rows_torch
 
     torch.manual_seed(42 + m)
     dev = torch.device("cuda")
@@ -1066,9 +1066,9 @@ def test_gpu_fused_prefill_norm_quant_kernels_parity(m: int):
 def test_gpu_subchunk_128x4_swizzle_bit_exact():
     """Verify 128-row-aligned sub-chunking produces bit-exact identical FP4 + 128x4 SF vs single pass."""
     if not _has_native_op("fused_postnorm_add_rmsnorm_fp4_quant"):
-        pytest.skip("blackwell_nvfp4 CUDA extension not built with prefill fusion ops")
+        pytest.skip("blackwell_turbo CUDA extension not built with prefill fusion ops")
 
-    from blackwell_nvfp4.ops import cublaslt_nvfp4 as clt
+    from blackwell_turbo.ops import cublaslt_nvfp4 as clt
 
     torch.manual_seed(909)
     dev = torch.device("cuda")
@@ -1092,7 +1092,7 @@ def test_gpu_subchunk_128x4_swizzle_bit_exact():
     for s in range(0, m, sub_m):
         e = min(m, s + sub_m)
         spad = (((e - s) + 127) // 128) * 128
-        torch.ops.blackwell_nvfp4.fused_postnorm_add_rmsnorm_fp4_quant(
+        torch.ops.blackwell_turbo.fused_postnorm_add_rmsnorm_fp4_quant(
             x[s:e], pw, 1e-5, res[s:e], nw, 1e-5, si,
             sub_res[s:e], sub_fp4[s:e], sub_sf[s : s + spad],
         )
@@ -1111,7 +1111,7 @@ def test_gpu_nvfp4_embedding_gather_bit_exact(idx_dtype, out_dtype, t_len: int):
     if not _has_native_op("nvfp4_embedding_gather"):
         pytest.skip("nvfp4_embedding_gather CUDA op not available")
 
-    from blackwell_nvfp4.ops.cublaslt_nvfp4 import nvfp4_embedding_gather
+    from blackwell_turbo.ops.cublaslt_nvfp4 import nvfp4_embedding_gather
 
     torch.manual_seed(2026 + t_len)
     dev = torch.device("cuda")
@@ -1150,10 +1150,10 @@ def test_gpu_nvfp4_embedding_gather_bit_exact(idx_dtype, out_dtype, t_len: int):
 @pytest.mark.parametrize("m", [256, 4216])
 def test_gpu_optimized_swiglu_to_nvfp4_swizzled_parity(m: int):
     if not _has_native_op("swiglu_to_nvfp4_swizzled"):
-        pytest.skip("blackwell_nvfp4 CUDA extension not built")
+        pytest.skip("blackwell_turbo CUDA extension not built")
 
-    from blackwell_nvfp4.ops import cublaslt_nvfp4 as clt
-    from blackwell_nvfp4.ops.screened_lmhead import dequant_nvfp4_rows_torch
+    from blackwell_turbo.ops import cublaslt_nvfp4 as clt
+    from blackwell_turbo.ops.screened_lmhead import dequant_nvfp4_rows_torch
 
     torch.manual_seed(77 + m)
     dev = torch.device("cuda")
@@ -1177,7 +1177,7 @@ def test_gpu_batched_csv_decode_lmhead_bit_exact(is_nvfp4: bool, m: int):
     if not _has_native_op("csv_decode_lmhead"):
         pytest.skip("csv_decode_lmhead CUDA op not available")
 
-    from blackwell_nvfp4.ops.screened_lmhead import (
+    from blackwell_turbo.ops.screened_lmhead import (
         allocate_csv_decode_scratch,
         build_csv_clusters_torch,
         csv_decode_lmhead,
@@ -1244,7 +1244,7 @@ def test_gpu_phase5_audit_alignment_inplace_and_capture_isolation():
     ):
         pytest.skip("Required Phase 5 prefill ops not built")
 
-    from blackwell_nvfp4.ops import cublaslt_nvfp4 as clt
+    from blackwell_turbo.ops import cublaslt_nvfp4 as clt
 
     dev = torch.device("cuda")
     torch.manual_seed(777)
@@ -1294,7 +1294,7 @@ def test_gpu_phase5_audit_alignment_inplace_and_capture_isolation():
     graph = torch.cuda.CUDAGraph()
     with pytest.raises(RuntimeError, match="pre-allocated for this CUDA stream"):
         with torch.cuda.graph(graph, stream=s_unwarmed):
-            torch.ops.blackwell_nvfp4.fused_sigmoid_mul_dyn_fp4_quant(
+            torch.ops.blackwell_turbo.fused_sigmoid_mul_dyn_fp4_quant(
                 a_cg, g_cg, wgs, fp4_o, sf_o, al_o
             )
     # After warming s_unwarmed outside capture, graph capture succeeds cleanly.
@@ -1303,7 +1303,7 @@ def test_gpu_phase5_audit_alignment_inplace_and_capture_isolation():
     s_unwarmed.synchronize()
     graph2 = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph2, stream=s_unwarmed):
-        torch.ops.blackwell_nvfp4.fused_sigmoid_mul_dyn_fp4_quant(
+        torch.ops.blackwell_turbo.fused_sigmoid_mul_dyn_fp4_quant(
             a_cg, g_cg, wgs, fp4_o, sf_o, al_o
         )
     graph2.replay()
@@ -1314,14 +1314,14 @@ def test_gpu_phase5_audit_alignment_inplace_and_capture_isolation():
     fp4_mis = fp4_pad[1 : 1 + M * (K // 2)].view(M, K // 2)
     assert fp4_mis.is_contiguous() and (fp4_mis.data_ptr() & 7) != 0
     with pytest.raises(RuntimeError, match="8-byte aligned"):
-        torch.ops.blackwell_nvfp4.fused_sigmoid_mul_dyn_fp4_quant(
+        torch.ops.blackwell_turbo.fused_sigmoid_mul_dyn_fp4_quant(
             a_cg, g_cg, wgs, fp4_mis, sf_o, al_o
         )
     nw_pad = torch.ones((K + 3,), dtype=torch.bfloat16, device=dev)
     nw_mis = nw_pad[1 : 1 + K]
     assert nw_mis.is_contiguous() and (nw_mis.data_ptr() & 15) != 0
     with pytest.raises(RuntimeError, match="16-byte aligned"):
-        torch.ops.blackwell_nvfp4.fused_postnorm_add(a_cg, nw_mis, 1e-5, g_cg, a_cg.clone())
+        torch.ops.blackwell_turbo.fused_postnorm_add(a_cg, nw_mis, 1e-5, g_cg, a_cg.clone())
     # SwiGLU quant: misaligned contiguous gate_up clones cleanly, misaligned out_fp4 rejects cleanly.
     gu_pad = torch.randn((M * (2 * K) + 3,), dtype=torch.bfloat16, device=dev)
     gu_mis = gu_pad[1 : 1 + M * (2 * K)].view(M, 2 * K)
@@ -1331,10 +1331,10 @@ def test_gpu_phase5_audit_alignment_inplace_and_capture_isolation():
     sw_fp4_m, sw_sf_m = clt.swiglu_to_nvfp4_swizzled(gu_mis, si_sw)
     assert torch.equal(sw_fp4_m, sw_fp4_a) and torch.equal(sw_sf_m, sw_sf_a)
     with pytest.raises(RuntimeError, match="8-byte aligned"):
-        torch.ops.blackwell_nvfp4.swiglu_to_nvfp4_swizzled(gu_mis, si_sw, fp4_mis, sf_o)
+        torch.ops.blackwell_turbo.swiglu_to_nvfp4_swizzled(gu_mis, si_sw, fp4_mis, sf_o)
 
     # 5. _get_a16_cublaslt_act_scratch must NOT alias default-stream buffers during capture
-    from blackwell_nvfp4.integrations.sglang import linear_hooks as lh
+    from blackwell_turbo.integrations.sglang import linear_hooks as lh
 
     d_fp4, d_sf, d_al = lh._get_a16_cublaslt_act_scratch(dev, M, K)
     def_ptrs = {int(d_fp4.data_ptr()), int(d_sf.data_ptr()), int(d_al.data_ptr())}

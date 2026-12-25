@@ -10,7 +10,7 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-import blackwell_nvfp4
+import blackwell_turbo
 
 _OPCHECK_UTILS = (
     "test_schema",
@@ -19,19 +19,19 @@ _OPCHECK_UTILS = (
 )
 
 _NEED_NATIVE = pytest.mark.skipif(
-    not blackwell_nvfp4.is_native_available(),
-    reason="blackwell_nvfp4._C native extension is not built",
+    not blackwell_turbo.is_native_available(),
+    reason="blackwell_turbo._C native extension is not built",
 )
 
 _NEED_SM120 = pytest.mark.skipif(
-    not (blackwell_nvfp4.has_cuda_kernels() and blackwell_nvfp4.is_sm120_device()),
+    not (blackwell_turbo.has_cuda_kernels() and blackwell_turbo.is_sm120_device()),
     reason="Requires SM120a Blackwell GPU with CUDA kernels built",
 )
 
 
 @_NEED_NATIVE
 def test_suffix_ops_opcheck_cpu():
-    ns = torch.ops.blackwell_nvfp4
+    ns = torch.ops.blackwell_turbo
     store_id = int(ns.suffix_store_create(16, 4096))
     try:
         tokens = torch.tensor([10, 20, 30, 40, 50, 10, 20, 30], dtype=torch.int64)
@@ -95,24 +95,24 @@ def test_functional_composite_fake_tensor_tracing():
         s1 = torch.empty((1,), dtype=torch.float32, device="meta")
         norm_w = torch.empty((h,), dtype=torch.bfloat16, device="meta")
 
-        y_lin = blackwell_nvfp4.w4a4_linear(x, dn_w.new_empty((512, h // 2)), gu_sf, s1, s1)
+        y_lin = blackwell_turbo.w4a4_linear(x, dn_w.new_empty((512, h // 2)), gu_sf, s1, s1)
         assert y_lin.shape == (m, 512) and y_lin.dtype == torch.bfloat16
 
-        y_pre = blackwell_nvfp4.w4a4_mlp_prenorm(x, gu_w, gu_sf, s1, s1, dn_w, dn_sf, s1, s1)
+        y_pre = blackwell_turbo.w4a4_mlp_prenorm(x, gu_w, gu_sf, s1, s1, dn_w, dn_sf, s1, s1)
         assert y_pre.shape == (m, h) and y_pre.dtype == torch.bfloat16
 
-        y_post = blackwell_nvfp4.w4a4_mlp_postnorm(
+        y_post = blackwell_turbo.w4a4_mlp_postnorm(
             x, norm_w, 1e-5, gu_w, gu_sf, s1, s1, dn_w, dn_sf, s1, s1, norm_w, 1e-5
         )
         assert y_post.shape == (m, h) and y_post.dtype == torch.bfloat16
 
-        y_w4a8 = blackwell_nvfp4.w4a8_linear(x, gu_w[:512], gu_sf[:512], s1, use_mxf8=True)
+        y_w4a8 = blackwell_turbo.w4a8_linear(x, gu_w[:512], gu_sf[:512], s1, use_mxf8=True)
         assert y_w4a8.shape == (m, 512) and y_w4a8.dtype == torch.bfloat16
 
-        y_w4a16 = blackwell_nvfp4.w4a16_linear(x, gu_w[:512], gu_sf[:512], s1)
+        y_w4a16 = blackwell_turbo.w4a16_linear(x, gu_w[:512], gu_sf[:512], s1)
         assert y_w4a16.shape == (m, 512) and y_w4a16.dtype == torch.bfloat16
 
-        y_w4a16_pn = blackwell_nvfp4.w4a16_linear_postnorm_res(
+        y_w4a16_pn = blackwell_turbo.w4a16_linear_postnorm_res(
             x, gu_w[:512], gu_sf[:512], s1, norm_w, x, 1e-5
         )
         assert y_w4a16_pn.shape == (m, 512) and y_w4a16_pn.dtype == torch.bfloat16
@@ -121,8 +121,8 @@ def test_functional_composite_fake_tensor_tracing():
 @_NEED_SM120
 def test_cuda_ops_opcheck_sm120():
     dev = torch.device("cuda")
-    blackwell_nvfp4.warmup(dev, include_w4a4=True, include_w4a8=True, include_w4a16=True)
-    ns = torch.ops.blackwell_nvfp4
+    blackwell_turbo.warmup(dev, include_w4a4=True, include_w4a8=True, include_w4a16=True)
+    ns = torch.ops.blackwell_turbo
 
     m, h, i_dim = 8, 512, 1024
     x = torch.randn((m, h), dtype=torch.bfloat16, device=dev)

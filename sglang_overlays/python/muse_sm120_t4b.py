@@ -2,8 +2,8 @@
 
 Dispatches W4A16_NVFP4 layers (qkv_gate_proj, o_proj, draft layers, optionally lm_head)
 for M >= min_m (default 48) onto SM120a FP8 Tensor Cores using either:
-  1. Compiled `blackwell_nvfp4` native ops (`quant_bf16_to_fp8_1x128` + `w4a8_gemm_1x128`)
-     with runtime SM count and opt-in `BLACKWELL_NVFP4_W4A8_MXF8=1` (2x `mxf8f6f4` PRMT/LOP3
+  1. Compiled `blackwell_turbo` native ops (`quant_bf16_to_fp8_1x128` + `w4a8_gemm_1x128`)
+     with runtime SM count and opt-in `BLACKWELL_TURBO_W4A8_MXF8=1` (2x `mxf8f6f4` PRMT/LOP3
      exponent-routed MMA path), OR
   2. Legacy SGLang JIT `muse_sm120_w4a8_gemm` fallback when native `_C` ops are absent.
 
@@ -39,13 +39,13 @@ def _flag(name: str, default: str = "0") -> bool:
 
 
 def _use_mxf8() -> bool:
-    return _flag("BLACKWELL_NVFP4_W4A8_MXF8", "0")
+    return _flag("BLACKWELL_TURBO_W4A8_MXF8", "0")
 
 
 def _has_native_w4a8_ops() -> bool:
     if _flag("MUSE_TURBO_T4B_FORCE_JIT", "0"):
         return False
-    ns = getattr(getattr(torch, "ops", None), "blackwell_nvfp4", None)
+    ns = getattr(getattr(torch, "ops", None), "blackwell_turbo", None)
     return (
         ns is not None
         and hasattr(ns, "quant_bf16_to_fp8_1x128")
@@ -169,7 +169,7 @@ def warmup_t4b(device: torch.device) -> None:
     global _NATIVE_WARMED
     if _has_native_w4a8_ops():
         if not _NATIVE_WARMED:
-            ns = torch.ops.blackwell_nvfp4
+            ns = torch.ops.blackwell_turbo
             if hasattr(ns, "init_carveouts"):
                 ns.init_carveouts()
             _NATIVE_WARMED = True
@@ -203,8 +203,8 @@ def run_t4b_w4a8(
 
     if _has_native_w4a8_ops():
         mxf8 = _use_mxf8() if use_mxf8 is None else bool(use_mxf8)
-        torch.ops.blackwell_nvfp4.quant_bf16_to_fp8_1x128(x_c, act_fp8, act_sc)
-        torch.ops.blackwell_nvfp4.w4a8_gemm_1x128(
+        torch.ops.blackwell_turbo.quant_bf16_to_fp8_1x128(x_c, act_fp8, act_sc)
+        torch.ops.blackwell_turbo.w4a8_gemm_1x128(
             act_fp8, act_sc, w_fp4, w_sf, w_global_scale, partials, out, mxf8
         )
         return out

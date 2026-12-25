@@ -1,4 +1,4 @@
-"""CPU-only contract and safety guard tests for blackwell-nvfp4 Phase 7 fixes.
+"""CPU-only contract and safety guard tests for blackwell-turbo Phase 7 fixes.
 
 Covers:
   1. P0 #8: 128-row padded NVFP4 swizzled scale buffer capacity checks in
@@ -6,7 +6,7 @@ Covers:
   2. P1: Zero-host-sync, CUDA-graph-safe attention bounds guards in
      `csrc/bindings/nvfp4_attn_ops.cu` and `csrc/kernels/sm120_nvfp4_nope_attn.cuh`.
   3. P1: Per-(device, stream) GPU workspace isolation and CUDA-graph capture fallback
-     in `python/blackwell_nvfp4/workspace.py`, `python/blackwell_nvfp4/ops/nvfp4_attn.py`,
+     in `python/blackwell_turbo/workspace.py`, `python/blackwell_turbo/ops/nvfp4_attn.py`,
      and `sglang_overlays/python/muse_sm120_t4a.py`.
   4. P1: M=128 defaults and wheel/package installation in `scripts/serve.sh` and `Dockerfile`.
   5. P2: Zero em-dash hygiene across all guarded files.
@@ -291,7 +291,7 @@ def test_p0_t4a_linear_rejects_unpadded_w_sf_and_accepts_padded():
                     },
                     clear=False,
                 ):
-                    os.environ.pop("BLACKWELL_NVFP4_MAX_M", None)
+                    os.environ.pop("BLACKWELL_TURBO_MAX_M", None)
                     os.environ.pop("SM120_NVFP4_MAX_M", None)
                     os.environ.pop("MUSE_TURBO_T4A_MAX_M", None)
                     assert t4a._t4a_max_m() == 128
@@ -523,7 +523,7 @@ def test_p1_attention_binding_and_kernel_bounds_contract():
 def test_p1_workspace_stream_isolation_and_capture_contract():
     """Distinct CUDA streams get isolated scratch buffers; capture fallback honors default stream."""
     with _patched_torch_and_sglang(use_stub_torch=True) as stub_torch:
-        ws = _load_module_from_path("_test_bw_workspace", PYTHON_SRC / "blackwell_nvfp4" / "workspace.py")
+        ws = _load_module_from_path("_test_bw_workspace", PYTHON_SRC / "blackwell_turbo" / "workspace.py")
         try:
             state = {"stream": 0x1001, "default": 0x0, "capturing": False}
 
@@ -603,7 +603,7 @@ def test_p1_nvfp4_attn_workspace_stream_isolation():
     """Attention Split-KV workspaces are keyed by (device, stream) with safe capture fallback."""
     with _patched_torch_and_sglang(use_stub_torch=True) as stub_torch:
         attn = _load_module_from_path(
-            "_test_bw_nvfp4_attn", PYTHON_SRC / "blackwell_nvfp4" / "ops" / "nvfp4_attn.py"
+            "_test_bw_nvfp4_attn", PYTHON_SRC / "blackwell_turbo" / "ops" / "nvfp4_attn.py"
         )
         try:
             state = {"stream": 0x101, "default": 0x0, "capturing": False}
@@ -696,9 +696,9 @@ def test_p1_serve_sh_m128_defaults_and_wheel_handling():
 
     # Wheel installation and missing-package warning.
     assert "--wheel" in text
-    assert "BLACKWELL_NVFP4_WHEEL" in text
+    assert "BLACKWELL_TURBO_WHEEL" in text
     assert "pip install --no-deps --force-reinstall" in text
-    assert "WARNING: blackwell_nvfp4 package is NOT installed" in text
+    assert "WARNING: blackwell_turbo package is NOT installed" in text
 
     # --help exits 0 and documents --wheel.
     help_proc = subprocess.run(["bash", str(serve_sh), "--help"], capture_output=True, text=True)
@@ -707,7 +707,7 @@ def test_p1_serve_sh_m128_defaults_and_wheel_handling():
 
     # Nonexistent --wheel fails fast before invoking docker.
     bad_proc = subprocess.run(
-        ["bash", str(serve_sh), "--wheel", "/nonexistent/blackwell_nvfp4-0.2.0.whl"],
+        ["bash", str(serve_sh), "--wheel", "/nonexistent/blackwell_turbo-0.2.0.whl"],
         capture_output=True,
         text=True,
     )
@@ -717,11 +717,11 @@ def test_p1_serve_sh_m128_defaults_and_wheel_handling():
 
 def test_p1_dockerfile_m128_defaults_and_package_install():
     dockerfile = _read_repo_text(REPO_ROOT / "Dockerfile")
-    assert "COPY pyproject.toml CMakeLists.txt LICENSE README.md /opt/blackwell-nvfp4/" in dockerfile
-    assert "COPY cmake/ /opt/blackwell-nvfp4/cmake/" in dockerfile
-    assert "COPY python/ /opt/blackwell-nvfp4/python/" in dockerfile
+    assert "COPY pyproject.toml CMakeLists.txt LICENSE README.md /opt/blackwell-turbo/" in dockerfile
+    assert "COPY cmake/ /opt/blackwell-turbo/cmake/" in dockerfile
+    assert "COPY python/ /opt/blackwell-turbo/python/" in dockerfile
     assert "pip install --no-cache-dir --no-build-isolation --no-deps" in dockerfile
-    assert "blackwell_nvfp4.is_native_available()" in dockerfile
+    assert "blackwell_turbo.is_native_available()" in dockerfile
     assert "SM120_NVFP4_MAX_M=128" in dockerfile
     assert "SM120_NVFP4_WIDE_MAX_M=64" in dockerfile
     assert "MUSE_TURBO_T4A_MAX_M=128" in dockerfile
@@ -780,7 +780,7 @@ def test_p1_shape_aware_wide_n_cap_preserved_under_launcher_and_dockerfile_env()
     assert serve_env.get("MUSE_TURBO_T4A_MAX_M") == "128"
 
     with _patched_torch_and_sglang(use_stub_torch=True) as stub_torch:
-        # Provide minimal torch.nn.Module + blackwell_nvfp4 package stubs for linear_hooks import.
+        # Provide minimal torch.nn.Module + blackwell_turbo package stubs for linear_hooks import.
         stub_torch.nn = types.SimpleNamespace(Module=object)
         stub_torch.cuda.is_available = lambda: True
 
@@ -801,18 +801,18 @@ def test_p1_shape_aware_wide_n_cap_preserved_under_launcher_and_dockerfile_env()
         sgl_hook_reg.HookType = _HookType
         sgl_hook_reg.HookRegistry = _HookRegistry
 
-        bw_pkg = types.ModuleType("blackwell_nvfp4")
-        bw_pkg.__path__ = [str(PYTHON_SRC / "blackwell_nvfp4")]
-        bw_ops = types.ModuleType("blackwell_nvfp4.ops")
-        bw_ops.__path__ = [str(PYTHON_SRC / "blackwell_nvfp4" / "ops")]
-        bw_ops_w4a4 = types.ModuleType("blackwell_nvfp4.ops.w4a4")
-        bw_ops_w4a8 = types.ModuleType("blackwell_nvfp4.ops.w4a8")
-        bw_ops_w4a16 = types.ModuleType("blackwell_nvfp4.ops.w4a16")
-        bw_ws = types.ModuleType("blackwell_nvfp4.workspace")
-        bw_int = types.ModuleType("blackwell_nvfp4.integrations")
-        bw_int.__path__ = [str(PYTHON_SRC / "blackwell_nvfp4" / "integrations")]
-        bw_sgl = types.ModuleType("blackwell_nvfp4.integrations.sglang")
-        bw_sgl.__path__ = [str(PYTHON_SRC / "blackwell_nvfp4" / "integrations" / "sglang")]
+        bw_pkg = types.ModuleType("blackwell_turbo")
+        bw_pkg.__path__ = [str(PYTHON_SRC / "blackwell_turbo")]
+        bw_ops = types.ModuleType("blackwell_turbo.ops")
+        bw_ops.__path__ = [str(PYTHON_SRC / "blackwell_turbo" / "ops")]
+        bw_ops_w4a4 = types.ModuleType("blackwell_turbo.ops.w4a4")
+        bw_ops_w4a8 = types.ModuleType("blackwell_turbo.ops.w4a8")
+        bw_ops_w4a16 = types.ModuleType("blackwell_turbo.ops.w4a16")
+        bw_ws = types.ModuleType("blackwell_turbo.workspace")
+        bw_int = types.ModuleType("blackwell_turbo.integrations")
+        bw_int.__path__ = [str(PYTHON_SRC / "blackwell_turbo" / "integrations")]
+        bw_sgl = types.ModuleType("blackwell_turbo.integrations.sglang")
+        bw_sgl.__path__ = [str(PYTHON_SRC / "blackwell_turbo" / "integrations" / "sglang")]
 
         dispatch_calls: List[Tuple[int, int, int]] = []
 
@@ -834,22 +834,22 @@ def test_p1_shape_aware_wide_n_cap_preserved_under_launcher_and_dockerfile_env()
             "sglang.srt": sgl_srt,
             "sglang.srt.plugins": sgl_plugins,
             "sglang.srt.plugins.hook_registry": sgl_hook_reg,
-            "blackwell_nvfp4": bw_pkg,
-            "blackwell_nvfp4.ops": bw_ops,
-            "blackwell_nvfp4.ops.w4a4": bw_ops_w4a4,
-            "blackwell_nvfp4.ops.w4a8": bw_ops_w4a8,
-            "blackwell_nvfp4.ops.w4a16": bw_ops_w4a16,
-            "blackwell_nvfp4.workspace": bw_ws,
-            "blackwell_nvfp4.integrations": bw_int,
-            "blackwell_nvfp4.integrations.sglang": bw_sgl,
+            "blackwell_turbo": bw_pkg,
+            "blackwell_turbo.ops": bw_ops,
+            "blackwell_turbo.ops.w4a4": bw_ops_w4a4,
+            "blackwell_turbo.ops.w4a8": bw_ops_w4a8,
+            "blackwell_turbo.ops.w4a16": bw_ops_w4a16,
+            "blackwell_turbo.workspace": bw_ws,
+            "blackwell_turbo.integrations": bw_int,
+            "blackwell_turbo.integrations.sglang": bw_sgl,
         }
         saved_extra = {k: sys.modules[k] for k in extra_mods if k in sys.modules}
         sys.modules.update(extra_mods)
         try:
             t4a = _load_module_from_path("_test_muse_t4a_wide", OVERLAY_DIR / "muse_sm120_t4a.py")
             lhooks = _load_module_from_path(
-                "blackwell_nvfp4.integrations.sglang.linear_hooks",
-                PYTHON_SRC / "blackwell_nvfp4" / "integrations" / "sglang" / "linear_hooks.py",
+                "blackwell_turbo.integrations.sglang.linear_hooks",
+                PYTHON_SRC / "blackwell_turbo" / "integrations" / "sglang" / "linear_hooks.py",
             )
 
             def _make_linear_layer(n: int, k: int):
@@ -964,7 +964,7 @@ def test_p1_shape_aware_wide_n_cap_preserved_under_launcher_and_dockerfile_env()
                 assert lhooks._select_w4a4_linear_max_m(10240) == 128
         finally:
             sys.modules.pop("_test_muse_t4a_wide", None)
-            sys.modules.pop("blackwell_nvfp4.integrations.sglang.linear_hooks", None)
+            sys.modules.pop("blackwell_turbo.integrations.sglang.linear_hooks", None)
             for k in extra_mods:
                 if k in saved_extra:
                     sys.modules[k] = saved_extra[k]
@@ -988,9 +988,9 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
       - P2 #7: serve.sh muse-capacity uses GPU-specific 32 GB vs 96 GB defaults.
     """
     # Fail/skip cleanly before mutating sys.modules when repo sources are unmounted.
-    nvfp4_attn_path = _require_repo_file(PYTHON_SRC / "blackwell_nvfp4" / "ops" / "nvfp4_attn.py")
+    nvfp4_attn_path = _require_repo_file(PYTHON_SRC / "blackwell_turbo" / "ops" / "nvfp4_attn.py")
     attn_hooks_path = _require_repo_file(
-        PYTHON_SRC / "blackwell_nvfp4" / "integrations" / "sglang" / "attn_hooks.py"
+        PYTHON_SRC / "blackwell_turbo" / "integrations" / "sglang" / "attn_hooks.py"
     )
     trtllm_path = _require_repo_file(OVERLAY_DIR / "trtllm_mha_backend.py")
     spec_path = _require_repo_file(OVERLAY_DIR / "spec_info.py")
@@ -999,12 +999,12 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
     serve_sh_path = _require_repo_file(REPO_ROOT / "scripts" / "serve.sh")
 
     with _patched_torch_and_sglang(use_stub_torch=True) as stub_torch:
-        saved_nvfp4_mod = sys.modules.get("blackwell_nvfp4.ops.nvfp4_attn")
+        saved_nvfp4_mod = sys.modules.get("blackwell_turbo.ops.nvfp4_attn")
         saved_extra: Dict[str, Any] = {}
         extra_mods: Dict[str, Any] = {}
         try:
             nvfp4_attn_mod = _load_module_from_path(
-                "blackwell_nvfp4.ops.nvfp4_attn",
+                "blackwell_turbo.ops.nvfp4_attn",
                 nvfp4_attn_path,
             )
             registered: Dict[str, Any] = {}
@@ -1022,12 +1022,12 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
                 DECODER = "DECODER"
 
             extra_mods = {
-                "blackwell_nvfp4": types.ModuleType("blackwell_nvfp4"),
-                "blackwell_nvfp4.ops": types.ModuleType("blackwell_nvfp4.ops"),
-                "blackwell_nvfp4.ops.nvfp4_attn": nvfp4_attn_mod,
-                "blackwell_nvfp4.workspace": types.ModuleType("blackwell_nvfp4.workspace"),
-                "blackwell_nvfp4.integrations": types.ModuleType("blackwell_nvfp4.integrations"),
-                "blackwell_nvfp4.integrations.sglang": types.ModuleType("blackwell_nvfp4.integrations.sglang"),
+                "blackwell_turbo": types.ModuleType("blackwell_turbo"),
+                "blackwell_turbo.ops": types.ModuleType("blackwell_turbo.ops"),
+                "blackwell_turbo.ops.nvfp4_attn": nvfp4_attn_mod,
+                "blackwell_turbo.workspace": types.ModuleType("blackwell_turbo.workspace"),
+                "blackwell_turbo.integrations": types.ModuleType("blackwell_turbo.integrations"),
+                "blackwell_turbo.integrations.sglang": types.ModuleType("blackwell_turbo.integrations.sglang"),
                 "sglang.srt": types.ModuleType("sglang.srt"),
                 "sglang.srt.plugins": types.ModuleType("sglang.srt.plugins"),
                 "sglang.srt.plugins.hook_registry": types.ModuleType("sglang.srt.plugins.hook_registry"),
@@ -1038,7 +1038,7 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
                     "sglang.srt.layers.attention.trtllm_mha_backend"
                 ),
             }
-            extra_mods["blackwell_nvfp4.workspace"].is_sm120_device = lambda *a, **k: True
+            extra_mods["blackwell_turbo.workspace"].is_sm120_device = lambda *a, **k: True
             extra_mods["sglang.srt.plugins.hook_registry"].HookRegistry = _HookRegistry
             extra_mods["sglang.srt.plugins.hook_registry"].HookType = _HookType
             extra_mods["sglang.srt.layers.radix_attention"].AttentionType = _AttentionType
@@ -1078,7 +1078,7 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
             )
 
             ah = _load_module_from_path(
-                "blackwell_nvfp4.integrations.sglang.attn_hooks",
+                "blackwell_turbo.integrations.sglang.attn_hooks",
                 attn_hooks_path,
             )
             ah.register_attn_hooks()
@@ -1356,13 +1356,13 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
             _gc.collect()
             assert old_128_ref() is not None, "Old captured mask was freed after eager growth!"
         finally:
-            sys.modules.pop("blackwell_nvfp4.integrations.sglang.attn_hooks", None)
+            sys.modules.pop("blackwell_turbo.integrations.sglang.attn_hooks", None)
             if saved_nvfp4_mod is not None:
-                sys.modules["blackwell_nvfp4.ops.nvfp4_attn"] = saved_nvfp4_mod
+                sys.modules["blackwell_turbo.ops.nvfp4_attn"] = saved_nvfp4_mod
             else:
-                sys.modules.pop("blackwell_nvfp4.ops.nvfp4_attn", None)
+                sys.modules.pop("blackwell_turbo.ops.nvfp4_attn", None)
             for k in extra_mods:
-                if k == "blackwell_nvfp4.ops.nvfp4_attn":
+                if k == "blackwell_turbo.ops.nvfp4_attn":
                     continue
                 if k in saved_extra:
                     sys.modules[k] = saved_extra[k]
@@ -1585,13 +1585,13 @@ def test_attn_hooks_and_trtllm_dispatch_mask_contracts():
     "rel_path",
     [
         "sglang_overlays/python/muse_sm120_t4a.py",
-        "python/blackwell_nvfp4/integrations/sglang/linear_hooks.py",
-        "python/blackwell_nvfp4/integrations/sglang/attn_hooks.py",
+        "python/blackwell_turbo/integrations/sglang/linear_hooks.py",
+        "python/blackwell_turbo/integrations/sglang/attn_hooks.py",
         "csrc/sm120_nvfp4_swapab.cuh",
         "csrc/bindings/nvfp4_attn_ops.cu",
         "csrc/kernels/sm120_nvfp4_nope_attn.cuh",
-        "python/blackwell_nvfp4/workspace.py",
-        "python/blackwell_nvfp4/ops/nvfp4_attn.py",
+        "python/blackwell_turbo/workspace.py",
+        "python/blackwell_turbo/ops/nvfp4_attn.py",
         "scripts/serve.sh",
         "Dockerfile",
         "sglang_overlays/python/trtllm_mha_backend.py",

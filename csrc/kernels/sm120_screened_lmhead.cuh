@@ -32,7 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace screened_lmhead {
 
 constexpr uint32_t kNumBlocks = 8u;
@@ -93,7 +93,7 @@ __device__ __forceinline__ float2 decode_e4m3x2_to_f32x2(uint16_t sf2) {
 }
 
 __device__ __forceinline__ float2 decode_e2m1x2_to_f32x2(uint8_t byte_val) {
-#if !defined(BLACKWELL_NVFP4_W4A16_NO_PTX91) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (!defined(CUDART_VERSION) || (CUDART_VERSION >= 13010))
+#if !defined(BLACKWELL_TURBO_W4A16_NO_PTX91) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (!defined(CUDART_VERSION) || (CUDART_VERSION >= 13010))
   uint32_t bf2_raw;
   const uint16_t b16 = static_cast<uint16_t>(byte_val);
   asm("{\n"
@@ -1867,4 +1867,4 @@ inline void init_carveouts() {
 }
 
 }  // namespace screened_lmhead
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

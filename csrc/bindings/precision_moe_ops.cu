@@ -5,7 +5,7 @@
 //   - 100% Lossless Cross-Layer TMA Expert L2 Prefetch
 //   - Certified Exact Two-Stage Screened lm_head (EC-Screen + CSV-Decode)
 //
-// Self-registers via TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) so no edits to
+// Self-registers via TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) so no edits to
 // register_ops.cpp are required.
 
 #include "../kernels/sm120_fp8_swapab.cuh"
@@ -23,7 +23,7 @@
 #include <torch/library.h>
 #include <utility>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 void init_precision_moe_carveouts() {
   fp8::init_carveouts();
@@ -1225,9 +1225,9 @@ void csv_decode_lmhead_cuda(
 }
 
 }  // namespace
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def("init_precision_moe_carveouts() -> ()");
 
   // Group F: Native FP8 E4M3 Swap-AB + Split-K + Fused Norm / SwiGLU.
@@ -1311,24 +1311,24 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "Tensor(g!) out_token, Tensor(h!) out_logit, Tensor(i!)? num_active_clusters) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CompositeImplicitAutograd, m) {
-  m.impl("init_precision_moe_carveouts", &blackwell_nvfp4::init_precision_moe_carveouts);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CompositeImplicitAutograd, m) {
+  m.impl("init_precision_moe_carveouts", &blackwell_turbo::init_precision_moe_carveouts);
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m) {
-  m.impl("fp8_rmsnorm_quant", &blackwell_nvfp4::fp8_rmsnorm_quant_cuda);
-  m.impl("fp8_swapab_gemm", &blackwell_nvfp4::fp8_swapab_gemm_cuda);
-  m.impl("fp8_fused_gate_up_swiglu_quant", &blackwell_nvfp4::fp8_fused_gate_up_swiglu_quant_cuda);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m) {
+  m.impl("fp8_rmsnorm_quant", &blackwell_turbo::fp8_rmsnorm_quant_cuda);
+  m.impl("fp8_swapab_gemm", &blackwell_turbo::fp8_swapab_gemm_cuda);
+  m.impl("fp8_fused_gate_up_swiglu_quant", &blackwell_turbo::fp8_fused_gate_up_swiglu_quant_cuda);
 
-  m.impl("int8_rmsnorm_smooth_quant", &blackwell_nvfp4::int8_rmsnorm_smooth_quant_cuda);
-  m.impl("int8_swapab_gemm", &blackwell_nvfp4::int8_swapab_gemm_cuda);
-  m.impl("int8_fused_gate_up_swiglu", &blackwell_nvfp4::int8_fused_gate_up_swiglu_cuda);
-  m.impl("int8_per_token_quant", &blackwell_nvfp4::int8_per_token_quant_cuda);
+  m.impl("int8_rmsnorm_smooth_quant", &blackwell_turbo::int8_rmsnorm_smooth_quant_cuda);
+  m.impl("int8_swapab_gemm", &blackwell_turbo::int8_swapab_gemm_cuda);
+  m.impl("int8_fused_gate_up_swiglu", &blackwell_turbo::int8_fused_gate_up_swiglu_cuda);
+  m.impl("int8_per_token_quant", &blackwell_turbo::int8_per_token_quant_cuda);
 
-  m.impl("moe_router_topk_shared_permute_quant", &blackwell_nvfp4::moe_router_topk_shared_permute_quant_cuda);
-  m.impl("moe_finalize_shared_res_norm", &blackwell_nvfp4::moe_finalize_shared_res_norm_cuda);
-  m.impl("moe_prefetch_experts_l2", &blackwell_nvfp4::moe_prefetch_experts_l2_cuda);
+  m.impl("moe_router_topk_shared_permute_quant", &blackwell_turbo::moe_router_topk_shared_permute_quant_cuda);
+  m.impl("moe_finalize_shared_res_norm", &blackwell_turbo::moe_finalize_shared_res_norm_cuda);
+  m.impl("moe_prefetch_experts_l2", &blackwell_turbo::moe_prefetch_experts_l2_cuda);
 
-  m.impl("ec_screen_lmhead", &blackwell_nvfp4::ec_screen_lmhead_cuda);
-  m.impl("csv_decode_lmhead", &blackwell_nvfp4::csv_decode_lmhead_cuda);
+  m.impl("ec_screen_lmhead", &blackwell_turbo::ec_screen_lmhead_cuda);
+  m.impl("csv_decode_lmhead", &blackwell_turbo::csv_decode_lmhead_cuda);
 }

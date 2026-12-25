@@ -9,7 +9,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/library.h>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 
 void init_w4a16_carveouts() {
   w4a16::init_carveouts();
@@ -388,9 +388,9 @@ void w4a16_gemm_postnorm_res_rmsnorm_fp4_quant_cuda(
 }
 
 }  // namespace
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo
 
-TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
+TORCH_LIBRARY_FRAGMENT(blackwell_turbo, m) {
   m.def(
       "w4a16_rmsnorm_gemm(Tensor x, Tensor norm_w, float eps, Tensor(a!) norm_buf, "
       "Tensor w_fp4, Tensor w_sf, Tensor w_global_scale, Tensor(b!) partials, "
@@ -410,13 +410,13 @@ TORCH_LIBRARY_FRAGMENT(blackwell_nvfp4, m) {
       "Tensor(c!) out_fp4, Tensor(d!) out_sf) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(blackwell_nvfp4, CUDA, m) {
-  m.impl("w4a16_gemm", &blackwell_nvfp4::w4a16_gemm_cuda);
-  m.impl("w4a16_rmsnorm_gemm", &blackwell_nvfp4::w4a16_rmsnorm_gemm_cuda);
-  m.impl("w4a16_gemm_postnorm_res", &blackwell_nvfp4::w4a16_gemm_postnorm_res_cuda);
-  m.impl("w4a16_gemm_rmsnorm", &blackwell_nvfp4::w4a16_gemm_rmsnorm_cuda);
-  m.impl("w4a16_gate_up_swiglu", &blackwell_nvfp4::w4a16_gate_up_swiglu_cuda);
+TORCH_LIBRARY_IMPL(blackwell_turbo, CUDA, m) {
+  m.impl("w4a16_gemm", &blackwell_turbo::w4a16_gemm_cuda);
+  m.impl("w4a16_rmsnorm_gemm", &blackwell_turbo::w4a16_rmsnorm_gemm_cuda);
+  m.impl("w4a16_gemm_postnorm_res", &blackwell_turbo::w4a16_gemm_postnorm_res_cuda);
+  m.impl("w4a16_gemm_rmsnorm", &blackwell_turbo::w4a16_gemm_rmsnorm_cuda);
+  m.impl("w4a16_gate_up_swiglu", &blackwell_turbo::w4a16_gate_up_swiglu_cuda);
   m.impl(
       "w4a16_gemm_postnorm_res_rmsnorm_fp4_quant",
-      &blackwell_nvfp4::w4a16_gemm_postnorm_res_rmsnorm_fp4_quant_cuda);
+      &blackwell_turbo::w4a16_gemm_postnorm_res_rmsnorm_fp4_quant_cuda);
 }

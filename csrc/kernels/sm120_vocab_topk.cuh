@@ -22,7 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace vocab_topk {
 
 struct alignas(32) u32x8_t {
@@ -425,4 +425,4 @@ inline cudaError_t launch_logit_softcap_topk64(
 }
 
 }  // namespace vocab_topk
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

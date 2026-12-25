@@ -113,21 +113,21 @@ _PRIMS_TS_TARGET_MULTI_KV_HEAD_MIN_HEADS = 4
 
 
 def _load_sm120_nvfp4_nope_attn():
-    """Load blackwell_nvfp4 SM120a PTX 9.1 NVFP4 NoPE Split-KV attention helper."""
+    """Load blackwell_turbo SM120a PTX 9.1 NVFP4 NoPE Split-KV attention helper."""
     try:
-        from blackwell_nvfp4.ops import nvfp4_attn as mod
+        from blackwell_turbo.ops import nvfp4_attn as mod
 
         return mod
     except Exception:
         pass
     candidates = []
-    env_py = os.environ.get("BLACKWELL_NVFP4_PYTHON_DIR")
+    env_py = os.environ.get("BLACKWELL_TURBO_PYTHON_DIR")
     if env_py:
-        candidates.append(os.path.join(env_py, "blackwell_nvfp4", "ops", "nvfp4_attn.py"))
+        candidates.append(os.path.join(env_py, "blackwell_turbo", "ops", "nvfp4_attn.py"))
     candidates.extend(
         [
-            "/opt/blackwell-nvfp4/python/blackwell_nvfp4/ops/nvfp4_attn.py",
-            "/work/python/blackwell_nvfp4/ops/nvfp4_attn.py",
+            "/opt/blackwell-turbo/python/blackwell_turbo/ops/nvfp4_attn.py",
+            "/work/python/blackwell_turbo/ops/nvfp4_attn.py",
         ]
     )
     for path in candidates:
@@ -570,8 +570,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             os.environ.get("MUSE_TURBO_SM120_NVFP4_ATTN_FP8_TC", "0") == "1"
         )
         _nvfp4_qk_raw = os.environ.get(
-            "BLACKWELL_NVFP4_USE_NVFP4_QK",
-            os.environ.get("BLACKWELL_NVFP4_NVFP4_QK"),
+            "BLACKWELL_TURBO_USE_NVFP4_QK",
+            os.environ.get("BLACKWELL_TURBO_NVFP4_QK"),
         )
         if _nvfp4_qk_raw is None or _nvfp4_qk_raw.strip() == "":
             self._sm120_nvfp4_attn_nvfp4_qk_override: Optional[bool] = None
@@ -585,42 +585,42 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             os.environ.get("MUSE_TURBO_SM120_BF16_SWA_ATTN", "1") != "0"
         )
         self._sm120_sparse_kv_enabled = (
-            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV", "0") == "1"
+            os.environ.get("BLACKWELL_TURBO_SPARSE_KV", "0") == "1"
         )
         self._sm120_sparse_kv_budget_pages = int(
-            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_BUDGET_PAGES", "128")
+            os.environ.get("BLACKWELL_TURBO_SPARSE_KV_BUDGET_PAGES", "128")
         )
         self._sm120_sparse_kv_dense_first_layers = int(
-            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_DENSE_FIRST_LAYERS", "2")
+            os.environ.get("BLACKWELL_TURBO_SPARSE_KV_DENSE_FIRST_LAYERS", "2")
         )
         self._sm120_sparse_kv_sink_pages = int(
-            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_SINK_PAGES", "2")
+            os.environ.get("BLACKWELL_TURBO_SPARSE_KV_SINK_PAGES", "2")
         )
         self._sm120_sparse_kv_recent_pages = int(
-            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_RECENT_PAGES", "16")
+            os.environ.get("BLACKWELL_TURBO_SPARSE_KV_RECENT_PAGES", "16")
         )
         self._sm120_sparse_kv_mass_threshold = float(
-            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_MASS_THRESHOLD", "0.98")
+            os.environ.get("BLACKWELL_TURBO_SPARSE_KV_MASS_THRESHOLD", "0.98")
         )
         self._sm120_sparse_kv_sub_page_size = int(
-            os.environ.get("BLACKWELL_NVFP4_SPARSE_KV_SUB_PAGE_SIZE", str(self.page_size))
+            os.environ.get("BLACKWELL_TURBO_SPARSE_KV_SUB_PAGE_SIZE", str(self.page_size))
         )
         self._sm120_fp8_prefill_enabled = (
-            os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL", "1").strip().lower()
+            os.environ.get("BLACKWELL_TURBO_FP8_PREFILL", "1").strip().lower()
             not in ("0", "false", "no", "off")
         )
         self._sm120_fp8_prefill_min_len = int(
-            os.environ.get("BLACKWELL_NVFP4_FP8_PREFILL_MIN_LEN", "512")
+            os.environ.get("BLACKWELL_TURBO_FP8_PREFILL_MIN_LEN", "512")
         )
         self._sm120_cascade_enabled = (
-            os.environ.get("BLACKWELL_NVFP4_CASCADE_ATTN", "1").strip().lower()
+            os.environ.get("BLACKWELL_TURBO_CASCADE_ATTN", "1").strip().lower()
             not in ("0", "false", "no", "off")
         )
         self._sm120_cascade_min_bs = int(
-            os.environ.get("BLACKWELL_NVFP4_CASCADE_MIN_BS", "4")
+            os.environ.get("BLACKWELL_TURBO_CASCADE_MIN_BS", "4")
         )
         self._sm120_cascade_min_shared_pages = int(
-            os.environ.get("BLACKWELL_NVFP4_CASCADE_MIN_SHARED_PAGES", "4")
+            os.environ.get("BLACKWELL_TURBO_CASCADE_MIN_SHARED_PAGES", "4")
         )
         self._sm120_cascade_hits = 0
         self._sm120_cascade_logged_hit = False

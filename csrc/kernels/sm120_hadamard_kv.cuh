@@ -20,7 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace blackwell_nvfp4 {
+namespace blackwell_turbo {
 namespace hadamard_kv {
 
 using nvfp4_attn::cvt_fp4x2_u32;
@@ -796,4 +796,4 @@ inline cudaError_t launch_hadamard_kv2v_decode_attn(
 }
 
 }  // namespace hadamard_kv
-}  // namespace blackwell_nvfp4
+}  // namespace blackwell_turbo

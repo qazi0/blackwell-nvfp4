@@ -1,0 +1,189 @@
+"""vLLM `vllm.general_plugins` entry point for `blackwell-turbo`.
+
+Discovered automatically across all vLLM worker processes via
+`[project.entry-points."vllm.general_plugins"]`. Idempotent across repeated
+calls as required by `vllm/plugins/__init__.py`.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+
+
+def _get_vllm_logger(name: str):
+    try:
+        from vllm.logger import init_logger
+
+        return init_logger(name)
+    except Exception:
+        return logging.getLogger(name)
+
+
+logger = _get_vllm_logger("vllm.plugins.blackwell_turbo")
+
+_REGISTERED = False
+_MLP_FUSION_REGISTERED = False
+
+
+def _env_flag(name: str, default: str = "1") -> bool:
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _mark_frontend_neutral() -> None:
+    """Declare blackwell-turbo frontend-neutral so vLLM keeps the vllm-rs Rust frontend."""
+    try:
+        import vllm.entrypoints.launchers.frontend_selection as fs
+
+        neutral = getattr(fs, "_FRONTEND_NEUTRAL_GENERAL_PLUGINS", None)
+        if isinstance(neutral, frozenset):
+            entry = ("blackwell-turbo", "blackwell_turbo")
+            if entry not in neutral:
+                fs._FRONTEND_NEUTRAL_GENERAL_PLUGINS = neutral | frozenset({entry})
+    except Exception:
+        pass
+
+
+def _build_inductor_mlp_fusion_pass(config):
+    """Wrap `BlackwellTurboMlpFusionPass` in a vLLM V1 `VllmInductorPass`-compatible adapter."""
+    from .mlp_fusion_pass import BlackwellTurboMlpFusionPass
+
+    inner = BlackwellTurboMlpFusionPass()
+
+    try:
+        from vllm.compilation.passes.vllm_inductor_pass import VllmInductorPass
+    except Exception:
+        VllmInductorPass = None  # type: ignore[assignment]
+
+    if VllmInductorPass is not None:
+        class _BlackwellVllmInductorMlpFusionPass(VllmInductorPass):  # type: ignore[misc,valid-type]
+            def __init__(self, vllm_config):
+                super().__init__(vllm_config)
+                self._inner = inner
+
+            def __call__(self, graph):
+                self._inner(graph)
+
+            def is_applicable_for_range(self, compile_range) -> bool:
+                return True
+
+            @classmethod
+            def uuid(cls) -> str:
+                return "blackwell_turbo.mlp_fusion_pass.v0_3"
+
+        try:
+            return _BlackwellVllmInductorMlpFusionPass(config)
+        except Exception:
+            pass
+
+    class _FallbackVllmInductorMlpFusionPass:
+        def __init__(self, vllm_config):
+            self.vllm_config = vllm_config
+            self.pass_name = "blackwell_turbo_mlp_fusion"
+            self.dump_size = None
+            self._inner = inner
+
+        def __call__(self, graph):
+            self._inner(graph)
+
+        def is_applicable_for_range(self, compile_range) -> bool:
+            return True
+
+        @classmethod
+        def uuid(cls) -> str:
+            return "blackwell_turbo.mlp_fusion_pass.v0_3"
+
+    return _FallbackVllmInductorMlpFusionPass(config)
+
+
+def register_vllm_mlp_fusion_pass() -> bool:
+    """Attach `BlackwellTurboMlpFusionPass` to vLLM's `PostGradPassManager` (fail-open)."""
+    global _MLP_FUSION_REGISTERED
+    if _MLP_FUSION_REGISTERED:
+        return True
+    if not (_env_flag("BLACKWELL_TURBO_VLLM_MLP_FUSION", "1") and _env_flag("BLACKWELL_TURBO_MLP", "1")):
+        return False
+    try:
+        from vllm.compilation import pass_manager as pm_mod
+    except Exception as exc:
+        logger.debug("[blackwell-turbo] vLLM compilation pass_manager unavailable: %s", exc)
+        return False
+
+    pm_cls = getattr(pm_mod, "PostGradPassManager", None)
+    orig_configure = getattr(pm_cls, "configure", None) if pm_cls is not None else None
+    if pm_cls is None or orig_configure is None:
+        logger.debug("[blackwell-turbo] PostGradPassManager.configure not found; skipping FX pass hook.")
+        return False
+    if getattr(orig_configure, "_bw_mlp_fusion_wrapped", False):
+        _MLP_FUSION_REGISTERED = True
+        return True
+
+    def _wrapped_configure(self, config, *args, **kwargs):
+        res = orig_configure(self, config, *args, **kwargs)
+        try:
+            passes = getattr(self, "passes", None)
+            if isinstance(passes, list):
+                already = any(
+                    getattr(p, "uuid", lambda: "")() == "blackwell_turbo.mlp_fusion_pass.v0_3"
+                    for p in passes
+                )
+                if not already:
+                    passes.append(_build_inductor_mlp_fusion_pass(config))
+        except Exception as exc:
+            logger.debug("[blackwell-turbo] Skipped attaching BlackwellTurboMlpFusionPass: %s", exc)
+        return res
+
+    _wrapped_configure._bw_mlp_fusion_wrapped = True  # type: ignore[attr-defined]
+    pm_cls.configure = _wrapped_configure
+    _MLP_FUSION_REGISTERED = True
+    logger.info("[blackwell-turbo] Hooked vLLM PostGradPassManager for BlackwellTurboMlpFusionPass.")
+    return True
+
+
+def register() -> None:
+    """Register blackwell-turbo quantization config, kernels, FX fusion, and speculators in vLLM."""
+    global _REGISTERED
+    if _REGISTERED:
+        return
+
+    # blackwell-turbo only hooks CUDA linear kernels and never registers HTTP routes.
+    _mark_frontend_neutral()
+
+    if not _env_flag("BLACKWELL_TURBO_ENABLE", "1"):
+        logger.info("[blackwell-turbo] vLLM plugin disabled via BLACKWELL_TURBO_ENABLE=0.")
+        return
+
+    import blackwell_turbo
+
+    if not blackwell_turbo.has_cuda_kernels():
+        logger.debug("[blackwell-turbo] Native SM120a CUDA kernels unavailable; skipping vLLM hooks.")
+        return
+
+    # Defer SM120 capability checks to kernel.is_supported() so load_general_plugins()
+    # in the parent vLLM process never initializes CUDA before worker fork/spawn.
+    from .quant_config import register_blackwell_quant_config
+    from .linear_kernel import register_sm120_linear_kernels
+    from .suffix_proposer import register_vllm_suffix_proposer
+    from .mtp_hybrid_proposer import register_vllm_mtp_hybrid_proposer
+
+    register_blackwell_quant_config()
+    if _env_flag("BLACKWELL_TURBO_VLLM_AUTO_KERNEL", "1"):
+        register_sm120_linear_kernels()
+    if _env_flag("BLACKWELL_TURBO_VLLM_MLP_FUSION", "1") and _env_flag("BLACKWELL_TURBO_MLP", "1"):
+        try:
+            register_vllm_mlp_fusion_pass()
+        except Exception as exc:
+            logger.debug("[blackwell-turbo] vLLM MLP fusion pass registration skipped: %s", exc)
+    if _env_flag("BLACKWELL_TURBO_VLLM_SUFFIX", "1"):
+        try:
+            register_vllm_suffix_proposer()
+        except Exception as exc:
+            logger.debug("[blackwell-turbo] vLLM suffix proposer registration skipped: %s", exc)
+    if _env_flag("BLACKWELL_TURBO_VLLM_MTP_HYBRID", "1"):
+        try:
+            register_vllm_mtp_hybrid_proposer()
+        except Exception as exc:
+            logger.debug("[blackwell-turbo] vLLM MTP hybrid registration skipped: %s", exc)
+
+    _REGISTERED = True
+    logger.info("[blackwell-turbo] Registered vLLM SM120a general plugin.")

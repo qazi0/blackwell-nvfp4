@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install blackwell-nvfp4 SM120a CUDA/PTX kernels and SGLang overlays into an SGLang tree.
+# Install blackwell-turbo SM120a CUDA/PTX kernels and SGLang overlays into an SGLang tree.
 set -euo pipefail
 
 REPO_ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -37,4 +37,4 @@ install -Dm644 "${REPO_ROOT}/sglang_overlays/python/swa_memory_pool.py"        "
 install -Dm644 "${REPO_ROOT}/sglang_overlays/python/flashinfer_backend.py"     "${SGL_PY}/srt/layers/attention/flashinfer_backend.py"
 install -Dm644 "${REPO_ROOT}/sglang_overlays/python/trtllm_mha_backend.py"     "${SGL_PY}/srt/layers/attention/trtllm_mha_backend.py"
 
-echo "[blackwell-nvfp4] Installed 4 SM120a PTX headers and 21 SGLang overlay files into ${SGL_PY}."
+echo "[blackwell-turbo] Installed 4 SM120a PTX headers and 21 SGLang overlay files into ${SGL_PY}."

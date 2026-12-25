@@ -322,7 +322,7 @@ class MuseGlimmerAttention(nn.Module):
                 [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
             )
         elif prequant_qkvg is not None and self.fuse_qkv_gate:
-            from blackwell_nvfp4.ops.cublaslt_nvfp4 import cublaslt_nvfp4_gemm
+            from blackwell_turbo.ops.cublaslt_nvfp4 import cublaslt_nvfp4_gemm
 
             act_fp4, act_sf, alpha = prequant_qkvg
             qkvg_proj = self.qkv_gate_proj
@@ -396,25 +396,25 @@ _FUSED_PREFILL_NORM_FP4_SUPPORTED: Optional[bool] = None
 
 
 def _muse_attn_bridge_max_m() -> int:
-    if os.environ.get("BLACKWELL_NVFP4_ATTN_BRIDGE", "1") != "1":
+    if os.environ.get("BLACKWELL_TURBO_ATTN_BRIDGE", "1") != "1":
         return 0
-    return max(0, min(64, int(os.environ.get("BLACKWELL_NVFP4_ATTN_BRIDGE_MAX_M", "64"))))
+    return max(0, min(64, int(os.environ.get("BLACKWELL_TURBO_ATTN_BRIDGE_MAX_M", "64"))))
 
 
 def _muse_cublaslt_prefill_enabled() -> bool:
-    return os.environ.get("BLACKWELL_NVFP4_CUBLASLT_PREFILL", "1") == "1"
+    return os.environ.get("BLACKWELL_TURBO_CUBLASLT_PREFILL", "1") == "1"
 
 
 def _muse_fused_prefill_norm_enabled() -> bool:
-    return os.environ.get("BLACKWELL_NVFP4_FUSED_PREFILL_NORM", "1") != "0"
+    return os.environ.get("BLACKWELL_TURBO_FUSED_PREFILL_NORM", "1") != "0"
 
 
 def _muse_interlayer_norm_fusion_enabled() -> bool:
-    return os.environ.get("BLACKWELL_NVFP4_INTERLAYER_NORM_FUSION", "1") != "0"
+    return os.environ.get("BLACKWELL_TURBO_INTERLAYER_NORM_FUSION", "1") != "0"
 
 
 def _muse_screened_lmhead_mode() -> str:
-    raw = os.environ.get("BLACKWELL_NVFP4_SCREENED_LMHEAD", "0").strip().lower()
+    raw = os.environ.get("BLACKWELL_TURBO_SCREENED_LMHEAD", "0").strip().lower()
     if raw in ("0", "false", "no", "off", ""):
         return "off"
     if raw in ("1", "true", "yes", "on", "auto"):
@@ -656,7 +656,7 @@ def _can_run_muse_prefill_fused_sigmoid_o_proj(
         and (int(w_fp4.shape[0]) % 16) == 0
     ):
         return False
-    op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    op_ns = getattr(torch.ops, "blackwell_turbo", None)
     if op_ns is None or not (
         hasattr(op_ns, "fused_sigmoid_mul_dyn_fp4_quant")
         and hasattr(op_ns, "cublaslt_nvfp4_gemm")
@@ -673,7 +673,7 @@ def _run_muse_prefill_fused_sigmoid_o_proj(
     gate: torch.Tensor,
 ) -> torch.Tensor:
     """Run fused strided sigmoid_mul + dynamic FP4 quant + cuBLASLt NVFP4 o_proj."""
-    from blackwell_nvfp4.ops.cublaslt_nvfp4 import (
+    from blackwell_turbo.ops.cublaslt_nvfp4 import (
         cublaslt_nvfp4_gemm,
         cublaslt_nvfp4_warmup,
     )
@@ -686,7 +686,7 @@ def _run_muse_prefill_fused_sigmoid_o_proj(
     attn_c = attn_out if attn_out.is_contiguous() else attn_out.contiguous()
     m, k = int(attn_c.shape[0]), int(attn_c.shape[1])
     o_fp4, o_sf, o_alpha = _get_muse_prefill_dyn_fp4_scratch(attn_c.device, m, k)
-    torch.ops.blackwell_nvfp4.fused_sigmoid_mul_dyn_fp4_quant(
+    torch.ops.blackwell_turbo.fused_sigmoid_mul_dyn_fp4_quant(
         attn_c, gate, o_proj._t4b_wgs, o_fp4, o_sf, o_alpha
     )
     return cublaslt_nvfp4_gemm(
@@ -711,7 +711,7 @@ def _prewarm_muse_cublaslt_prefill(
     if h < 64 or (h % 64) != 0 or i_dim < 64 or (i_dim % 64) != 0:
         return
     try:
-        from blackwell_nvfp4.ops import cublaslt_nvfp4 as _cublaslt_mod
+        from blackwell_turbo.ops import cublaslt_nvfp4 as _cublaslt_mod
     except Exception:
         return
 
@@ -731,9 +731,9 @@ def _prewarm_muse_cublaslt_prefill(
         )
         _get_muse_prefill_ffn_scratch(device, 512, h, i_dim, need_res_buf=True)
         _get_muse_prefill_dyn_fp4_scratch(device, 512, h, alpha_only=True)
-        want_prealloc_bf16 = os.environ.get("BLACKWELL_NVFP4_PREALLOC_PREFILL_BF16", "0") == "1"
+        want_prealloc_bf16 = os.environ.get("BLACKWELL_TURBO_PREALLOC_PREFILL_BF16", "0") == "1"
         if want_prealloc_bf16:
-            raw_sub_env = os.environ.get("BLACKWELL_NVFP4_PREFILL_FFN_SUBCHUNK_M", "16384")
+            raw_sub_env = os.environ.get("BLACKWELL_TURBO_PREFILL_FFN_SUBCHUNK_M", "16384")
             eager_m = min(16384, max(1024, (int(raw_sub_env) // 128) * 128))
             eager_m_pad = ((eager_m + 127) // 128) * 128
             h_sf_c = (((h // 16) + 3) // 4) * 4
@@ -823,7 +823,7 @@ def _can_run_muse_attn_bridge(
         return False
     if h > 8192 or (h % 256) != 0 or (k_o % 128) != 0:
         return False
-    op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    op_ns = getattr(torch.ops, "blackwell_turbo", None)
     if op_ns is None or not (
         hasattr(op_ns, "w4a16_gemm_postnorm_res_rmsnorm_fp4_quant")
         and hasattr(op_ns, "w4a4_mlp_postnorm_from_fp4_fused_c")
@@ -879,12 +879,12 @@ def _run_muse_attn_bridge(
     layer: "MuseGlimmerDecoderLayer", attn_out: torch.Tensor, residual: torch.Tensor
 ) -> torch.Tensor:
     """Run fused Attention-Bridge: W4A16 o_proj + PostAttnNorm + Res + FFN PreNorm + FP4 -> W4A4 FFN."""
-    from blackwell_nvfp4.ops.w4a4 import (
+    from blackwell_turbo.ops.w4a4 import (
         w4a4_mlp_postnorm_from_fp4_fused_c,
         w4a4_warmup_cpp_scratch,
     )
-    from blackwell_nvfp4.ops.w4a16 import w4a16_linear_postnorm_res_rmsnorm_fp4_quant
-    from blackwell_nvfp4.workspace import get_t4c_partials
+    from blackwell_turbo.ops.w4a16 import w4a16_linear_postnorm_res_rmsnorm_fp4_quant
+    from blackwell_turbo.workspace import get_t4c_partials
 
     stream_key = (_muse_dev_index(residual.device), _muse_stream_ptr(residual.device))
     if stream_key not in _MUSE_ATTN_BRIDGE_WARMED_DEVICES:
@@ -953,7 +953,7 @@ def _can_run_muse_cublaslt_prefill_ffn(
     m, h = int(hidden_states.shape[0]), int(hidden_states.shape[1])
     if m <= 128 or h < 64 or (h % 64) != 0:
         return False
-    op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    op_ns = getattr(torch.ops, "blackwell_turbo", None)
     if op_ns is None or not (
         hasattr(op_ns, "bf16_to_fp4_quant")
         and hasattr(op_ns, "cublaslt_nvfp4_gemm")
@@ -994,7 +994,7 @@ def _can_use_fused_postnorm_add_rmsnorm_fp4_quant(
     h = int(x.shape[1])
     if h > 8192 or (h % 64) != 0 or residual.shape != x.shape:
         return False
-    op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    op_ns = getattr(torch.ops, "blackwell_turbo", None)
     if op_ns is None or not hasattr(op_ns, "fused_postnorm_add_rmsnorm_fp4_quant"):
         return False
     return _is_valid_bf16_norm_w(layer.post_attn_norm, h) and _is_valid_bf16_norm_w(
@@ -1016,7 +1016,7 @@ def _can_run_muse_prefill_next_qkvg_fusion(
         return False
     if _muse_is_capturing() and _muse_dev_index(down_out.device) not in _MUSE_CUBLASLT_WARMED_DEVICES:
         return False
-    op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    op_ns = getattr(torch.ops, "blackwell_turbo", None)
     if op_ns is None or not (
         (
             hasattr(op_ns, "fused_postnorm_add_rmsnorm_fp4_quant")
@@ -1077,7 +1077,7 @@ def _run_muse_cublaslt_prefill_ffn(
     qkv_gate_proj.
     """
     global _FUSED_PREFILL_NORM_FP4_SUPPORTED
-    from blackwell_nvfp4.ops.cublaslt_nvfp4 import (
+    from blackwell_turbo.ops.cublaslt_nvfp4 import (
         cublaslt_nvfp4_gemm,
         cublaslt_nvfp4_warmup,
         swiglu_to_nvfp4_swizzled,
@@ -1095,7 +1095,7 @@ def _run_muse_cublaslt_prefill_ffn(
     m, h = int(x_c.shape[0]), int(x_c.shape[1])
     i_dim = int(dn.weight.shape[1]) * 2
 
-    op_ns = torch.ops.blackwell_nvfp4
+    op_ns = torch.ops.blackwell_turbo
     pre_norm_mod = layer.post_attention_layernorm
     pre_norm_w = getattr(pre_norm_mod, "weight", None)
     post_attn_mod = layer.post_attn_norm
@@ -1145,7 +1145,7 @@ def _run_muse_cublaslt_prefill_ffn(
         with identical FP8 mantissa precision to dynamic AMAX while eliminating the extra
         385 MB write+read of next_norm and 2 kernel launches per layer.
         """
-        if nxt_layer is None or os.environ.get("BLACKWELL_NVFP4_PREFILL_STATIC_QKV_SCALE", "1") == "0":
+        if nxt_layer is None or os.environ.get("BLACKWELL_TURBO_PREFILL_STATIC_QKV_SCALE", "1") == "0":
             return None
         if not hasattr(op_ns, "fused_postnorm_add_rmsnorm_fp4_quant"):
             return None
@@ -1249,7 +1249,7 @@ def _run_muse_cublaslt_prefill_ffn(
     # Sub-chunk FFN along M for long single-pass prefills (e.g. M=28791..32768) so peak
     # transient gate_up VRAM stays bounded (~1.22 GiB at 16384 vs ~2.5 GiB at 32K) while
     # keeping QKV/Attention/O_proj 100% single-pass and reusing pre-allocated eager scratch.
-    sub_env = os.environ.get("BLACKWELL_NVFP4_PREFILL_FFN_SUBCHUNK_M", "")
+    sub_env = os.environ.get("BLACKWELL_TURBO_PREFILL_FFN_SUBCHUNK_M", "")
     if sub_env != "":
         raw_sub = int(sub_env)
     else:
@@ -1655,7 +1655,7 @@ class MuseGlimmerDecoderLayer(nn.Module):
         residual = hidden_states
         attn_post_normed: Optional[torch.Tensor] = None
         raw_post_attn_out: Optional[torch.Tensor] = None
-        op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+        op_ns = getattr(torch.ops, "blackwell_turbo", None)
         can_next_decode_norm = (
             _muse_interlayer_norm_fusion_enabled()
             and next_layer is not None
@@ -1854,7 +1854,7 @@ def _try_muse_sparse_last_layer(
     scattering the exact final-normed rows back so LogitsProcessor slices cleanly once.
     """
     try:
-        from blackwell_nvfp4.ops.nvfp4_attn import (
+        from blackwell_turbo.ops.nvfp4_attn import (
             build_dense_kv_prefix_reader,
             is_standard_rotary_emb_safe,
             project_kv_zero_copy,
@@ -2066,7 +2066,7 @@ class MuseGlimmerModel(nn.Module):
 
         aux_hidden_states = []
         last_idx = len(self.layers) - 1
-        sparse_last_enabled = os.environ.get("BLACKWELL_NVFP4_SPARSE_LAST_LAYER", "0") == "1"
+        sparse_last_enabled = os.environ.get("BLACKWELL_TURBO_SPARSE_LAST_LAYER", "0") == "1"
         sparse_last_done = False
         precomputed_in_norm: Optional[torch.Tensor] = None
         prequant_qkvg: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
@@ -2075,7 +2075,7 @@ class MuseGlimmerModel(nn.Module):
                 aux_hidden_states.append(hidden_states)
             if i == last_idx and sparse_last_enabled:
                 try:
-                    from blackwell_nvfp4.ops.nvfp4_attn import (
+                    from blackwell_turbo.ops.nvfp4_attn import (
                         resolve_sparse_last_layer_indices,
                     )
                     logit_indices = resolve_sparse_last_layer_indices(
@@ -2608,8 +2608,8 @@ def _muse_sampling_info_allows_screened_greedy(sampling_info) -> bool:
 
 
 def _muse_sampler_consumes_screened_ids() -> bool:
-    """Verify Sampler.forward has the blackwell_nvfp4 screened-token consumer installed."""
-    if os.environ.get("BLACKWELL_NVFP4_SCREENED_TRUST_CONSUMER", "0") == "1":
+    """Verify Sampler.forward has the blackwell_turbo screened-token consumer installed."""
+    if os.environ.get("BLACKWELL_TURBO_SCREENED_TRUST_CONSUMER", "0") == "1":
         return True
     try:
         from sglang.srt.layers.sampler import Sampler
@@ -2619,7 +2619,7 @@ def _muse_sampler_consumes_screened_ids() -> bool:
     except Exception:
         pass
     try:
-        from blackwell_nvfp4.integrations.sglang.hook_registry import HookRegistry
+        from blackwell_turbo.integrations.sglang.hook_registry import HookRegistry
 
         hooks = getattr(HookRegistry, "_hooks", None)
         if isinstance(hooks, dict) and "sglang.srt.layers.sampler.Sampler.forward" in hooks:
@@ -2642,7 +2642,7 @@ def _prepare_muse_screened_lm_head(
     if getattr(lm_head, "tp_size", 1) != 1 or getattr(lm_head, "bias", None) is not None:
         return False
     try:
-        from blackwell_nvfp4.ops.screened_lmhead import (
+        from blackwell_turbo.ops.screened_lmhead import (
             CSV_DECODE_FAST_MAX_M,
             EC_SCREEN_FAST_MAX_M,
             allocate_csv_decode_scratch,
@@ -2672,11 +2672,11 @@ def _prepare_muse_screened_lm_head(
         v_eff = min(v_raw, int(vocab_size)) if vocab_size is not None else v_raw
         num_clusters = max(
             1,
-            min(v_eff, int(os.environ.get("BLACKWELL_NVFP4_CSV_CLUSTERS", "256"))),
+            min(v_eff, int(os.environ.get("BLACKWELL_TURBO_CSV_CLUSTERS", "256"))),
         )
         max_m = max(
             1,
-            min(64, int(os.environ.get("BLACKWELL_NVFP4_CSV_MAX_M", str(CSV_DECODE_FAST_MAX_M)))),
+            min(64, int(os.environ.get("BLACKWELL_TURBO_CSV_MAX_M", str(CSV_DECODE_FAST_MAX_M)))),
         )
         tables = build_csv_clusters_torch(
             w_fp4[:v_eff].contiguous(),
@@ -2718,11 +2718,11 @@ def _prepare_muse_screened_lm_head(
         if want_csv:
             num_clusters = max(
                 1,
-                min(v_eff, int(os.environ.get("BLACKWELL_NVFP4_CSV_CLUSTERS", "256"))),
+                min(v_eff, int(os.environ.get("BLACKWELL_TURBO_CSV_CLUSTERS", "256"))),
             )
             max_m = max(
                 1,
-                min(64, int(os.environ.get("BLACKWELL_NVFP4_CSV_MAX_M", str(CSV_DECODE_FAST_MAX_M)))),
+                min(64, int(os.environ.get("BLACKWELL_TURBO_CSV_MAX_M", str(CSV_DECODE_FAST_MAX_M)))),
             )
             tables = build_csv_clusters_torch(
                 w_slice,
@@ -2750,7 +2750,7 @@ def _prepare_muse_screened_lm_head(
         if want_ec:
             max_m = max(
                 1,
-                min(EC_SCREEN_FAST_MAX_M, int(os.environ.get("BLACKWELL_NVFP4_EC_MAX_M", str(EC_SCREEN_FAST_MAX_M)))),
+                min(EC_SCREEN_FAST_MAX_M, int(os.environ.get("BLACKWELL_TURBO_EC_MAX_M", str(EC_SCREEN_FAST_MAX_M)))),
             )
             tables = build_ec_screen_tables_torch(w_slice)
             lm_head._bw_ec_w_exact = w_slice
@@ -2819,7 +2819,7 @@ def _try_muse_screened_lm_head(
         if not _muse_sampler_consumes_screened_ids():
             return None
     elif is_verify:
-        if os.environ.get("BLACKWELL_NVFP4_SCREENED_VERIFY", "0") != "1":
+        if os.environ.get("BLACKWELL_TURBO_SCREENED_VERIFY", "0") != "1":
             return None
     else:
         return None
@@ -2836,11 +2836,11 @@ def _try_muse_screened_lm_head(
         if not _prepare_muse_screened_lm_head(lm_head, vocab_size=vocab_sz):
             return None
 
-    op_ns = getattr(torch.ops, "blackwell_nvfp4", None)
+    op_ns = getattr(torch.ops, "blackwell_turbo", None)
     if op_ns is None:
         return None
     try:
-        from blackwell_nvfp4.ops.screened_lmhead import (
+        from blackwell_turbo.ops.screened_lmhead import (
             CSV_DECODE_FAST_MAX_M,
             csv_decode_lmhead,
             ec_screen_lmhead,
@@ -2866,7 +2866,7 @@ def _try_muse_screened_lm_head(
             getattr(
                 lm_head,
                 "_bw_csv_max_m",
-                int(os.environ.get("BLACKWELL_NVFP4_CSV_MAX_M", str(CSV_DECODE_FAST_MAX_M))),
+                int(os.environ.get("BLACKWELL_TURBO_CSV_MAX_M", str(CSV_DECODE_FAST_MAX_M))),
             )
         )
         if is_csv_decode_eligible(m, v, h, c, max_m=max_m):
