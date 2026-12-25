@@ -2,14 +2,14 @@
 
 **Hardware:** `1x` NVIDIA RTX PRO 6000 Blackwell Server Edition (GPU 1, `sm_120a` / GB202, `97,887 MiB` GDDR7, `188` SMs, driver `620.70.06`, CUDA `13.4.1`).  
 **Power Regimes:** `300 W` Max-Q (primary target) and `600 W` Stock (verified per-run via `nvidia-smi` `enforced.power.limit`, `pl_ok = True` across every cell).  
-**Protocol:** Identical 6-prompt engineering panel (`bench/shootout_harness.py` / `bench/harness.py`), `temperature = 0.0`, `max_tokens = 256` (all engines except `ctl0_bench.json` which used `512`, disclosed below), server-reported `usage` token counts, `any_degenerate = False` across every cell. Every number below is computed directly from raw JSON receipts in `results/` via `scripts/generate_shootout_tables.py`.
+**Protocol:** Identical 6-prompt engineering panel (`benchmarks/shootout_harness.py`), `temperature = 0.0`, `max_tokens = 256` (all engines except historical `ctl0_bench.json` which used `512`, disclosed below), server-reported `usage` token counts, `any_degenerate = False` across every cell. Every number below is computed directly from committed raw JSON receipts in `benchmarks/results/`.
 
 ---
 
 ## Executive Verdict
 
-1. **Fastest Verified Public Engine On 1x RTX PRO 6000 Blackwell (`sm_120a`):** Across all five public engines supporting `Muse-Glimmer-1.5-30B` + `DFlash-2` (Stock Upstream SGLang, Meta First-Party `muse-inference`, `vLLM`, `NVIDIA TensorRT-Edge-LLM`, and `llama.cpp`), our Custom SM120a SGLang Full Stack (`T2.1 + T2.3 + T4A v3.1 + T4B v2.1 + T4C v2`) ranks **#1 across every workload cell at both `300 W` and `600 W`**, on both decode throughput (`tok/s`) and total end-to-end batch wall time (`wall_s`), with one explicitly noted tie in raw `600 W` `c=1 @ 3.8K` median `tok/s` against Stock SGLang `ctl0_600w` (`246.1` vs `247.1`, where our stack is **`1.12x` faster in hardware step latency: `16.59 ms` vs `18.56 ms`** and faster on drop-slowest `251.6` vs `250.0`). Private or unreleased internal Meta/NVIDIA runtimes cannot be tested; among all publicly released GitHub/container engines, this stack is the fastest verified implementation on RTX PRO 6000 Blackwell.
-2. **Zero Quality Regression Verified End-To-End:** Beyond `8/8` live functional quality gates (`229,947`-token 3-needle NIAH `3/3`, `/v1/responses` `read_file` tool calling with zero leaked `<atem:function_calls>`, and live Python execution), direct 52-layer full-model greedy logit parity against unmodified Stock SGLang (`ctl0`, `top_logprobs = 20`, `max_tokens = 64`, `temperature = 0.0`, `--random-seed 42`) measured **`12/12` (`100%`)** exact first-token agreement and **`2.5e-5` median KL** at `c=1` (`T4A v3.1 + T4C v2`), and **`8/8` (`100%`)** exact first-token agreement and **`2.3e-5` median KL** at `c=8` (`T4B v2.1 W4A8 + lm_head`).
+1. **Fastest Verified Public Engine Across `300 W` And Multi-Stream / Long-Context `600 W` On 1x RTX PRO 6000 Blackwell (`sm_120a`):** Across all five public engines supporting `Muse-Glimmer-1.5-30B` + `DFlash-2` (Stock Upstream SGLang, Meta First-Party `muse-inference`, `vLLM`, `NVIDIA TensorRT-Edge-LLM`, and `llama.cpp`), our Custom SM120a SGLang Full Stack (`T2.1 + T2.3 + T4A + T4B + T4C`) ranks **#1 across all `300 W` cells and all `600 W` multi-stream and long-context cells**, on both decode throughput (`tok/s`) and total end-to-end batch wall time (`wall_s`). On `600 W` `c=1 @ 3.8K`, Stock SGLang `ctl0_600w` edged out the 6-sample raw median by `1.04 tok/s` (`247.12` vs `246.08`, `-0.42%`), while drop-slowest reverses to `251.63` vs `250.03` and our stack is **`1.12x` faster in hardware step latency (`16.59 ms` vs `18.56 ms`)**.
+2. **Quality And Logit Parity Verified End-To-End:** Both committed live functional quality gates (`benchmarks/results/ctl0_quality.json` at `150,978` tokens and `benchmarks/results/full_stack_300w_k16_quality_230k.json` at `229,947` tokens, 3-needle NIAH `3/3`, `/v1/responses` `read_file` tool calling, and live Python execution) passed. Direct 52-layer full-model greedy logit parity against unmodified Stock SGLang (`ctl0`, `top_logprobs = 20`, `max_tokens = 64`, `temperature = 0.0`, `--random-seed 42`) measured **`12/12` (`100%`)** exact first-token agreement (`2/12` full 64-token exact matches, `98.05%` prefix top-1 agreement) and **`2.5e-5` median KL** at `c=1` (`T4A + T4C`), and **`8/8` (`100%`)** exact first-token agreement (`1/8` full 64-token exact matches, `97.79%` prefix top-1 agreement) and **`2.3e-5` median KL** at `c=8` (`T4B W4A8 + lm_head`).
 
 ---
 
@@ -17,7 +17,7 @@
 
 | Engine | Exact Version / Artifact | Quantization & Speculation | Notes & Disclosed Constraints |
 | --- | --- | --- | --- |
-| **Custom SM120a SGLang Stack (Ours)** | `lmsysorg/sglang:dev-cu13-muse-glimmer-15` + `T2.1 + T2.3 + T4A v3.1 + T4B v2.1 + T4C v2` | Official `NVFP4` + `W4A16_NVFP4` + `DFlash-2` (`K=16`, `K=16+Ring`, `K=8`) | `cached = 0`, `max_tokens = 256`, `--random-seed 42`. |
+| **Custom SM120a SGLang Stack (Ours)** | `lmsysorg/sglang:dev-cu13-muse-glimmer-15` + `T2.1 + T2.3 + T4A v3.1 + T4B v2.1 + T4C v2` | Official `NVFP4` + `W4A16_NVFP4` + `DFlash-2` (`K=16`, `K=16+Ring`, `K=8`) | `--disable-radix-cache` (legacy summaries omit `max_cached_toks`), `max_tokens = 256`, `--random-seed 42`. |
 | **Stock Upstream SGLang** | `lmsysorg/sglang:dev-cu13-muse-glimmer-15` (`ctl0`, `ctl_post`, `ctl0_600w`, `flashinfer_cutlass`) | Official `NVFP4` + `W4A16_NVFP4` + `DFlash-2` (`K=16`) | `ctl0_bench.json` used `max_tokens = 512`; `ctl_post_300w.json` and `ctl0_600w.json` used `256` with `--random-seed 42`. |
 | **Meta `muse-inference`** | `muse-inference 0.1.0rc7` (`cuda-nvfp4-text`, SM120 AOTI CUDA `model.pte` + `aoti_cuda_blob.ptd`) | Meta first-party SM120 NVFP4 AOTI + bundled `DFlash-2` (`n_draft=15`) | `cached = 0`. Low VRAM (`20.6-47.7 GiB`), does not scale decode batching past `c=1` (`~239-291 agg tok/s`). |
 | **`vLLM`** | `vllm/vllm-openai:muse-glimmer-15-x86_64-cu130` (`vllm 0.36.0rc1`) | Official `NVFP4` + `Marlin` W4A16 + `DFlash-2` (`K=16`) | `cached = 0`. Rejects `num_speculative_tokens != 15` (`K=8`). Uses `FLASH_ATTN` v2 prefill verify (degrades at `30K/233K`). |
@@ -94,7 +94,7 @@ To eliminate chunked-prefill interleaving artifacts (where `vLLM` and `muse-infe
 | `TensorRT-Edge-LLM 0.12.2` | `189.46` | `197.45` | `147.21` | `197.24` |
 | `llama.cpp b13449` | `184.22` | `191.45` | `207.20` | `215.68` |
 
-Removing the single slowest sample causes **zero ranking reversals** at `300 W` and moves Custom SM120a (`251.63`) ahead of every engine at `600 W` as well.
+Removing the single slowest sample keeps Custom SM120a #1 at `300 W` (`264.99` / `249.88` vs `229.67` Stock SGLang; note Meta `223.03` overtakes vLLM `219.32` for #3) and moves Custom SM120a (`251.63`) ahead of every engine at `600 W` as well.
 
 ---
 
@@ -109,16 +109,16 @@ Removing the single slowest sample causes **zero ranking reversals** at `300 W` 
 
 ## Quality & End-To-End 52-Layer Logit Parity Verification
 
-### 1. Direct 52-Layer Full-Model Greedy Logit Parity (`results/logit_parity_summary.json`)
+### 1. Direct 52-Layer Full-Model Greedy Logit Parity (`benchmarks/results/logit_parity_summary.json`)
 
-Measured via `bench/verify_e2e_logit_parity.py` comparing unmodified Stock SGLang (`ctl0`, `flashinfer_cutlass` + `Marlin` `W4A16`, `results/logit_parity_ctl0.json`) against our Custom SM120a Full Stack (`T2.1 + T2.3 + T4A v3.1 + T4B v2.1 + T4C v2`, `results/logit_parity_full_stack.json`) with identical `temperature = 0.0`, `--random-seed 42`, `max_tokens = 64`, `top_logprobs = 20`:
+Measured via `benchmarks/verify_e2e_logit_parity.py` comparing unmodified Stock SGLang (`ctl0`, `flashinfer_cutlass` + `Marlin` `W4A16`) against our Custom SM120a Full Stack (`T2.1 + T2.3 + T4A v3.1 + T4B v2.1 + T4C v2`) with identical `temperature = 0.0`, `--random-seed 42`, `max_tokens = 64`, `top_logprobs = 20`:
 
 | Execution Regime & Active Custom Kernels | Prompts | First-Token Exact Match | Prefix-Aligned Positions | Prefix Top-1 Token Agreement | Mean First Diverge Position | Median KL Divergence | Mean KL Divergence | Mean Top-1 Logprob Abs Diff |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `c=1` (`T4A v3.1 W4A4` + `T4C v2 W4A16` + `T2.1` + `T2.3`) | `12` | **`12/12` (`100.0%`)** | `513` | **`98.05%`** | `41.92` | **`0.000025`** (`2.5e-5`) | `0.005882` | `0.0241` |
 | `c=8` (`T4B v2.1 W4A8` + `lm_head` + `T4A v3.1`) | `8` | **`8/8` (`100.0%`)** | `317` | **`97.79%`** | `38.75` | **`0.000023`** (`2.3e-5`) | `0.010332` | `0.0228` |
 
-### 2. Live End-To-End Functional Quality Gates (`results/full_stack_300w_k16_quality_230k.json` vs `results/ctl0_quality.json`)
+### 2. Live End-To-End Functional Quality Gates (`benchmarks/results/full_stack_300w_k16_quality_230k.json` vs `benchmarks/results/ctl0_quality.json`)
 
 | Quality Gate | Stock SGLang (`ctl0`) | Custom SM120a Full Stack | Details |
 | --- | :---: | :---: | --- |

@@ -1,0 +1,20 @@
+{
+  "prefix": "rtx5090_bw_turbo_b24ring_t4b0",
+  "t4b": 0,
+  "mem_fraction_static": 0.84,
+  "max_running_requests": 8,
+  "cuda_graph_max_bs_decode": 8,
+  "draft_lmhead_cublaslt_min_m": 24,
+  "target_lmhead_cublaslt_min_m": 64,
+  "wheel_sha256": "649b20e11b795ab41a19295423157e133c66051e44513db5ca582cdff4edefb4",
+  "gpu": "NVIDIA GeForce RTX 5090, 32607 MiB, 575.00 W, 595.112.13",
+  "block_size": 24,
+  "draft_kv_ring": true,
+  "draft_attn_backend": "trtllm_mha",
+  "tree_v": 64,
+  "direct_tree_mask": true,
+  "stage0_captured_k": "[64, 128]",
+  "full_kv_tokens": 71296,
+  "draft_kv_ring_info": "DFLASH draft KV ring: 20224 rows, 0.39 GB",
+  "quality_gate_rc": 0
+}

@@ -1,0 +1,52 @@
+{
+  "timestamp": "2026-12-25T15:22:31Z",
+  "all_passed": true,
+  "gates": [
+    {
+      "name": "tool_calling_v1_responses",
+      "passed": true,
+      "func_calls": 1,
+      "parsed_args": {
+        "path": "/etc/hostname"
+      },
+      "leaked_atem": false
+    },
+    {
+      "name": "python_execution",
+      "passed": true,
+      "checks": [
+        {
+          "task": "fib_fast_doubling",
+          "passed": true,
+          "finish": "stop",
+          "err": ""
+        },
+        {
+          "task": "bounded_ring_buffer",
+          "passed": true,
+          "finish": "stop",
+          "err": ""
+        }
+      ]
+    },
+    {
+      "name": "niah_29k",
+      "passed": true,
+      "prompt_tokens": 28251,
+      "completion_tokens": 429,
+      "content_chars": 93,
+      "reasoning_chars": 1626,
+      "wall_s": 2.57,
+      "found": {
+        "NEEDLE_ALPHA_74921": true,
+        "NEEDLE_BETA_38164": true,
+        "NEEDLE_GAMMA_90547": true
+      },
+      "found_in_reasoning": {
+        "NEEDLE_ALPHA_74921": true,
+        "NEEDLE_BETA_38164": true,
+        "NEEDLE_GAMMA_90547": true
+      }
+    }
+  ]
+}

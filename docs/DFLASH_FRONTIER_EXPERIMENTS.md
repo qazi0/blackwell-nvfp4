@@ -51,7 +51,7 @@ Execution paths are labeled explicitly:
 - `cascade, no-tel`: ran through `muse_dflash_cascade.py` with `telemetry_path=""` (no CUDA event synchronize, but **NOT zero-sync**: `muse_dflash_cascade.py` still calls `.cpu()` / `.item()` on lines `1201-1202, 2072, 2255, 2283, 2302`, previously `1194-1195, 2059, 2242, 2270, 2289`).
 - `cascade, diag`: ran through `muse_dflash_cascade.py` with per-step CUDA event timing telemetry (`_ev_end.synchronize()`).
 
-All stage timing columns (`b1_ms`, `b2_ms`, `ver_ms`, `wall_ms`) report per-step **medians** from the raw telemetry JSON.
+All stage timing columns (`b1_ms`, `b2_ms`, `ver_ms`, `wall_ms`) report per-step **medians** from the raw telemetry JSON. Note on weighted throughput convention: `exp_dflash_frontier.py` computes `Weighted tok/s` as `sum(completion_tokens) / sum(decode_s)` (including the first token), whereas later benchmark harnesses use `sum(completion_tokens - 1) / sum(decode_s)` (`~0.25 tok/s` lower on these 4-task runs).
 
 | Run ID | Mode / Configuration (Path) | Verify | Mean `tok/s` | Median `tok/s` | Weighted `tok/s` | Mean `tau` | Max `acc` | `>=B` Ceil Rate | `b1_ms` | `b2_ms`* | `ver_ms` | `wall_ms` | EOS / AST | Content SHA-256 Parity |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |

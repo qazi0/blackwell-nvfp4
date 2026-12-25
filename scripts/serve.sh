@@ -18,6 +18,7 @@ SERVED_MODEL="${SM120_SERVED_MODEL:-}"
 MEM_FRACTION="${SM120_MEM_FRACTION:-}"
 CONTEXT_LENGTH="${SM120_CONTEXT_LENGTH:-}"
 CUDA_GRAPH_MAX_BS="${SM120_CUDA_GRAPH_MAX_BS:-}"
+MAX_RUNNING_REQUESTS="${SM120_MAX_RUNNING_REQUESTS:-}"
 CHUNKED_PREFILL_SIZE="${SM120_CHUNKED_PREFILL_SIZE:-}"
 MAX_PREFILL_TOKENS="${SM120_MAX_PREFILL_TOKENS:-}"
 DISABLE_RADIX_CACHE="${SM120_DISABLE_RADIX_CACHE:-0}"
@@ -31,7 +32,7 @@ usage() {
 Usage: ./scripts/serve.sh [start|stop] [options]
 
 Presets:
-  muse-turbo       Muse-Glimmer-1.5-30B-NVFP4 + hybrid suffix and DFlash-2 tree spec (peak c=1..2)
+  muse-turbo       Muse-Glimmer-1.5-30B-NVFP4 + hybrid suffix, B=24 draft KV ring, and V=64 tree (peak c=1..2)
   muse-speed       Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=16 (peak c=1..2 linear)
   muse-ring        Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=16 + draft KV ring
   muse-throughput  Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 K=8 (peak c=4..16 throughput)
@@ -45,8 +46,9 @@ Options:
   --served-model NAME          Served OpenAI model ID
   --gpu ID                     CUDA GPU index (default: 0)
   --port PORT                  Host HTTP port (default: 8000)
-  --mem-fraction FLOAT         Static KV cache fraction (default: 0.65 muse-turbo/muse-capacity, 0.68 muse-speed/muse-ring/muse-throughput, 0.835 on 32 GB GPU, 0.78 dense)
+  --mem-fraction FLOAT         Static KV cache fraction (default: 0.62 muse-turbo B=24, 0.65 muse-capacity, 0.68 muse-speed/muse-ring/muse-throughput, 0.84 muse-turbo / 0.835 other on 32 GB GPU, 0.78 dense)
   --context-length INT         Max sequence length
+  --max-running-requests INT   Max concurrent requests (default: 8 for muse-turbo/muse-ring on 32 GB GPU to size draft KV ring to 0.39 GB)
   --chunked-prefill-size INT   Prefill chunk size (default: 32768 on 96 GB GPU, 2048 on 32 GB GPU)
   --max-prefill-tokens INT     Max tokens per prefill batch (default: 32768 on 96 GB GPU, 4096 on 32 GB GPU)
   --disable-radix-cache        Disable RadixAttention prefix caching (for cold benchmarks)
@@ -68,6 +70,7 @@ while [ $# -gt 0 ]; do
     --port) PORT="$2"; shift 2 ;;
     --mem-fraction) MEM_FRACTION="$2"; shift 2 ;;
     --context-length) CONTEXT_LENGTH="$2"; shift 2 ;;
+    --max-running-requests) MAX_RUNNING_REQUESTS="$2"; shift 2 ;;
     --chunked-prefill-size) CHUNKED_PREFILL_SIZE="$2"; shift 2 ;;
     --max-prefill-tokens) MAX_PREFILL_TOKENS="$2"; shift 2 ;;
     --disable-radix-cache) DISABLE_RADIX_CACHE="1"; shift ;;
@@ -124,12 +127,29 @@ else
   MODEL_PATH="${MODEL_PATH:-meta-models/Muse-Glimmer-1.5-30B-NVFP4}"
   DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-meta-models/Muse-Glimmer-1.5-30B-NVFP4-Assistant}"
   SERVED_MODEL="${SERVED_MODEL:-muse-glimmer-1.5}"
+  if [ "${PRESET}" = "muse-turbo" ]; then
+    DEFAULT_BLOCK_SIZE="24"
+  elif [ "${PRESET}" = "muse-throughput" ]; then
+    DEFAULT_BLOCK_SIZE="8"
+  else
+    DEFAULT_BLOCK_SIZE="16"
+  fi
+  _B_SIZE="${MUSE_DFLASH_BLOCK_SIZE:-${DEFAULT_BLOCK_SIZE}}"
   if [ "${IS_32GB_GPU}" = "1" ]; then
     CONTEXT_LENGTH="${CONTEXT_LENGTH:-40960}"
-    MEM_FRACTION="${MEM_FRACTION:-0.835}"
-    if [ "${PRESET}" = "muse-throughput" ]; then
+    if [ "${PRESET}" = "muse-turbo" ]; then
+      MEM_FRACTION="${MEM_FRACTION:-0.84}"
+      MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-8}"
+      CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-8}"
+    elif [ "${PRESET}" = "muse-ring" ]; then
+      MEM_FRACTION="${MEM_FRACTION:-0.835}"
+      MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-8}"
+      CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-8}"
+    elif [ "${PRESET}" = "muse-throughput" ]; then
+      MEM_FRACTION="${MEM_FRACTION:-0.835}"
       CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-16}"
     else
+      MEM_FRACTION="${MEM_FRACTION:-0.835}"
       CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-8}"
     fi
   elif [ "${PRESET}" = "muse-capacity" ]; then
@@ -143,12 +163,18 @@ else
     else
       DEFAULT_MEM_FRACTION="0.68"
     fi
-    _B_SIZE="${MUSE_DFLASH_BLOCK_SIZE:-16}"
     if [[ "${_B_SIZE}" =~ ^[0-9]+$ ]] && [ "${_B_SIZE}" -ge 24 ] && [ "${PRESET}" != "muse-throughput" ]; then
       DEFAULT_MEM_FRACTION="0.62"
     fi
     MEM_FRACTION="${MEM_FRACTION:-${DEFAULT_MEM_FRACTION}}"
     CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-32}"
+  fi
+  # Ensure SGLang's SWA write-location buffer (CUDA_GRAPH_MAX_BS * _B_SIZE) fits V=64 bs=2 and Stage-0 K=128 (>= 128 slots).
+  if [ "${PRESET}" = "muse-turbo" ] && [[ "${_B_SIZE}" =~ ^[0-9]+$ ]] && [[ "${CUDA_GRAPH_MAX_BS}" =~ ^[0-9]+$ ]]; then
+    _MIN_CGBS=$(( (128 + _B_SIZE - 1) / _B_SIZE ))
+    if [ "${CUDA_GRAPH_MAX_BS}" -lt "${_MIN_CGBS}" ]; then
+      CUDA_GRAPH_MAX_BS="${_MIN_CGBS}"
+    fi
   fi
 fi
 
@@ -204,11 +230,13 @@ DOCKER_ARGS=(
   -e "CUDA_MODULE_LOADING=${CUDA_MODULE_LOADING:-EAGER}"
   -e SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
   -e SM120_NVFP4_MLP=1
+  -e "SM120_NVFP4_GEMM=${SM120_NVFP4_GEMM:-1}"
   -e "SM120_NVFP4_MAX_M=${SM120_NVFP4_MAX_M:-128}"
   -e "SM120_NVFP4_WIDE_MAX_M=${SM120_NVFP4_WIDE_MAX_M:-64}"
   -e "BLACKWELL_TURBO_CUBLASLT_PREFILL=${BLACKWELL_TURBO_CUBLASLT_PREFILL:-1}"
   -e "BLACKWELL_TURBO_CUBLASLT_AUTOTUNE=${BLACKWELL_TURBO_CUBLASLT_AUTOTUNE:-1}"
   -e "BLACKWELL_TURBO_A16_CUBLASLT_PREFILL=${BLACKWELL_TURBO_A16_CUBLASLT_PREFILL:-1}"
+  -e "BLACKWELL_TURBO_DRAFT_LMHEAD_CUBLASLT_MIN_M=${BLACKWELL_TURBO_DRAFT_LMHEAD_CUBLASLT_MIN_M:-24}"
   -e "BLACKWELL_TURBO_FUSED_PREFILL_NORM=${BLACKWELL_TURBO_FUSED_PREFILL_NORM:-1}"
   -e "BLACKWELL_TURBO_INTERLAYER_NORM_FUSION=${BLACKWELL_TURBO_INTERLAYER_NORM_FUSION:-1}"
   -e "BLACKWELL_TURBO_SPARSE_LAST_LAYER=${BLACKWELL_TURBO_SPARSE_LAST_LAYER:-1}"
@@ -271,25 +299,31 @@ SGLANG_ARGS=(
   --fp4-gemm-backend flashinfer_cutedsl
 )
 
+if [ -n "${MAX_RUNNING_REQUESTS}" ]; then
+  SGLANG_ARGS+=(--max-running-requests "${MAX_RUNNING_REQUESTS}")
+fi
+
 if [ "${DISABLE_RADIX_CACHE}" = "1" ]; then
   SGLANG_ARGS+=(--disable-radix-cache)
 fi
 
 case "${PRESET}" in
   dense)
-    DOCKER_ARGS+=(-e SM120_NVFP4_GEMM=1)
     SGLANG_ARGS+=(--cuda-graph-max-bs-decode "${CUDA_GRAPH_MAX_BS}")
     ;;
   muse-turbo|muse-speed|muse-ring|muse-throughput|muse-capacity)
-    # On 32 GB RTX 5090, disable T4B prescaled FP8 weight copies (+4.3 GB VRAM) by default
-    # so KV cache and CUDA-graph headroom stay intact across all Muse presets.
+    # On 32 GB RTX 5090, muse-turbo reuses the a16_cublaslt weight buffers for T4B=1 + lm_head
+    # (verified 66,752 Full KV tokens, direct_tree_mask=True, quality_gate ALL_PASSED). Keep T4B=0
+    # on other 32 GB presets (e.g. muse-throughput c=16 / muse-capacity) to preserve peak KV headroom.
     DEFAULT_T4B=1
     DEFAULT_T4B_LM_HEAD=1
     DEFAULT_MAX_VERIFY_TOKENS=512
     if [ "${IS_32GB_GPU}" = "1" ]; then
-      DEFAULT_T4B=0
-      DEFAULT_T4B_LM_HEAD=0
       DEFAULT_MAX_VERIFY_TOKENS=128
+      if [ "${PRESET}" != "muse-turbo" ]; then
+        DEFAULT_T4B=0
+        DEFAULT_T4B_LM_HEAD=0
+      fi
     fi
     DOCKER_ARGS+=(
       -e MUSE_TURBO_FUSED_QKV_GATE=1
@@ -308,7 +342,7 @@ case "${PRESET}" in
       -e "BLACKWELL_TURBO_ADAPTIVE_K=${BLACKWELL_TURBO_ADAPTIVE_K:-0}"
       -e "BLACKWELL_TURBO_ATTN_BRIDGE=${BLACKWELL_TURBO_ATTN_BRIDGE:-1}"
       -e "BLACKWELL_TURBO_DRAFT_PREFILL_TAIL_CAP=${BLACKWELL_TURBO_DRAFT_PREFILL_TAIL_CAP:-1}"
-      -e "MUSE_DFLASH_BLOCK_SIZE=${MUSE_DFLASH_BLOCK_SIZE:-16}"
+      -e "MUSE_DFLASH_BLOCK_SIZE=${_B_SIZE}"
     )
     SGLANG_ARGS+=(
       --trust-remote-code
@@ -331,6 +365,7 @@ case "${PRESET}" in
     fi
     if [ "${PRESET}" = "muse-turbo" ]; then
       DOCKER_ARGS+=(
+        -e "SGLANG_OPT_DFLASH_DRAFT_KV_RING=${SGLANG_OPT_DFLASH_DRAFT_KV_RING:-1}"
         -e "MUSE_TURBO_HYBRID_SPEC=1"
         -e "MUSE_TURBO_STAGE0_SUFFIX=${MUSE_TURBO_STAGE0_SUFFIX:-1}"
         -e "MUSE_TURBO_STAGE1_TREE=${MUSE_TURBO_STAGE1_TREE:-1}"
@@ -340,12 +375,12 @@ case "${PRESET}" in
         -e "MUSE_TURBO_TREE_TAU=${MUSE_TURBO_TREE_TAU:-0.65}"
         -e "MUSE_TURBO_SPINE_THRESH=${MUSE_TURBO_SPINE_THRESH:-0.20}"
       )
-      SGLANG_ARGS+=(--speculative-num-draft-tokens "${MUSE_DFLASH_BLOCK_SIZE:-16}")
+      SGLANG_ARGS+=(--speculative-num-draft-tokens "${_B_SIZE}" --speculative-draft-attention-backend "${MUSE_DRAFT_ATTN_BACKEND:-trtllm_mha}")
     elif [ "${PRESET}" = "muse-speed" ]; then
-      SGLANG_ARGS+=(--speculative-num-draft-tokens "${MUSE_DFLASH_BLOCK_SIZE:-16}")
+      SGLANG_ARGS+=(--speculative-num-draft-tokens "${_B_SIZE}")
     elif [ "${PRESET}" = "muse-ring" ]; then
       DOCKER_ARGS+=(-e SGLANG_OPT_DFLASH_DRAFT_KV_RING=1)
-      SGLANG_ARGS+=(--speculative-num-draft-tokens "${MUSE_DFLASH_BLOCK_SIZE:-16}" --speculative-draft-attention-backend trtllm_mha)
+      SGLANG_ARGS+=(--speculative-num-draft-tokens "${_B_SIZE}" --speculative-draft-attention-backend "${MUSE_DRAFT_ATTN_BACKEND:-trtllm_mha}")
     elif [ "${PRESET}" = "muse-throughput" ]; then
       SGLANG_ARGS+=(--speculative-num-draft-tokens 8)
     elif [ "${PRESET}" = "muse-capacity" ]; then
