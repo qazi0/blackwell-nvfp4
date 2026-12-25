@@ -258,7 +258,7 @@ def verify_v03() -> list[str]:
     s7_300w = _recompute_wtd(strict7_3)
     p0_s7_600w = _recompute_wtd(_strict7(p0_d6))
     p0_s7_300w = _recompute_wtd(_strict7(p0_d3))
-    check(f"{p0_s7_600w:,.2f}" in report and f"{p0_s7_600w:,.2f}" in readme, "Missing Phase 0 600W strict7 diff baseline")
+    check(f"{p0_s7_600w:,.2f}" in report, "Missing Phase 0 600W strict7 diff baseline")
     check(f"{p0_s7_300w:,.2f}" in report, "Missing Phase 0 300W strict7 diff baseline")
 
     json_32k_ttfts = [float(r["ttft_s"]) for r in d6["panels"]["json_edit_file"]["runs"] if "32k" in r["name"]]

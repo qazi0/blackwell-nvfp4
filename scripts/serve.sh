@@ -7,7 +7,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE="${SM120_IMAGE:-lmsysorg/sglang:dev-cu13-muse-glimmer-15}"
+IMAGE="${SM120_IMAGE:-ghcr.io/qazi0/blackwell-nvfp4:latest}"
 CONTAINER_NAME="${SM120_CONTAINER:-blackwell-nvfp4-server}"
 GPU_ID="${SM120_GPU:-0}"
 PORT="${SM120_PORT:-8000}"
@@ -224,7 +224,7 @@ fi
 if [ -n "${CONTAINER_WHEEL}" ]; then
   echo "[blackwell-nvfp4] Using wheel: ${ABS_WHEEL}"
   DOCKER_ARGS+=(-v "${ABS_WHEEL}:${CONTAINER_WHEEL}:ro")
-else
+elif [[ "${IMAGE}" != ghcr.io/qazi0/blackwell-nvfp4* ]]; then
   echo "[blackwell-nvfp4] WARNING: No blackwell_nvfp4 wheel supplied (--wheel / BLACKWELL_NVFP4_WHEEL) and none found in ${REPO_ROOT}/dist/." >&2
   echo "[blackwell-nvfp4] WARNING: Unless ${IMAGE} already has blackwell_nvfp4 installed (e.g. built from Dockerfile), AOT C++/CUDA ops (suffix matcher, GPU tree extractor, NVFP4 attention) will fall back or be unavailable." >&2
 fi

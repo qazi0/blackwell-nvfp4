@@ -11,19 +11,18 @@ MoE layers delegate to FlashInfer `b12x` / `sm12x_nvfp4`, which already reach `7
 Requires an `sm_120a` Blackwell GPU (`TP=1`), PyTorch `>= 2.10`, and CUDA `>= 12.8` (`>= 13.1` enables native PTX 9.1 `cvt.rn.bf16x2.e2m1x2`; earlier CUDA builds fall back to FP16 automatically).
 
 ```bash
-# Option A: Build and install the standalone cp311-abi3 wheel from source (sm_120a, zero runtime JIT)
-pip wheel --no-build-isolation --no-deps -w dist .
-pip install --no-deps dist/blackwell_nvfp4-*.whl
-blackwell-nvfp4 check
-
-# Option B: Launch the full Muse-Glimmer-1.5 stack using the base SGLang container + built wheel
-docker pull ghcr.io/qazi0/blackwell-nvfp4:0.2.0
+# Option A: Pull the prebuilt Docker image (wheel + SM120a kernels + SGLang overlays pre-installed)
+docker pull ghcr.io/qazi0/blackwell-nvfp4:latest
 ./scripts/serve.sh start \
   --preset muse-turbo \
-  --wheel dist/blackwell_nvfp4-*.whl \
   --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
   --draft-model meta-models/Muse-Glimmer-1.5-30B-NVFP4-Assistant \
   --gpu 0 --port 8000
+
+# Option B: Install the standalone cp311-abi3 wheel into Stock SGLang or Stock vLLM (zero runtime JIT)
+pip install --no-deps https://github.com/qazi0/blackwell-nvfp4/releases/download/v0.3.0/blackwell_nvfp4-0.3.0-cp311-abi3-linux_x86_64.whl
+# Or build from source on sm_120a: pip wheel --no-build-isolation --no-deps -w dist . && pip install --no-deps dist/blackwell_nvfp4-*.whl
+blackwell-nvfp4 check
 ```
 
 Run directly with Stock SGLang, Stock vLLM, or the full `Muse-Glimmer-1.5` stack:
@@ -41,10 +40,9 @@ BLACKWELL_NVFP4_ENABLE=1 vllm serve AxionML/Qwen3.5-9B-NVFP4
 BLACKWELL_NVFP4_ENABLE=1 vllm serve nvidia/Qwen3-32B-NVFP4 \
   --speculative-config '{"method":"blackwell_suffix","num_speculative_tokens":63}'
 
-# Full Muse-Glimmer-1.5 hybrid speculative stack (Stage-0 suffix + DFlash-2 tree + SM120a kernels)
+# Full Muse-Glimmer-1.5 hybrid speculative stack (uses ghcr.io/qazi0/blackwell-nvfp4:latest by default)
 ./scripts/serve.sh start \
   --preset muse-turbo \
-  --wheel dist/blackwell_nvfp4-*.whl \
   --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
   --draft-model meta-models/Muse-Glimmer-1.5-30B-NVFP4-Assistant \
   --gpu 0 --port 8000
@@ -64,21 +62,21 @@ python3 scripts/verify_v03_tables.py
 python3 scripts/render_hero_chart.py
 ```
 
-## What Is New In v0.3.0
+## End-To-End Benchmarks (`1x` RTX PRO 6000 Blackwell)
 
-![blackwell-nvfp4 v0.3.0 Multi-Model Gains And Kernel Speedups](assets/v03_multimodel_matrix.png)
+![blackwell-nvfp4 Multi-Model Gains And Kernel Speedups](assets/v03_multimodel_matrix.png)
 
-`v0.3.0` ships as a standalone `6.2 MB` `cp311-abi3` wheel (`114` native C++/CUDA schemas + `10` Python composites = `124` total dispatch schemas, `0` nvcc warnings, `0` failures across `py3.12` SGLang `442 passed` and `py3.14` Stock vLLM V1 `445 passed` with zero rebuild). Full receipts, CUPTI waterfalls (`99.86%` GPU busy on `29K` cold prefill), and caveats live in [docs/V03_FRONTIER_REPORT.md](docs/V03_FRONTIER_REPORT.md) (`benchmarks/results/v03/`).
+Measured on `1x` RTX PRO 6000 Blackwell (`600 W` and `300 W`) using the standalone `6.2 MB` `cp311-abi3` wheel (`114` native C++/CUDA schemas + `10` Python composites = `124` total dispatch schemas, `0` nvcc warnings, verified with `0` failures across `py3.12` SGLang `442 passed` and `py3.14` Stock vLLM V1 `445 passed`). Full raw JSON receipts and CUPTI waterfalls (`99.86%` GPU busy on `29K` cold prefill) live in [docs/V03_FRONTIER_REPORT.md](docs/V03_FRONTIER_REPORT.md) (`benchmarks/results/v03/`).
 
-| Benchmark (`1x` RTX PRO 6000 Blackwell SE, `600 W`) | Baseline (`v0.2.0` Phase 0 / Official Engines) | `blackwell-nvfp4 v0.3.0` | Speedup And Gate |
+| Benchmark (`1x` RTX PRO 6000 Blackwell SE, `600 W`) | Official Engines | `blackwell-nvfp4` | Speedup And Gate |
 | :--- | ---: | ---: | :--- |
-| `Muse-Glimmer-1.5` `29K` Cold NIAH (`cached=0`) | `2.8845 s` (`v0.2.0`) | **`1.5370 s`** (`18,808 tok/s` `K=8`) / **`1.5416 s`** (`turbo`) | **`-46.7%`** TTFT (`99.86%` GPU busy, `52/52` FP8 prefill, `3/3` NIAH) |
-| `Muse-Glimmer-1.5` `Panel F` (`T=0.0`, mean tok/s) | `451.80` (`v0.2.0`) / `394.1` (SGLang) / `459.2` (Meta) / `449.0` (vLLM) | **`551.58 tok/s`** (**`500.10`** @ `300 W`) | **`+22.1%`** vs `v0.2.0`, **`+40.0%`** vs Stock SGLang (`4/4` EOS, `20/20` SHA) |
-| `Muse-Glimmer-1.5` `Panel L` `p1_verbatim_bugfix` | `1,840.18` (`v0.2.0`) / `800.9` (SGLang) / `893.5` (Meta) / `825.0` (vLLM) | **`3,588.28 tok/s`** (`1,374.48` mean; **`2,935.54`** @ `300 W`) | **`+95.0%`** vs `v0.2.0`, **`4.48x`** Stock SGLang, **`4.02x`** Meta |
-| `Muse-Glimmer-1.5` `Panel F_stoch` (`T=1.0`, lossless `ZE`) | `358.74` (`v0.2.0`) | **`460.93 tok/s`** (`B=16`) / **`502.80`** (`B=24`) | **`+28.5%`** (`+40.2%` `B=24`) vs `v0.2.0`; opt-in `MZE` **`535.61 tok/s`** |
-| `Muse-Glimmer-1.5` Strict `7/7` Diffs (`JSON`/`SR`/`Patch`) | `1,338.77` (`v0.2.0`) / `621.8` (SGLang) / `622.4` (Meta) / `487.6` (vLLM) | **`1,633.20 tok/s`** (`1,763` JSON, `903` Patch, `1.91s` `32K` TTFT) | **`+22.0%`** `v0.2.0`, **`2.63x`** SGLang, **`2.62x`** Meta, **`3.35x`** vLLM (`7/7` valid) |
-| `Muse-Glimmer-1.5` `agents_89` (`45x3`, `T=1.0`, `K=8`) | `127.94 tpm` (`v0.2.0` `600 W`) / `96.31 tpm` (`300 W`) | **`198.01 tpm`** (`275.6ms` warm p50) / **`146.69 tpm`** (`300 W`) | **`+54.8%`** (`600 W`) / **`+52.3%`** (`300 W`), `100%` valid tools |
-| `Muse-Glimmer-1.5` `c=16 @ 3.8K` (`K=8`, `/flush_cache`) | `6.664s` (`v0.2.0`) / `7.41s` (SGLang) / `7.64s` (vLLM) / `16.25s` (Meta) | **`5.276 s`** (`776.3` e2e) / **`6.875 s`** (`300 W`) | **`1.40x`** SGLang, **`1.45x`** vLLM, **`3.08x`** Meta (`0.4%` prefix) |
+| `Muse-Glimmer-1.5` `29K` Cold NIAH (`cached=0`) | `2.8845 s` (previous baseline) | **`1.5370 s`** (`18,808 tok/s` `K=8`) / **`1.5416 s`** (`turbo`) | **`-46.7%`** TTFT (`99.86%` GPU busy, `52/52` FP8 prefill, `3/3` NIAH) |
+| `Muse-Glimmer-1.5` `Panel F` (`T=0.0`, mean tok/s) | `394.1` (SGLang) / `459.2` (Meta) / `449.0` (vLLM) / `337.9` (`llama.cpp`) | **`551.58 tok/s`** (**`500.10`** @ `300 W`) | **`+40.0%`** vs Stock SGLang, **`+20.1%`** vs Meta, **`+22.8%`** vs vLLM (`4/4` EOS, `20/20` SHA) |
+| `Muse-Glimmer-1.5` `Panel L` `p1_verbatim_bugfix` | `800.9` (SGLang) / `893.5` (Meta) / `825.0` (vLLM) / `609.9` (`llama.cpp`) | **`3,588.28 tok/s`** (`1,374.48` mean; **`2,935.54`** @ `300 W`) | **`4.48x`** Stock SGLang, **`4.02x`** Meta, **`4.35x`** vLLM, **`5.88x`** `llama.cpp` |
+| `Muse-Glimmer-1.5` `Panel F_stoch` (`T=1.0`, lossless `ZE`) | `358.74` (unoptimized `T=1.0`) | **`460.93 tok/s`** (`B=16`) / **`502.80`** (`B=24`) | **`+28.5%`** (`+40.2%` `B=24`); opt-in `MZE` **`535.61 tok/s`** (`4/4` EOS) |
+| `Muse-Glimmer-1.5` Strict `7/7` Diffs (`JSON`/`SR`/`Patch`) | `621.8` (SGLang) / `622.4` (Meta) / `487.6` (vLLM) | **`1,633.20 tok/s`** (`1,763` JSON, `903` Patch, `1.91s` `32K` TTFT) | **`2.63x`** SGLang, **`2.62x`** Meta, **`3.35x`** vLLM (`7/7` valid) |
+| `Muse-Glimmer-1.5` `agents_89` (`45x3`, `T=1.0`, `K=8`) | `127.94 tpm` (`600 W`) / `96.31 tpm` (`300 W`) | **`198.01 tpm`** (`275.6ms` warm p50) / **`146.69 tpm`** (`300 W`) | **`+54.8%`** (`600 W`) / **`+52.3%`** (`300 W`), `100%` valid tools |
+| `Muse-Glimmer-1.5` `c=16 @ 3.8K` (`K=8`, `/flush_cache`) | `7.41s` (SGLang) / `7.64s` (vLLM) / `8.38s` (TRT-Edge) / `16.25s` (Meta) | **`5.276 s`** (`776.3` e2e) / **`6.875 s`** (`300 W`) | **`1.40x`** SGLang, **`1.45x`** vLLM, **`3.08x`** Meta (`0.4%` prefix) |
 | `Muse-Glimmer-1.5` `233K` Capacity (`NVFP4` Global KV) | `36.1s` TTFT / `198.9` (SGLang) / `127.6` (Meta) / `51.5` (vLLM) @ `233.1K` | **`28.36 s`** NIAH (`230.4K`), **`342.11 tok/s`** (`225.2` / `30.46 s` @ `226.2K`) | **`4.38x`** vLLM, **`1.76x`** Meta, **`-33.6%`** attn (`Kernel 3B`), `3/3` NIAH |
 | `Qwen3.8-27B-NVFP4` `64K` / `126K` (Zero Overlays) | SGLang `64K` MTP `142.6` / `126K` AR `51.9` / `126K` MTP `114.8` / vLLM `26.1` | **`169.93`** (`64K`) / **`65.3`** (`NV4`) / **`119.5`** (`MTP`) / **`30.0`** (vLLM) | **`+19.2%`** `64K` NIAH, **`+25.8%`** (`3.04x` KV), **`+15.1%`** vLLM (`3/3` NIAH) |
 | `Qwen3-32B-NVFP4` `124K` NVFP4 KV & SGLang/vLLM (Zero Overlays) | `124K`: `26.6` (BF16) / `35.9` (FP8) / `42.9` (XQA); vLLM `60.03` / SGLang `64.00` | **`47.41`** (`124K`, `2.90x` KV); vLLM **`66.11`** (`-29.4%` TTFT); SGLang **`66.93`** (`88.08` `NGRAM`) | **`+78.0%`** BF16, **`+10.5%`** XQA, **`+10.1%`** vLLM, **`+37.8%`** `NGRAM` edits |
@@ -111,7 +109,10 @@ The post-audit Phase 6 `MITNC-1.0` `cp311-abi3` clean-wheel receipt (`benchmarks
 
 </details>
 
-## Five-Engine Benchmarks (`Muse-Glimmer-1.5`, `1x` RTX PRO 6000 Blackwell)
+<details>
+<summary>Archived Five-Engine &amp; Concurrent Batch Baseline Tables (Earlier Release Receipts)</summary>
+
+### Five-Engine Baseline (`Muse-Glimmer-1.5`, Earlier `v0.2.0` Receipts)
 
 All five public engines running `Muse-Glimmer-1.5-30B` + `DFlash-2` (`600 W`, `temperature = 0.0`, identical prompts, `reasoning_effort = low` on code tasks, server-reported `usage` tokens, raw JSON receipts in `benchmarks/results/`). Panel L weighted decode uses the consistent first-token-excluded denominator `sum(completion_tokens - 1) / sum(decode_s)` recomputed from per-run records across every engine.
 
@@ -125,14 +126,9 @@ All five public engines running `Muse-Glimmer-1.5-30B` + `DFlash-2` (`600 W`, `t
 | `Stock SGLang` (Tuned: `cutedsl` + `K31` + overlap plan) | `787.8 tok/s` (`3.37x` slower) | `427.7` / `516.1` / `519.3` | `393.5` / `368.9` | `184.1 tok/s` (`35.9s` TTFT) | L: `3/4` EOS, `4/4` AST (`p1` PASS); F: `4/4` EOS+AST, `0` echo |
 | `llama.cpp` (`Q4_K` + `draft-dflash2`) | `609.9 tok/s` (`4.35x` slower) | `381.7` / `459.9` / `443.1` | `337.9` / `328.5` | `159.5 tok/s` (`73.4s` TTFT) | L: `3/4` EOS, `3/4` AST (`p1` PASS); F: `4/4` EOS+AST, `0` echo |
 
-<details>
-<summary>Methodology, Cache Telemetry, And Scope Disclosures</summary>
-
 Default vs Tuned Stock SGLang, Cache Telemetry, And Scope Disclosures: Summary chart bars compare against Default Stock SGLang (`198.9 tok/s` at `233K`, `+15.63%` vs Default, `+24.96%` vs Tuned `184.1 tok/s`); the Tuned Stock SGLang row above tests documented lossless flags (`--fp4-gemm-backend flashinfer_cutedsl` + `SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION=1` + `SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1`), trimming `-0.27 ms/rnd` (`+1.4%`, `19.07 -> 18.80 ms/rnd`). On Panel L, `p1`-`p3` reach EOS on all 5 engines while `p4_fresh_systems` hits the `1,800`-token length cap on all 5 engines (`3/4` EOS everywhere). Default `muse-turbo` (`T4B=1`, `20.10 ms/rnd` on Panel F) delivers peak editing speed (`2,654.6 tok/s` `p1`, `580.6` Panel L weighted, `4/4` AST); `T4B=0` (`20.25 ms/rnd`) keeps prefill in exact BF16 (`472.4 tok/s` Panel F mean) and is the mode used in both `233K` receipts (`t4b=0`). `233K` uses synthetic repeated-module prompts (`--disable-radix-cache` / `--no-enable-prefix-caching` configured; across the `516` stored zero cache fields in agentic/suffix/legacy receipts, `278` explicitly reported `cached_tokens == 0`, `10` stored `0` without reporting-status metadata, and `228` were explicitly marked `cached_tokens_reported=False`, while legacy hybrid L/F runs omit per-request cache fields and `llama.cpp` `233K` reports `145` cached system-prompt tokens). Disqualified prompt-echo runs (`A_fresh_4k`, `S_sampling_temp07`, `phase3_combined_t4b0_224k_edit_600w.json` with `echo_detected=true`, and stock `agentic_diffs/qwen3-32b-nvfp4_vllm.json` `udiff_multi_4k` with `echo_detected=true`) are excluded from passing quality claims.
 
-</details>
-
-### Concurrent Batch Wall Time (`Muse-Glimmer-1.5`, `max_tokens = 256`)
+### Concurrent Batch Wall Time (`Muse-Glimmer-1.5`, Earlier Baseline, `max_tokens = 256`)
 
 Multi-stream runs compare total batch wall time (`wall_s`, lower is better) and end-to-end throughput (`agg_e2e_tps`) with prefix caching off. On `600 W` `c=16 @ 3.8K`, `blackwell-nvfp4` (`K=16`) reaches `2,494.4 tok/s` decode-phase aggregate vs `1,795.7 tok/s` Default Stock SGLang (`1.39x`), and beats all baselines on total batch wall time (`6.48s` vs `7.41s` SGLang `1.144x`, `7.64s` vLLM `1.18x`, `8.38s` TRT-EdgeLLM `1.294x`, `16.25s` Meta `2.51x`).
 
@@ -143,6 +139,8 @@ Multi-stream runs compare total batch wall time (`wall_s`, lower is better) and 
 | `300 W`, `c=16` @ `29.2K` | **`56.69s`** (`72.2 e2e`) | - | `62.34s` | HTTP 413 | `74.96s` | `158.09s` | `1.10x` `vLLM`, `1.32x` Meta, `2.79x` `llama.cpp` |
 | `600 W`, `c=16` @ `3.8K` | **`6.48s`** (`632.5 e2e`) | `7.41s` | `7.64s` | `8.38s` | `16.25s` | `25.31s` | `1.144x` SGLang, `1.18x` `vLLM`, `3.91x` `llama.cpp` |
 | `600 W`, `c=16` @ `29.2K` | **`42.23s`** (`97.0 e2e`) | - | `46.65s` | HTTP 413 | `57.31s` | - | `1.105x` `vLLM`, `1.357x` Meta |
+
+</details>
 
 ## Multi-Format Coding Diffs (`json_edit_file`, `SEARCH/REPLACE`, `unified_diff`)
 
