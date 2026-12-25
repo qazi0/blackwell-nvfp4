@@ -56,7 +56,7 @@ BLACKWELL_TURBO_ENABLE=1 python3 -m sglang.launch_server \
 BLACKWELL_TURBO_ENABLE=1 vllm serve nvidia/Qwen3.8-27B-NVFP4
 
 # Stock vLLM V1 with standalone GPU escaped-view suffix speculation
-BLACKWELL_TURBO_ENABLE=1 vllm serve nvidia/Qwen3-32B-NVFP4 \
+BLACKWELL_TURBO_ENABLE=1 vllm serve nvidia/Qwen3.5-9B-NVFP4 \
   --speculative-config '{"method":"blackwell_suffix","num_speculative_tokens":63}'
 ```
 
@@ -80,14 +80,14 @@ Raw JSON receipts live in `benchmarks/results/` (server-reported `usage` tokens,
 
 | Workload | Baseline Engines | Blackwell Turbo | Measured Gain |
 | :--- | ---: | ---: | :--- |
-| `Muse-Glimmer-1.5` Verbatim Bugfix Edit (`P1`, `PRO 6000`) | `1,029` (`693` 4-task) Basalt / `894` Meta / `825` vLLM / `801` SGLang | **`3,805 tok/s`** (`1,456` 4-task mean) | **`3.70x`** Basalt (`2.10x` 4-task), **`4.75x`** SGLang, **`4.26x`** Meta |
 | `Muse-Glimmer-1.5` Mixed `4K`/`32K` Coding Diffs (`9` Tasks) | `904` (`7/9`, `2.41s`) Basalt / `579` (`9/9`) Meta / `561` (`9/9`) SGLang / `464` (`9/9`) vLLM | **`1,698 tok/s`** all-9 (`7/9` valid; **`2,049`** common-7 mean, `1,727` wtd, `1.86s` TTFT) | **`1.88x`** all-9 (**`2.00x`** common-7) Basalt, **`3.03x`** SGLang, **`3.66x`** vLLM |
-| `Muse-Glimmer-1.5` Fresh Code (`T=0`, `PRO 6000`) | `533` (`509` med) Basalt / `459` Meta / `449` vLLM / `394` SGLang | **`559 tok/s`** (`554` median, `4/4` EOS) | **`+41.8%`** SGLang, **`+21.7%`** Meta, **`+4.9%`** mean (`+8.9%` med) Basalt |
 | `Muse-Glimmer-1.5` `29K` Cold Prefill (`28,908` in, `145` out, `B=16` clean) | `14,463` (Basalt INT8, `2.00s`, `4.28s` wall) / `13,103` (FP16, `2.21s`, `4.61s` wall) | **`18,752 tok/s`** (`1.54 s` TTFT, **`1.86 s`** wall, `3/3` NIAH; `18,808` `K=8`) | **`1.43x`** FP16 / **`1.30x`** INT8 prefill, **`2.47x`** FP16 / **`2.29x`** INT8 wall |
+| `Muse-Glimmer-1.5` Fresh Code (`T=0`, `PRO 6000`) | `533` (`509` med) Basalt / `459` Meta / `449` vLLM / `394` SGLang | **`559 tok/s`** (`554` median, `4/4` EOS) | **`+41.8%`** SGLang, **`+21.7%`** Meta, **`+4.9%`** mean (`+8.9%` med) Basalt |
 | `Muse-Glimmer-1.5` `16`-User Serving (`3.8K` Prompt) | `553` (`4.64s`) SGLang / `536` (`3.04s`) vLLM / `264` (`2.61s`) Basalt / `252` (`3.37s`) Meta | **`776 tok/s`** (`5.28 s` wall, `2.94 s` TTFT, `131` stream med) | **`2.94x`** Basalt (`+12.9%` TTFT), **`1.40x`** SGLang, **`3.08x`** Meta |
+| `Muse-Glimmer-1.5` Full-File Rewrite (`P1`, Suffix Speculation, `PRO 6000`) | `1,029` (`693` 4-task) Basalt / `894` Meta / `825` vLLM / `801` SGLang | **`3,805 tok/s`** (`1,456` 4-task mean) | **`3.70x`** Basalt (`2.10x` 4-task), **`4.75x`** SGLang, **`4.26x`** Meta |
 | `Muse-Glimmer-1.5` `45`-Agent Fleet (`135` Turns) | `127.9 tpm` (`v0.2.0` `600 W`, `0%` recorded T2+ cache) | **`198.0 tpm`** (`97.2%` T2+ hit, `276 ms` warm p50, `79/79` tools, `135/135` ok) | **`+54.8%`** vs `v0.2.0` (with prefix caching) |
 | `Muse-Glimmer-1.5` `226K`-`233K` Context (`NVFP4` KV) | `199` (`36.1s` SGLang) / `128` (`40.2s` Meta) / `51` (`37.3s` vLLM) @ `233.1K` | **`225 tok/s`** (`30.5 s` @ `226.2K` shootout); **`342 tok/s`** (`28.4 s`, `3/3` `230K` NIAH) | Shootout: **`1.13x`** SGLang, **`1.76x`** Meta, **`4.38x`** vLLM (`~3%` prompt delta) |
-| `Muse-Glimmer-1.5` On `1x` RTX 5090 (`32 GB`, `575 W`) | `1,253` `P1` / `966` (`7/9`) Diffs / `598` (`569` med) / `258` `c=16` (Basalt); `836` / `610` (`6/9`) / `414` / `411` (SGLang) | **`4,547`** `P1` (`1,672` 4-task) / **`1,947`** (`7/9`, `2,246` com-6) Diffs / **`603`** (`618` med) / **`557`** `c=16` | **`3.63x`** `P1`, **`2.02x`** Diffs, **`+0.7%`** (`+8.6%` med) Fresh, **`2.15x`** `c=16` Basalt; **`5.44x`** SGLang `P1` |
+| `Muse-Glimmer-1.5` On `1x` RTX 5090 (`32 GB`, `575 W`) | `966` (`7/9`) Diffs / `598` (`569` med) Fresh / `258` `c=16` / `1,253` `P1` (Basalt); `610` (`6/9`) / `414` / `411` / `836` (SGLang) | **`1,947`** (`7/9`, `2,246` com-6) Diffs / **`603`** (`618` med) Fresh / **`557`** `c=16` / **`4,547`** `P1` (`1,672` 4-task) | **`2.02x`** Diffs, **`+0.7%`** (`+8.6%` med) Fresh, **`2.15x`** `c=16`, **`3.63x`** `P1` Basalt; **`5.44x`** SGLang `P1` |
 | `Qwen3.8-27B-NVFP4` (`64K` & `126K`, Zero-Patch) | `142.6` (`64K` MTP) / `51.9` (`126K` AR) / `26.1` (`vLLM 126K`) | **`169.9`** (`64K`) / **`65.3`** (`NV4`) / **`30.0`** (`vLLM`) | **`+19.2%`** `64K`, **`+25.8%`** (`3.04x` KV), **`+15.0%`** vLLM |
 | `Qwen3-32B-NVFP4` (`124K`, SGLang & vLLM) | `26.6` (BF16) / `42.9` (XQA NV4) `124K`; `60.0` (vLLM) / `63.9` (SG Edits) | **`47.4`** (`124K`) / **`66.1`** (vLLM) / **`88.1`** (SG Edits) | **`+78.0%`** BF16 (**`+10.5%`** XQA, `2.90x` KV), **`+10.1%`** vLLM (`-29.4%` TTFT) |
 | `Qwen3.5-9B-NVFP4` (Stock vLLM & SGLang) | `175.3` AR / `2,328` `P1` (vLLM); `334` `P1` (SGLang) | **`196.1`** AR (`64.7` vs `48.6 ms` TTFT) / **`3,103`** `P1` (`1,328` mean vLLM); **`2,538`** `P1` (`1,028` mean SG) | **`+11.9%`** AR, **`+33.3%`** vLLM `P1` (`+22.6%` mean), **`7.61x`** SG `P1` (`2.35x` mean) |
